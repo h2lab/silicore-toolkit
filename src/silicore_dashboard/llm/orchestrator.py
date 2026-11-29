@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from websockets.exceptions import ConnectionClosed
 
-from pyGdbClient.rpc import RpcError
+from silicore_dashboard.rpc import RpcError
 
 from .confidentiality import Redactor
 from .context import RpcRequester, TargetContextError, fetch_target_context

@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.llm.contracts import (
     ActionEffect,
     ActionPlan,
     ContextFact,
@@ -25,7 +25,7 @@ from pyGdbClient.llm.contracts import (
     ToolDefinition,
     ToolResult,
 )
-from pyGdbClient.llm.provider import (
+from silicore_dashboard.llm.provider import (
     AuthenticationState,
     LlmProvider,
     ProviderCancelledError,
@@ -36,7 +36,7 @@ from pyGdbClient.llm.provider import (
     TurnFinished,
     UserPrompt,
 )
-from pyGdbClient.llm.scripted import ScriptedProvider
+from silicore_dashboard.llm.scripted import ScriptedProvider
 
 
 def _context() -> TargetContext:
@@ -212,7 +212,7 @@ def test_scripted_sessions_retain_inputs_without_sharing_mutable_payloads() -> N
     """Recorded inputs remain independent of changes made by the caller."""
 
     async def exercise() -> None:
-        from pyGdbClient.llm.scripted import ScriptedSession
+        from silicore_dashboard.llm.scripted import ScriptedSession
 
         message = ToolResults((ToolResult("call-1", "Observation", is_error=True),))
         session = ScriptedSession(
@@ -269,11 +269,11 @@ class RejectTargetDependencies(importlib.abc.MetaPathFinder):
 
 sys.meta_path.insert(0, RejectTargetDependencies())
 sys.path.insert(0, sys.argv[1])
-from pyGdbClient.llm import (
+from silicore_dashboard.llm import (
     _http, confidentiality, contracts, controller, copilot, openai_compat, provider, recollection,
     registry, rendering, scripted,
 )
-import pyGdbClient.cli
+import silicore_dashboard.cli
 assert scripted.ScriptedProvider.provider_id == "scripted"
 assert _http.SSE_DONE == "[DONE]"
 assert registry.default_registry().ids == ("github-copilot", "openai", "opencode")

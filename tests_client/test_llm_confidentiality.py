@@ -8,20 +8,20 @@ import re
 
 import pytest
 
-from pyGdbClient.llm.confidentiality import (
+from silicore_dashboard.llm.confidentiality import (
     DEFAULT_RULES,
     MAX_PATTERN_CHARS,
     RedactionRule,
     Redactor,
 )
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.llm.contracts import (
     ContextFact,
     MemoryMapContext,
     MemoryRegion,
     TargetContext,
     ToolResult,
 )
-from pyGdbClient.llm.instructions import agent_instructions
+from silicore_dashboard.llm.instructions import agent_instructions
 
 _GITHUB = "ghp_" + "a1" * 18
 _PEM = "-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAK\n-----END RSA PRIVATE KEY-----"

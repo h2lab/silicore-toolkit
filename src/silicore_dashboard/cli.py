@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 H2Lab Development Team
 # SPDX-License-Identifier: Apache-2.0
 
-"""Command-line launcher for pyGdbClient."""
+"""Command-line launcher for silicore-dashboard."""
 
 import argparse
 import asyncio
@@ -9,7 +9,7 @@ from collections.abc import Mapping
 import os
 from pathlib import Path
 
-from .app import PyGdbClientApp
+from .app import SilicoreDashboardApp
 from .llm.controller import AgentSettings
 from .llm.confidentiality import Redactor
 from .llm.knowledge import KnowledgeClient, KnowledgeError, read_knowledge_token
@@ -18,7 +18,7 @@ from .llm.registry import ProviderRegistry, default_registry
 
 def _parser(registry: ProviderRegistry) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="pyGdbClient",
+        prog="silicore-dashboard",
         description="Connect to pyGdbServer with a Rich interactive dashboard.",
     )
     parser.add_argument(
@@ -140,7 +140,7 @@ def main() -> None:
     parser = _parser(registry)
     arguments = parser.parse_args()
     agent = agent_settings(parser, arguments, registry, os.environ)
-    asyncio.run(PyGdbClientApp(arguments.url, agent).run_async())
+    asyncio.run(SilicoreDashboardApp(arguments.url, agent).run_async())
 
 
 if __name__ == "__main__":

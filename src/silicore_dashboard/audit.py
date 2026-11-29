@@ -125,7 +125,7 @@ class ProjectContext:
         Parameters
         ----------
         project : LoadedProject
-            Result of :func:`pyGdbClient.project.load_project`.
+            Result of :func:`silicore_dashboard.project.load_project`.
         loaded_at : str
             ISO 8601 time at which the project was loaded.
 

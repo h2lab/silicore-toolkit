@@ -54,7 +54,7 @@ Outputs relative to this directory are:
 | --- | --- |
 | `docs` | `_build/html/index.html`, navigation, search, images and downloads |
 | `docs` | `_build/singlehtml/index.html`, a continuous guide with local assets |
-| `docs-pdf` | `_build/latex/pyGdbToolkit-user-guide.pdf` |
+| `docs-pdf` | `_build/latex/silicore-toolkit-user-guide.pdf` |
 
 HTML outputs include local assets and downloadable example configurations.
 Keep the complete output directory when opening `index.html`; the monopage output
@@ -85,6 +85,10 @@ offline HTML build uses the same path without regenerating diagrams:
 ```console
 python -m sphinx -b html -n -W --keep-going doc doc/_build/html
 ```
+
+The public guide uses the `silicore-toolkit` Read the Docs project. Project
+creation or renaming and redirects from the former `pygdbtoolkit` project must
+be configured in the Read the Docs dashboard.
 
 For optional ZIP archives and a PDF copy directly under `_build/`, install the
 `dev` extra in your active environment and use the packaging target:

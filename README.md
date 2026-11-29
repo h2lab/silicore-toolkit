@@ -3,35 +3,54 @@ SPDX-FileType: DOCUMENTATION
 SPDX-FileCopyrightText: 2026 H2Lab Development Team
 SPDX-License-Identifier: Apache-2.0
 -->
-# pyGdbToolkit
+# silicore-toolkit
 
 [![Quality](https://github.com/h2lab/pyGdbToolkit/actions/workflows/quality.yml/badge.svg)](https://github.com/h2lab/pyGdbToolkit/actions/workflows/quality.yml)
 [![REUSE Compliance](https://github.com/h2lab/pyGdbToolkit/actions/workflows/reuse.yml/badge.svg)](https://github.com/h2lab/pyGdbToolkit/actions/workflows/reuse.yml)
-[![Documentation Status](https://readthedocs.org/projects/pygdbtoolkit/badge/?version=latest)](https://pygdbtoolkit.readthedocs.io/en/latest/)
-[![PyPI version](https://img.shields.io/pypi/v/pyGdbToolkit)](https://pypi.org/project/pyGdbToolkit/)
-[![Python versions](https://img.shields.io/pypi/pyversions/pyGdbToolkit)](https://pypi.org/project/pyGdbToolkit/)
+[![Documentation Status](https://readthedocs.org/projects/silicore-toolkit/badge/?version=latest)](https://silicore-toolkit.readthedocs.io/en/latest/)
+[![PyPI version](https://img.shields.io/pypi/v/silicore-toolkit)](https://pypi.org/project/silicore-toolkit/)
+[![Python versions](https://img.shields.io/pypi/pyversions/silicore-toolkit)](https://pypi.org/project/silicore-toolkit/)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
-<img src="doc/logo.png" alt="pyGdbToolkit logo" width="200">
+<img src="doc/logo.png" alt="silicore-toolkit logo" width="200">
 
 GDB commands for inspecting and diagnosing embedded targets, especially Arm
 Cortex-M microcontrollers. The toolkit provides processor identification, debug
 access-port inspection, memory discovery, fault analysis, SVD peripheral access, profiling,
 security auditing and Camelot/Zephyr RTOS inspection.
 
-Use it directly in GDB, or run `pyGdbServer` and `pyGdbClient` for a supervised
+Use it directly in GDB, or run `pyGdbServer` and `silicore-dashboard` for a supervised
 debug session with a terminal dashboard and a JSON-RPC automation interface.
+
+![silicore-dashboard terminal interface](doc/silicore-dashboard.png)
 
 ## Installation
 
 Requires Python 3.12+, GDB with compatible embedded Python, and a debug probe
-with a supported OCD, or QEMU for an emulated target. From a checkout:
+with a supported OCD, or QEMU for an emulated target. Install from PyPI:
+
+```console
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install silicore-toolkit
+```
+
+Or install from a checkout:
 
 ```console
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
 ```
+
+The distribution was previously named `pyGdbToolkit`. The dashboard command is
+now `silicore-dashboard` (formerly `pyGdbClient`), and its Python imports use
+`silicore_dashboard` instead of `pyGdbClient`. The `pyGdbToolkit` and
+`pyGdbServer` Python modules and the `pyGdbServer` command retain their names.
+For an existing installation, uninstall the old distribution before installing
+`silicore-toolkit`. The separate notice-only transition package in
+[`migration/pygdbtoolkit`](migration/pygdbtoolkit/README.md) points users of
+the old PyPI name to the new distribution; it does not install it automatically.
 
 Follow the [first-session guide](doc/getting-started.md) for GDB setup or the
 server/client workflow. Adapt an [example configuration](doc/configuration-examples.md)
@@ -96,7 +115,7 @@ sudo apt install make latexmk texlive-latex-recommended texlive-latex-extra texl
 tox -e docs,docs-pdf
 ```
 
-The PDF is written to `doc/_build/latex/pyGdbToolkit-user-guide.pdf`. Both tox
+The PDF is written to `doc/_build/latex/silicore-toolkit-user-guide.pdf`. Both tox
 environments fail on documentation warnings and unresolved internal references.
 These tools are build-only dependencies, not application runtime requirements.
 
@@ -111,4 +130,4 @@ Contributions are welcome through issues and pull requests; see the
 [contributing guide](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).
 Report security vulnerabilities privately as described in the
 [security policy](SECURITY.md), never through public issues.
-pyGdbToolkit is released under the [Apache-2.0 license](LICENSE).
+silicore-toolkit is released under the [Apache-2.0 license](LICENSE).

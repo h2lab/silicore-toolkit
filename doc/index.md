@@ -2,9 +2,9 @@
 SPDX-FileCopyrightText: 2026 H2Lab Development Team
 SPDX-License-Identifier: Apache-2.0
 -->
-# pyGdbToolkit User Guide
+# silicore-toolkit User Guide
 
-pyGdbToolkit provides GDB commands for inspecting embedded targets, a supervised
+silicore-toolkit provides GDB commands for inspecting embedded targets, a supervised
 debug server, and a terminal dashboard. This guide covers the commands and
 configuration used in both direct GDB sessions and client-server sessions.
 

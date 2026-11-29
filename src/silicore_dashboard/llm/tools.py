@@ -10,7 +10,7 @@ import math
 import re
 from typing import Literal
 
-from pyGdbClient.workspace import (
+from silicore_dashboard.workspace import (
     AGENT_DOWNLOAD_MAX_BYTES,
     WORKSPACE_DOWNLOAD_CHUNK_SIZE,
     WORKSPACE_FILENAME_MAX_LENGTH,

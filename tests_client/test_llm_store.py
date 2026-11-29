@@ -14,14 +14,14 @@ from typing import Any
 
 import pytest
 
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.llm.contracts import (
     ContextFact,
     JsonObject,
     MemoryMapContext,
     MemoryRegion,
     TargetContext,
 )
-from pyGdbClient.llm.store import ContextStore, EntryKind, StoreError
+from silicore_dashboard.llm.store import ContextStore, EntryKind, StoreError
 
 
 def _context(context_id: str = "ctx-target-1") -> TargetContext:

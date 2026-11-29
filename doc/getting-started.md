@@ -7,7 +7,15 @@
 - A supported debug probe and pyOCD or OpenOCD configured for your board.
 - A connected, powered target. Cortex-M-specific commands require a Cortex-M core.
 
-Install pyGdbToolkit from a checkout:
+Install silicore-toolkit from PyPI:
+
+```console
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install silicore-toolkit
+```
+
+Or, from a checkout:
 
 ```console
 python3 -m venv .venv
@@ -83,7 +91,7 @@ In another terminal, activate the installed environment and connect to the
 WebSocket address selected in the configuration:
 
 ```console
-pyGdbClient ws://localhost:1234
+silicore-dashboard ws://localhost:1234
 ```
 
 Use the configured port: the OpenOCD example uses `1235`, whereas the pyOCD
@@ -110,7 +118,7 @@ Directories cannot be deleted; symbolic links are removed without following
 their targets. When an LLM agent proposes this deletion, explicit auditor
 approval is required before execution.
 
-![Terminal dashboard](pygdbclient.png)
+![Terminal dashboard](silicore-dashboard.png)
 
 See [server and client reference](pygdbserver.md) for configuration, logs,
 remote-access precautions and automation.

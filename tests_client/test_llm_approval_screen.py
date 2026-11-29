@@ -10,10 +10,10 @@ import json
 import pytest
 from textual.widgets import Button, Static
 
-from pyGdbClient.app import PyGdbClientApp
-from pyGdbClient.llm.approval import ApprovalRequest
-from pyGdbClient.llm.approval_screen import ApprovalScreen
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.llm.approval import ApprovalRequest
+from silicore_dashboard.llm.approval_screen import ApprovalScreen
+from silicore_dashboard.llm.contracts import (
     ActionPlan,
     ContextFact,
     MemoryMapContext,
@@ -21,12 +21,12 @@ from pyGdbClient.llm.contracts import (
     TargetContext,
     ToolCall,
 )
-from pyGdbClient.llm.gateway import GatewayError, ToolGateway
-from pyGdbClient.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.gateway import GatewayError, ToolGateway
+from silicore_dashboard.llm.policy import ProtectionPolicy
 from rpc_fakes import FakeRpcServer
 
 
-class OfflineApp(PyGdbClientApp):
+class OfflineApp(SilicoreDashboardApp):
     async def _connect_and_initialize(self) -> None:
         """Mount the real dashboard without starting any target RPC."""
 

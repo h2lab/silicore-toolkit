@@ -14,11 +14,11 @@ from typing import Any
 import pytest
 from textual.widgets import Input, Static
 
-from pyGdbClient.audit import AuditContextManager
-from pyGdbClient.llm.approval import ApprovalRequest, ApprovalResponse
-from pyGdbClient.llm.approval_screen import ApprovalScreen
-from pyGdbClient.llm.confidentiality import TEST_DATA_WARNING
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.audit import AuditContextManager
+from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
+from silicore_dashboard.llm.approval_screen import ApprovalScreen
+from silicore_dashboard.llm.confidentiality import TEST_DATA_WARNING
+from silicore_dashboard.llm.contracts import (
     ContextFact,
     JsonObject,
     MemoryMapContext,
@@ -26,13 +26,13 @@ from pyGdbClient.llm.contracts import (
     ToolCall,
     ToolDefinition,
 )
-from pyGdbClient.llm.controller import (
+from silicore_dashboard.llm.controller import (
     AgentController,
     AgentControllerError,
     AgentSettings,
     OpenedSession,
 )
-from pyGdbClient.llm.orchestrator import (
+from silicore_dashboard.llm.orchestrator import (
     AgentEvent,
     AgentNotice,
     AgentPlan,
@@ -40,8 +40,8 @@ from pyGdbClient.llm.orchestrator import (
     AgentText,
     AgentToolResults,
 )
-from pyGdbClient.llm.knowledge import KnowledgeClient
-from pyGdbClient.llm.provider import (
+from silicore_dashboard.llm.knowledge import KnowledgeClient
+from silicore_dashboard.llm.provider import (
     AuthenticationState,
     LlmSession,
     ProviderError,
@@ -55,12 +55,12 @@ from pyGdbClient.llm.provider import (
     ToolResults,
     UserPrompt,
 )
-from pyGdbClient.llm.recollection import RECOLLECTION_HEADER
-from pyGdbClient.llm.scripted import ScriptedSession, ScriptedTurn
-from pyGdbClient.llm.store import ContextStore, EntryKind
-from pyGdbClient.llm.tools import ToolCatalogue
-from pyGdbClient.app import PyGdbClientApp
-from pyGdbClient.rpc import JsonRpcClient
+from silicore_dashboard.llm.recollection import RECOLLECTION_HEADER
+from silicore_dashboard.llm.scripted import ScriptedSession, ScriptedTurn
+from silicore_dashboard.llm.store import ContextStore, EntryKind
+from silicore_dashboard.llm.tools import ToolCatalogue
+from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.rpc import JsonRpcClient
 from agent_harness import AgentApp, type_agent, until
 from agent_harness import output as console
 from rpc_fakes import FakeRpcServer
@@ -674,7 +674,7 @@ class FailingCreditProvider(TrackedProvider):
         raise ProviderError("Copilot quota query failed; check runtime.")
 
 
-def _credits(app: PyGdbClientApp) -> str:
+def _credits(app: SilicoreDashboardApp) -> str:
     return str(app.query_one("#llm-credits", Static).render())
 
 

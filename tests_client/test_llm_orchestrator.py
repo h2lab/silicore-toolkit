@@ -12,17 +12,17 @@ from typing import Any
 
 import pytest
 
-from pyGdbClient.llm.approval import ApprovalRequest, ApprovalResponse
-from pyGdbClient.llm.confidentiality import Redactor
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
+from silicore_dashboard.llm.confidentiality import Redactor
+from silicore_dashboard.llm.contracts import (
     ContextFact,
     MemoryMapContext,
     TargetContext,
     ToolCall,
     ToolResult,
 )
-from pyGdbClient.llm.gateway import ToolGateway
-from pyGdbClient.llm.orchestrator import (
+from silicore_dashboard.llm.gateway import ToolGateway
+from silicore_dashboard.llm.orchestrator import (
     AgentBudget,
     AgentEvent,
     AgentNotice,
@@ -33,8 +33,8 @@ from pyGdbClient.llm.orchestrator import (
     AgentToolResults,
     OrchestratorError,
 )
-from pyGdbClient.llm.policy import ProtectionPolicy
-from pyGdbClient.llm.provider import (
+from silicore_dashboard.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.provider import (
     ProviderCancelledError,
     ProviderError,
     ProviderEvent,
@@ -45,9 +45,9 @@ from pyGdbClient.llm.provider import (
     TurnFinished,
     UserPrompt,
 )
-from pyGdbClient.llm.scripted import ScriptedProvider
-from pyGdbClient.llm.store import ContextStore, EntryKind
-from pyGdbClient.rpc import JsonRpcClient
+from silicore_dashboard.llm.scripted import ScriptedProvider
+from silicore_dashboard.llm.store import ContextStore, EntryKind
+from silicore_dashboard.rpc import JsonRpcClient
 from rpc_fakes import FakeRpcServer
 
 type Step = ProviderEvent | Exception | str

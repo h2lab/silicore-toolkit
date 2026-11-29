@@ -13,17 +13,17 @@ from typing import Any
 
 import pytest
 
-from pyGdbClient.audit import AuditContextManager
-from pyGdbClient.llm import sources
-from pyGdbClient.llm.approval import ApprovalRequest, ApprovalResponse
-from pyGdbClient.llm.contracts import ActionPlan, PlannedAction, PolicyOutcome, ToolCall
-from pyGdbClient.llm.controller import AgentController, AgentSettings
-from pyGdbClient.llm.gateway import ToolGateway
-from pyGdbClient.llm.policy import ProtectionPolicy
-from pyGdbClient.llm.scripted import ScriptedProvider
-from pyGdbClient.llm.sources import MAX_FILE_BYTES, SourceBrowser, SourceError
-from pyGdbClient.llm.tools import ToolCatalogue, ToolValidationError
-from pyGdbClient.rpc import JsonRpcClient
+from silicore_dashboard.audit import AuditContextManager
+from silicore_dashboard.llm import sources
+from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
+from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, PolicyOutcome, ToolCall
+from silicore_dashboard.llm.controller import AgentController, AgentSettings
+from silicore_dashboard.llm.gateway import ToolGateway
+from silicore_dashboard.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.scripted import ScriptedProvider
+from silicore_dashboard.llm.sources import MAX_FILE_BYTES, SourceBrowser, SourceError
+from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
+from silicore_dashboard.rpc import JsonRpcClient
 from rpc_fakes import FakeRpcServer
 from test_audit import _loaded, _responses
 from test_llm_contracts import _context

@@ -12,8 +12,8 @@ from typing import Any
 import pytest
 import requests
 
-from pyGdbClient.llm.knowledge import KnowledgeClient, KnowledgeError, read_knowledge_token
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.llm.knowledge import KnowledgeClient, KnowledgeError, read_knowledge_token
+from silicore_dashboard.llm.contracts import (
     ActionEffect,
     ActionPlan,
     ContextFact,
@@ -22,10 +22,10 @@ from pyGdbClient.llm.contracts import (
     TargetContext,
     ToolCall,
 )
-from pyGdbClient.llm.gateway import ToolGateway
-from pyGdbClient.llm.policy import ProtectionPolicy
-from pyGdbClient.llm.tools import ToolCatalogue, ToolValidationError
-from pyGdbClient.rpc import JsonRpcClient
+from silicore_dashboard.llm.gateway import ToolGateway
+from silicore_dashboard.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
+from silicore_dashboard.rpc import JsonRpcClient
 from rpc_fakes import FakeRpcServer
 
 

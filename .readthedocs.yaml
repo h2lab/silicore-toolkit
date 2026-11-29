@@ -3,6 +3,7 @@
 
 version: 2
 
+# Configure the silicore-toolkit project and any old-project redirects on Read the Docs.
 build:
   os: ubuntu-24.04
   tools:

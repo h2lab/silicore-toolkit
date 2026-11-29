@@ -27,7 +27,7 @@ as a fallback.
 
 In your report, include as much of the following as possible:
 
-- the affected component (`pyGdbToolkit`, `pyGdbServer`, `pyGdbClient`, LLM
+- the affected component (`pyGdbToolkit`, `pyGdbServer`, `silicore-dashboard`, LLM
   integration, …) and version or commit,
 - the type of issue and its potential impact,
 - step-by-step instructions or a proof of concept to reproduce it,

@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 # Zephyr RTOS support
 
 The Zephyr backend loads and describes **single-image Arm Cortex-M
-builds**. It supports both direct GDB loading and the pyGdbClient `project`
+builds**. It supports both direct GDB loading and the silicore-dashboard `project`
 command. Live thread identity/state inspection supports Zephyr **4.1 through
 4.x**, using DWARF field names rather than fixed structure offsets. Supported
 Cortex-M builds also expose core registers, stack measurements and backtrace
@@ -259,7 +259,7 @@ The existing `rtos.status.scheduler_trace.elections` list contains these labeled
 
 ## Remote client and audit context
 
-In the pyGdbClient dashboard:
+In silicore-dashboard:
 
 ```text
 project /path/to/zephyr-workspace/build zephyr

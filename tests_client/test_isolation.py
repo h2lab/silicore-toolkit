@@ -24,13 +24,13 @@ def test_target_side_packages_are_unavailable(module: str) -> None:
 @pytest.mark.parametrize(
     "module",
     [
-        "pyGdbClient",
-        "pyGdbClient.app",
-        "pyGdbClient.cli",
-        "pyGdbClient.rpc",
-        "pyGdbClient.llm.contracts",
-        "pyGdbClient.llm.provider",
-        "pyGdbClient.llm.scripted",
+        "silicore_dashboard",
+        "silicore_dashboard.app",
+        "silicore_dashboard.cli",
+        "silicore_dashboard.rpc",
+        "silicore_dashboard.llm.contracts",
+        "silicore_dashboard.llm.provider",
+        "silicore_dashboard.llm.scripted",
     ],
 )
 def test_client_modules_import_without_target_side_packages(module: str) -> None:

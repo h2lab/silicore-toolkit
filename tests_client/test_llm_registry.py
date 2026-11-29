@@ -7,19 +7,22 @@ import argparse
 import asyncio
 import base64
 from collections.abc import Mapping
+from importlib.metadata import distribution
+from importlib.resources import files
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 import httpx
 import pytest
 
-from pyGdbClient.cli import _parser, agent_settings
-from pyGdbClient.llm.copilot import CopilotProvider
-from pyGdbClient.llm.provider import LlmProvider
-from pyGdbClient.llm.opencode import OpenCodeProvider
-from pyGdbClient.llm.openai_compat import OpenAiProvider
-from pyGdbClient.llm.registry import (
+from silicore_dashboard.cli import _parser, agent_settings
+from silicore_dashboard.llm.copilot import CopilotProvider
+from silicore_dashboard.llm.provider import LlmProvider
+from silicore_dashboard.llm.opencode import OpenCodeProvider
+from silicore_dashboard.llm.openai_compat import OpenAiProvider
+from silicore_dashboard.llm.registry import (
     CopilotProviderFactory,
     OpenAiProviderFactory,
     OpenCodeProviderFactory,
@@ -27,7 +30,7 @@ from pyGdbClient.llm.registry import (
     ProviderRegistry,
     default_registry,
 )
-from pyGdbClient.llm.scripted import ScriptedProvider
+from silicore_dashboard.llm.scripted import ScriptedProvider
 
 
 class ScriptedFactory:
@@ -51,6 +54,21 @@ def _parse(
 ) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = _parser(registry)
     return parser, parser.parse_args(list(argv))
+
+
+def test_installed_dashboard_entry_point_and_schema() -> None:
+    package = distribution("silicore-toolkit")
+    scripts = {
+        entry.name: entry.value for entry in package.entry_points if entry.group == "console_scripts"
+    }
+    assert scripts["silicore-dashboard"] == "silicore_dashboard.cli:main"
+    assert scripts["pyGdbServer"] == "pyGdbServer.cli:main"
+    assert "pyGdbClient" not in scripts
+    assert files("silicore_dashboard").joinpath("schemas/audit-report-v1.schema.json").is_file()
+
+    command = Path(sys.executable).parent / "silicore-dashboard"
+    result = subprocess.run([str(command), "--help"], check=True, capture_output=True, text=True)
+    assert "usage: silicore-dashboard" in result.stdout
 
 
 def test_default_registry_offers_copilot_openai_and_opencode() -> None:

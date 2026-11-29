@@ -9,13 +9,13 @@ from typing import Any
 
 import pytest
 
-from pyGdbClient.llm.context import (
+from silicore_dashboard.llm.context import (
     TargetContextError,
     fetch_target_context,
     parse_target_context,
 )
-from pyGdbClient.llm.contracts import ContextFact, MemoryRegion
-from pyGdbClient.rpc import JsonRpcClient, RpcError
+from silicore_dashboard.llm.contracts import ContextFact, MemoryRegion
+from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
 
 

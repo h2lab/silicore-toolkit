@@ -3,7 +3,7 @@ SPDX-FileType: DOCUMENTATION
 SPDX-FileCopyrightText: 2026 H2Lab Development Team
 SPDX-License-Identifier: Apache-2.0
 -->
-# Contributing to pyGdbToolkit
+# Contributing to silicore-toolkit
 
 Thank you for considering a contribution! Contributions are accepted through
 GitHub [issues](https://github.com/h2lab/pyGdbToolkit/issues) and
@@ -18,7 +18,7 @@ issue states one problem or one request, with a descriptive title.
 
 For bug reports, always include how to reproduce the problem:
 
-- the pyGdbToolkit version (`pip show pyGdbToolkit` or the git commit),
+- the silicore-toolkit version (`pip show silicore-toolkit` or the git commit),
 - the Python and GDB versions, the host OS, and the debug probe or QEMU setup,
 - the target (SoC/board) and the relevant configuration file, redacted if needed,
 - the exact commands or API calls that trigger the problem,

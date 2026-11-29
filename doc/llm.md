@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Status and scope
 
-`pyGdbClient.llm` connects an LLM agent to the dashboard through
+`silicore_dashboard.llm` connects an LLM agent to the dashboard through
 provider-neutral contracts, with GitHub Copilot, OpenAI-compatible endpoints
 and OpenCode V2 as optional providers.
 The agent works on the target only through a controlled tool gateway, a
@@ -116,7 +116,7 @@ RPC. Collection is split in three layers:
 2. `pyGdbServer.target_context.build_target_context()` validates those facts,
    adds the OCD identity and the debug transport, applies the declared
    `target` configuration metadata, and derives `context_id` from the content.
-3. `pyGdbClient.llm.context.fetch_target_context()` requests the snapshot and
+3. `silicore_dashboard.llm.context.fetch_target_context()` requests the snapshot and
    `parse_target_context()` decodes it strictly into `TargetContext`. A missing
    field, a contradictory fact, an invalid region, or a schema version other
    than 1 raises `TargetContextError`; unknown extra keys are ignored.
@@ -125,7 +125,7 @@ Memory regions keep their optional `name` and `protection` metadata.
 
 ## Audit context
 
-`pyGdbClient.audit` complements the policy-bound target snapshot with what an
+`silicore_dashboard.audit` complements the policy-bound target snapshot with what an
 auditor, or an LLM backend assisting one, needs to know about the analysis.
 `AuditContextManager` keeps the project loaded by the dashboard
 [`project` command](rtos.md#projects-on-a-remote-client), which only the
@@ -159,7 +159,7 @@ conversation, use `/new` so the agent receives it.
 
 ## Conversation persistence
 
-`pyGdbClient.llm.store.ContextStore` is a synchronous, provider-independent
+`silicore_dashboard.llm.store.ContextStore` is a synchronous, provider-independent
 SQLite journal. It imports neither GDB, the toolkit, the server, nor a provider
 SDK. This increment supplies the storage API; automatic recording, provider
 resumption and dashboard controls will be wired by the orchestrator and dashboard
@@ -182,7 +182,7 @@ identical snapshots can be registered again. The same context ID in separate
 sessions does not share or overwrite their snapshots.
 
 ```python
-from pyGdbClient.llm.store import ContextStore, EntryKind
+from silicore_dashboard.llm.store import ContextStore, EntryKind
 
 # context is a validated TargetContext obtained from target.context.
 with ContextStore("audit.sqlite3") as store:
@@ -250,7 +250,7 @@ that remains the responsibility of the provider adapter and orchestrator.
 
 ## Tool catalogue and RPC gateway
 
-`pyGdbClient.llm.tools.ToolCatalogue` advertises provider-neutral `ToolDefinition`
+`silicore_dashboard.llm.tools.ToolCatalogue` advertises provider-neutral `ToolDefinition`
 objects with JSON Schema object arguments (`additionalProperties: false`).
 Definitions contain no callbacks or transport. The same local parameter
 descriptors generate the schemas and validate primitive types, required fields
@@ -336,7 +336,7 @@ model's claimed effects. Shell/file/MI escape routes must never be treated as
 safe by string matching. Arbitrary RPC methods, shutdown and log subscriptions
 are not exposed by the catalogue.
 
-`pyGdbClient.llm.gateway.ToolGateway.execute(plan, context)`:
+`silicore_dashboard.llm.gateway.ToolGateway.execute(plan, context)`:
 
 1. Validates **every** proposed call before any RPC or policy evaluation.
 2. Builds a detached normalized plan, replacing model-supplied effect labels
@@ -356,7 +356,7 @@ are not exposed by the catalogue.
 
 Effects describe operation classes, not an unconditional safe-read policy.
 The [deterministic policy](#deterministic-protection-policy) is available in
-`pyGdbClient.llm.policy`; the auditor callback is described below.
+`silicore_dashboard.llm.policy`; the auditor callback is described below.
 Neither the store nor the provider receives this gateway or its transport.
 
 Results are correlated `ToolResult` objects whose `content` is valid JSON.
@@ -388,7 +388,7 @@ result; collecting it for the agent belongs to the orchestrator increment.
 
 ## Deterministic protection policy
 
-`pyGdbClient.llm.policy.ProtectionPolicy` implements `TargetPolicy`. It is a pure
+`silicore_dashboard.llm.policy.ProtectionPolicy` implements `TargetPolicy`. It is a pure
 client-side assessment: no RPC, GDB import, target probe, provider request or
 filesystem access is performed. It validates proposals again through the local
 catalogue and ignores model-supplied effect labels, rationale and claims of
@@ -419,9 +419,9 @@ Adjacent regions or gaps do not imply that a combined read is safe.
 Applications can configure non-overridable local prohibitions:
 
 ```python
-from pyGdbClient.llm.contracts import MemoryRegion
-from pyGdbClient.llm.gateway import ToolGateway
-from pyGdbClient.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.contracts import MemoryRegion
+from silicore_dashboard.llm.gateway import ToolGateway
+from silicore_dashboard.llm.policy import ProtectionPolicy
 
 policy = ProtectionPolicy(
     denied_tools={"target_select_core"},
@@ -476,7 +476,7 @@ and retains its documented multi-client check/execute limitation.
 
 ## Auditor approval
 
-`pyGdbClient.llm.approval` defines immutable `ApprovalRequest` and
+`silicore_dashboard.llm.approval` defines immutable `ApprovalRequest` and
 `ApprovalResponse` objects. For `require_approval`, the gateway creates a new
 request **inside its execution lock**, before dispatching even a metadata prefix.
 The request contains a canonical, detached JSON snapshot of:
@@ -501,8 +501,8 @@ the gateway, or its transport.
 For the dashboard, wire the existing application instance as follows:
 
 ```python
-from pyGdbClient.llm.gateway import ToolGateway
-from pyGdbClient.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.gateway import ToolGateway
+from silicore_dashboard.llm.policy import ProtectionPolicy
 
 gateway = ToolGateway(
     app.client,
@@ -513,7 +513,7 @@ gateway = ToolGateway(
 # A later orchestrator calls await gateway.execute(plan, context).
 ```
 
-`PyGdbClientApp.request_plan_approval()` opens `ApprovalScreen`, displaying the
+`SilicoreDashboardApp.request_plan_approval()` opens `ApprovalScreen`, displaying the
 entire snapshot in a scrollable modal. All proposed text is literal, without
 Rich markup or ANSI interpretation. **Reject** has initial focus: Enter rejects,
 Escape rejects, and only the explicit **Approve entire chain** button approves.
@@ -540,11 +540,11 @@ CLI wires everything together in a later increment.
 
 ## Agent orchestrator
 
-`pyGdbClient.llm.orchestrator.AgentOrchestrator` runs one auditor request at a
+`silicore_dashboard.llm.orchestrator.AgentOrchestrator` runs one auditor request at a
 time between an `LlmSession` and a `ToolGateway`:
 
 ```python
-from pyGdbClient.llm.orchestrator import AgentBudget, AgentOrchestrator
+from silicore_dashboard.llm.orchestrator import AgentBudget, AgentOrchestrator
 
 agent = AgentOrchestrator(
     session,                 # from provider.open_session(...)
@@ -697,7 +697,7 @@ order and can broadcast notifications. Provider behaviour is scripted with
 
 ## GitHub Copilot provider
 
-`pyGdbClient.llm.copilot.CopilotProvider` implements `LlmProvider` using the
+`silicore_dashboard.llm.copilot.CopilotProvider` implements `LlmProvider` using the
 optional `github-copilot-sdk` package (imported as `copilot`). Importing the
 adapter or running the dashboard does not import the SDK or start a runtime.
 The base installation remains usable without Copilot.
@@ -739,7 +739,7 @@ Two modes are supported:
 - **Existing CLI login** (no explicit token): sign in outside the dashboard
   using `copilot login`, including its browser/device authorization flow.
   The provider sets `use_logged_in_user=True`. Credentials remain managed by
-  the CLI; pyGdbClient does not run a shell login command, collect a password,
+  the CLI; silicore-dashboard does not run a shell login command, collect a password,
   open a browser automatically or read the CLI's credential files.
 - **Explicit GitHub token**: pass `github_token` from an application-owned
   secret source. It is passed to the SDK in memory, excluded from the
@@ -752,7 +752,7 @@ For example, after explicitly provisioning the runtime:
 ```python
 import os
 from pathlib import Path
-from pyGdbClient.llm.copilot import CopilotConfig, CopilotProvider
+from silicore_dashboard.llm.copilot import CopilotConfig, CopilotProvider
 
 provider = CopilotProvider(
     CopilotConfig(
@@ -840,7 +840,7 @@ Copilot can use the same local `read`, `glob` and `grep` tools as OpenCode,
 but **only with explicit opt-in**:
 
 ```console
-pyGdbClient ws://localhost:1235 --llm github-copilot \
+silicore-dashboard ws://localhost:1235 --llm github-copilot \
     --copilot-runtime /absolute/path/to/copilot-runtime \
     --copilot-allow-project-sources
 ```
@@ -901,7 +901,7 @@ raw memory and register values are disclosed as read.
 
 ## OpenAI-compatible provider
 
-`pyGdbClient.llm.openai_compat.OpenAiProvider` implements `LlmProvider` for
+`silicore_dashboard.llm.openai_compat.OpenAiProvider` implements `LlmProvider` for
 servers exposing the OpenAI chat-completions API, such as Ollama
 (`http://host:11434/v1`), llama.cpp's `llama-server` or vLLM on the LAN.
 Importing the adapter or running the dashboard does not import `httpx`; the
@@ -915,14 +915,14 @@ Install the extra, then select the provider with its endpoint and model:
 
 ```console
 python -m pip install '.[openai]'
-pyGdbClient ws://192.0.2.15:1234 --llm openai \
+silicore-dashboard ws://192.0.2.15:1234 --llm openai \
     --openai-url http://ollama.lan:11434/v1 --openai-model llama3.2:latest
 ```
 
 For a local Ollama instance and persistent conversation storage:
 
 ```console
-pyGdbClient --llm openai --llm-store llama.sqlite \
+silicore-dashboard --llm openai --llm-store llama.sqlite \
     --openai-url http://localhost:11434/v1 --openai-model llama3.2:latest \
     ws://localhost:1235
 ```
@@ -996,15 +996,15 @@ OpenAI-compatible URL is not by itself proof of a local or trustworthy model.
 
 ## OpenCode V2 provider
 
-`pyGdbClient.llm.opencode.OpenCodeProvider` connects to an **already running
+`silicore_dashboard.llm.opencode.OpenCodeProvider` connects to an **already running
 OpenCode V2 server**. OpenCode acts as a proxy to its configured model, which
 can itself run on another machine, for example Ollama on the local network.
-pyGdbClient neither installs nor starts OpenCode or the model server. The
+silicore-dashboard neither installs nor starts OpenCode or the model server. The
 OpenCode V1 server API is not supported.
 
 ### Setup
 
-Install the optional HTTP client in the pyGdbClient environment:
+Install the optional HTTP client in the silicore-dashboard environment:
 
 ```console
 python -m pip install '.[opencode]'
@@ -1039,7 +1039,7 @@ Then connect the client to **OpenCode**, not directly to Ollama:
 
 ```console
 export OPENCODE_PASSWORD='<server password>'
-pyGdbClient ws://localhost:1234 --llm opencode \
+silicore-dashboard ws://localhost:1234 --llm opencode \
     --opencode-url http://opencode.lan:4096 \
     --opencode-password-env OPENCODE_PASSWORD \
     --opencode-model ollama/llama3.2:latest
@@ -1048,7 +1048,7 @@ pyGdbClient ws://localhost:1234 --llm opencode \
 Alternatively, store the password in a protected local file and supply its path:
 
 ```console
-pyGdbClient ws://localhost:1235 --llm opencode \
+silicore-dashboard ws://localhost:1235 --llm opencode \
     --opencode-url http://localhost:49374 \
     --opencode-password-file ~/.config/opencode/client-password
 ```
@@ -1073,7 +1073,7 @@ Use an authenticated, trusted network and HTTPS or a protected tunnel for
 remote access: Basic authentication over plain HTTP does not encrypt either
 the password or audit data. The OpenCode server, its plugins and its configured
 model provider can receive the masked target and audit context, prompts and
-approved observations. Their logs and retention are outside pyGdbClient's
+approved observations. Their logs and retention are outside silicore-dashboard's
 control. Masking remains best effort and is not a security boundary.
 
 ### Structured tool handoff
@@ -1168,7 +1168,7 @@ The dashboard has a second prompt, below the command prompt, dedicated to the
 agent. It is enabled by selecting a provider when starting the client:
 
 ```console
-pyGdbClient ws://192.0.2.15:1234 --llm github-copilot \
+silicore-dashboard ws://192.0.2.15:1234 --llm github-copilot \
     --copilot-runtime /absolute/path/printed/by/download-runtime/copilot-runtime
 ```
 
@@ -1258,7 +1258,7 @@ unsupported.
 
 ### Session opening
 
-`pyGdbClient.llm.controller.AgentController` owns the lifecycle independently
+`silicore_dashboard.llm.controller.AgentController` owns the lifecycle independently
 of Textual, so other front ends can reuse it. Opening a session:
 
 1. checks the provider status; a provider that is unavailable, or whose
@@ -1289,7 +1289,7 @@ pending approval, then closes the conversation, the provider and the store.
 
 ### Adding a provider
 
-`pyGdbClient.llm.registry` holds `ProviderFactory` objects. A factory declares
+`silicore_dashboard.llm.registry` holds `ProviderFactory` objects. A factory declares
 its own launcher options, prefixed by its name, and builds an `LlmProvider`
 from the parsed options and the environment without network access:
 
@@ -1320,7 +1320,7 @@ the gateway, the RPC client, the approval callback or the store.
 Masking is enabled by default. For complete analysis of a test target, use
 the explicit [test-data analysis mode](#test-data-analysis-mode) below.
 
-`pyGdbClient.llm.confidentiality.Redactor` replaces every match of its rules
+`silicore_dashboard.llm.confidentiality.Redactor` replaces every match of its rules
 with `[REDACTED:<rule>]` in everything the provider receives: the session
 snapshot (descriptive strings only; context identifier and addresses are kept),
 the audit context (every string value; keys, numbers and structure are kept),
@@ -1354,7 +1354,7 @@ usable by the model. Enable `--llm-test-data` when analysing a target containing
 only test data and **test cryptographic material**:
 
 ```console
-pyGdbClient ws://192.0.2.15:1234 --llm github-copilot \
+silicore-dashboard ws://192.0.2.15:1234 --llm github-copilot \
     --copilot-runtime /absolute/path/to/copilot-runtime --llm-test-data
 ```
 
@@ -1391,7 +1391,7 @@ with the count at or above the limit, a notice is written and the request
 continues in a new conversation, exactly as `/compact` does:
 
 1. the previous conversation is closed and a fresh snapshot is read;
-2. `pyGdbClient.llm.recollection.build_recollection` builds, from its journal,
+2. `silicore_dashboard.llm.recollection.build_recollection` builds, from its journal,
    a recollection of at most 12000 characters: the newest entries in
    chronological order, each clipped to 600 characters, an earlier
    recollection limited to half the budget, the count of omitted entries and

@@ -5,14 +5,14 @@
 
 import pytest
 
-from pyGdbClient.llm.contracts import JsonObject
-from pyGdbClient.llm.recollection import (
+from silicore_dashboard.llm.contracts import JsonObject
+from silicore_dashboard.llm.recollection import (
     MAX_ENTRY_CHARS,
     MIN_RECOLLECTION_CHARS,
     RECOLLECTION_HEADER,
     build_recollection,
 )
-from pyGdbClient.llm.store import EntryKind, HistoryEntry
+from silicore_dashboard.llm.store import EntryKind, HistoryEntry
 
 
 def _entry(

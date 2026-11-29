@@ -317,7 +317,7 @@ No additional structured memory-map RPC is introduced in this version.
 
 `memmap` is registered alongside the other toolkit commands in
 `toolkit.commands`; its full syntax and safety notes are returned by
-`toolkit.help` with `{"command":"memmap"}`. In pyGdbClient, enter the command
+`toolkit.help` with `{"command":"memmap"}`. In silicore-dashboard, enter the command
 unchanged in the normal prompt. Its Rich tables, identity evidence, errors and
 sampling results appear in the common command-output panel. The client does
 not intercept memory commands or parse their arguments.

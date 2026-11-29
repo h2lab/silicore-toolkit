@@ -8,12 +8,12 @@ from collections.abc import Callable
 from textual.pilot import Pilot
 from textual.widgets import Input, RichLog
 
-from pyGdbClient.app import PyGdbClientApp
-from pyGdbClient.llm.approval_screen import ApprovalScreen
-from pyGdbClient.llm.controller import AgentSettings
+from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.llm.approval_screen import ApprovalScreen
+from silicore_dashboard.llm.controller import AgentSettings
 
 
-class AgentApp(PyGdbClientApp):
+class AgentApp(SilicoreDashboardApp):
     """Dashboard connecting its transport without the periodic target refresh."""
 
     def __init__(self, url: str, agent: AgentSettings | None, *, connect: bool = True) -> None:
@@ -27,12 +27,12 @@ class AgentApp(PyGdbClientApp):
             self._connected = True
 
 
-def output(app: PyGdbClientApp) -> str:
+def output(app: SilicoreDashboardApp) -> str:
     """Return the central console text."""
     return "\n".join(str(line) for line in app.query_one("#command-output", RichLog).lines)
 
 
-async def type_agent(pilot: Pilot[None], app: PyGdbClientApp, text: str) -> None:
+async def type_agent(pilot: Pilot[None], app: SilicoreDashboardApp, text: str) -> None:
     """Submit one line in the agent prompt."""
     field = app.query_one("#agent-command", Input)
     field.focus()
@@ -49,7 +49,7 @@ async def until(pilot: Pilot[None], condition: Callable[[], bool]) -> None:
     raise AssertionError("condition not reached")
 
 
-async def decide(pilot: Pilot[None], app: PyGdbClientApp, *, approve: bool) -> str:
+async def decide(pilot: Pilot[None], app: SilicoreDashboardApp, *, approve: bool) -> str:
     """Wait for the approval modal, return its details and answer it by clicking."""
     await until(pilot, lambda: isinstance(app.screen, ApprovalScreen))
     screen = app.screen

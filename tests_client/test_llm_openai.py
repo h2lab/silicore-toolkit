@@ -11,9 +11,9 @@ from typing import Any
 import httpx
 import pytest
 
-from pyGdbClient.llm.contracts import ToolDefinition, ToolResult
-from pyGdbClient.llm.openai_compat import OpenAiConfig, OpenAiProvider
-from pyGdbClient.llm.provider import (
+from silicore_dashboard.llm.contracts import ToolDefinition, ToolResult
+from silicore_dashboard.llm.openai_compat import OpenAiConfig, OpenAiProvider
+from silicore_dashboard.llm.provider import (
     AuthenticationState,
     ProviderCancelledError,
     ProviderError,

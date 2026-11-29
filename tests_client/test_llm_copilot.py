@@ -19,18 +19,18 @@ from copilot.generated.rpc import ServerRpc
 from copilot.session_events import SessionEvent
 import pytest
 
-from pyGdbClient.audit import AuditContextManager
-from pyGdbClient.llm import copilot as adapter
-from pyGdbClient.llm.approval import ApprovalRequest, ApprovalResponse
-from pyGdbClient.llm.contracts import JsonObject, ToolCall, ToolDefinition, ToolResult
-from pyGdbClient.llm.controller import AgentController, AgentSettings
-from pyGdbClient.llm.copilot import CopilotConfig, CopilotProvider, RUNTIME_VERSION
-from pyGdbClient.llm.gateway import ToolGateway
-from pyGdbClient.llm.orchestrator import AgentNotice, AgentOrchestrator, AgentPlan, AgentToolResults
-from pyGdbClient.llm.policy import ProtectionPolicy
-from pyGdbClient.llm.store import ContextStore
-from pyGdbClient.llm.tools import ToolCatalogue
-from pyGdbClient.llm.provider import (
+from silicore_dashboard.audit import AuditContextManager
+from silicore_dashboard.llm import copilot as adapter
+from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
+from silicore_dashboard.llm.contracts import JsonObject, ToolCall, ToolDefinition, ToolResult
+from silicore_dashboard.llm.controller import AgentController, AgentSettings
+from silicore_dashboard.llm.copilot import CopilotConfig, CopilotProvider, RUNTIME_VERSION
+from silicore_dashboard.llm.gateway import ToolGateway
+from silicore_dashboard.llm.orchestrator import AgentNotice, AgentOrchestrator, AgentPlan, AgentToolResults
+from silicore_dashboard.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.store import ContextStore
+from silicore_dashboard.llm.tools import ToolCatalogue
+from silicore_dashboard.llm.provider import (
     AuthenticationState,
     ProviderCancelledError,
     ProviderError,
@@ -44,9 +44,9 @@ from pyGdbClient.llm.provider import (
     UserPrompt,
 )
 from test_llm_contracts import _context
-from pyGdbClient.rpc import JsonRpcClient
-from pyGdbClient.project import LoadedProject
-from pyGdbClient.project_sources import SourceRoot, SourceWorkspace
+from silicore_dashboard.rpc import JsonRpcClient
+from silicore_dashboard.project import LoadedProject
+from silicore_dashboard.project_sources import SourceRoot, SourceWorkspace
 from rpc_fakes import FakeRpcServer
 from test_audit import _loaded, _responses
 

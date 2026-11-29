@@ -14,8 +14,8 @@ import pytest
 from textual.widgets import Input, Select, Static, Tree
 from websockets.asyncio.server import ServerConnection, serve
 
-from pyGdbClient.app import PyGdbClientApp, _help_text
-from pyGdbClient.rpc import JsonRpcClient, RpcError
+from silicore_dashboard.app import SilicoreDashboardApp, _help_text
+from silicore_dashboard.rpc import JsonRpcClient, RpcError
 
 _TOOLKIT_HELP: list[dict[str, Any]] = [
     {
@@ -164,7 +164,7 @@ def test_async_gdb_console_notification_is_shown_in_command_output() -> None:
 
         async with serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            app = PyGdbClientApp(f"ws://127.0.0.1:{port}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{port}")
             async with app.run_test(size=(150, 48)) as pilot:
                 await pilot.pause(0.5)
                 await pilot.pause(0.2)
@@ -191,7 +191,7 @@ def test_command_history_up_down_and_local_listing() -> None:
 
         async with serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            app = PyGdbClientApp(f"ws://127.0.0.1:{port}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{port}")
             async with app.run_test(size=(150, 48)) as pilot:
                 await pilot.pause(0.5)
                 command_input = app.query_one("#command", Input)
@@ -229,7 +229,7 @@ def test_command_history_up_down_and_local_listing() -> None:
 
 def test_command_history_keeps_only_the_latest_40_entries() -> None:
     """Old submitted commands are discarded when the history reaches its limit."""
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     for index in range(45):
         app._remember_command(f"command-{index}")
 
@@ -253,7 +253,7 @@ def test_textual_dashboard_populates_tree_and_shows_expanded_peripheral() -> Non
 
         async with serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            app = PyGdbClientApp(f"ws://127.0.0.1:{port}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{port}")
             async with app.run_test(size=(150, 48)) as pilot:
                 await pilot.pause(0.5)
                 tree = app.query_one("#svd-tree", Tree)
@@ -288,7 +288,7 @@ def test_quit_commands_only_stop_the_server_when_all_is_requested() -> None:
 
         async with serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            app = PyGdbClientApp(f"ws://127.0.0.1:{port}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{port}")
             async with app.run_test(size=(150, 48)) as pilot:
                 await pilot.pause(0.4)
                 await pilot.click("#command")
@@ -351,7 +351,7 @@ def test_client_upload_uses_a_dedicated_rpc(tmp_path: Path) -> None:
     source = tmp_path / "firmware image.bin"
     content = b"\x00\xffbinary\n"
     source.write_bytes(content)
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     app.client.request = AsyncMock(
         return_value={"path": "/workspace/firmware image.bin", "size": len(content)}
@@ -368,7 +368,7 @@ def test_client_upload_uses_a_dedicated_rpc(tmp_path: Path) -> None:
 @pytest.mark.parametrize("command", ["ls", "ls   "])
 def test_client_ls_uses_a_dedicated_rpc(command: str) -> None:
     """Workspace listings take no arguments and never request a target refresh."""
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     app.client.request = AsyncMock(
         return_value={
@@ -392,7 +392,7 @@ def test_client_ls_uses_a_dedicated_rpc(command: str) -> None:
 @pytest.mark.parametrize("filename", ["firmware image.bin", "f" * 128])
 def test_client_erase_uses_a_dedicated_rpc(filename: str) -> None:
     """Direct auditor commands erase exactly one named workspace entry without GDB."""
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     app.client.request = AsyncMock(return_value={"path": f"/workspace/{filename}"})
     app._append_output = Mock()
@@ -437,7 +437,7 @@ def test_client_erase_uses_a_dedicated_rpc(filename: str) -> None:
 )
 def test_invalid_workspace_commands_never_reach_gdb(command: str) -> None:
     """Syntax and local file errors stay in the client output panel."""
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     app.client.request = AsyncMock()
     app._append_output = Mock()
@@ -453,7 +453,7 @@ def test_client_rejects_oversized_upload_before_sending(tmp_path: Path) -> None:
     source = tmp_path / "large.bin"
     with source.open("wb") as output:
         output.truncate(5 * 1024 * 1024 + 1)
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     app.client.request = AsyncMock()
     app._append_output = Mock()
@@ -467,7 +467,7 @@ def test_client_rejects_oversized_upload_before_sending(tmp_path: Path) -> None:
 def test_client_download_uses_chunked_rpc_and_replaces_the_destination(tmp_path: Path) -> None:
     """Downloads validate chunks and atomically replace a local file."""
     content = b"\x00\xffdump data"
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     app.client.request = AsyncMock(
         return_value={
@@ -512,7 +512,7 @@ def test_client_download_uses_chunked_rpc_and_replaces_the_destination(tmp_path:
 )
 def test_memmap_uses_the_common_command_rpc(command: str) -> None:
     """Forward all memory commands verbatim; syntax validation stays in GDB."""
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     app.client.request = AsyncMock(return_value={"class": "done", "output": ["memory evidence"]})
     app._append_output = Mock()
@@ -540,7 +540,7 @@ def test_help_command_is_handled_locally() -> None:
 
         async with serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            app = PyGdbClientApp(f"ws://127.0.0.1:{port}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{port}")
             async with app.run_test(size=(150, 48)) as pilot:
                 await pilot.pause(0.5)
                 command_count = methods.count("command.execute")
@@ -599,7 +599,7 @@ def test_core_panel_selection_and_cli_refresh(size) -> None:
                 )
 
         async with serve(handler, "127.0.0.1", 0) as server:
-            app = PyGdbClientApp(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
             async with app.run_test(size=size) as pilot:
                 await pilot.pause(0.5)
                 selector = app.query_one("#core-select", Select)
@@ -643,7 +643,7 @@ def test_core_selection_failure_restores_confirmed_core() -> None:
                     await _respond(websocket, request)
 
         async with serve(handler, "127.0.0.1", 0) as server:
-            app = PyGdbClientApp(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
             async with app.run_test(size=(150, 48)) as pilot:
                 await pilot.pause(0.5)
                 selector = app.query_one("#core-select", Select)
@@ -690,7 +690,7 @@ def test_core_inventory_unavailable_disables_selection(error) -> None:
                     await _respond(websocket, request)
 
         async with serve(handler, "127.0.0.1", 0) as server:
-            app = PyGdbClientApp(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
             async with app.run_test(size=(150, 48)) as pilot:
                 await pilot.pause(0.5)
                 assert app.query_one("#core-select", Select).disabled
@@ -730,7 +730,7 @@ def test_target_status_error_after_svd_read_stops_background_retries() -> None:
                     await _respond(websocket, request)
 
         async with serve(handler, "127.0.0.1", 0) as server:
-            app = PyGdbClientApp(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
             async with app.run_test(size=(150, 48)) as pilot:
                 await pilot.pause(0.5)
                 await app.execute_command("svd read device.svd")

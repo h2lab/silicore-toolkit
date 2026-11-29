@@ -64,7 +64,9 @@ _SDK_CALL = ContextVar("pygdb_copilot_sdk_call", default=False)
 class _SdkLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if _SDK_CALL.get():
-            record.msg = "Copilot SDK diagnostic; sensitive details suppressed by pyGdbClient."
+            record.msg = (
+                "Copilot SDK diagnostic; sensitive details suppressed by silicore-dashboard."
+            )
             record.args = ()
             record.exc_info = None
             record.exc_text = None
@@ -323,7 +325,7 @@ class CopilotProvider:
         sdk_session = await _rpc(
             client.create_session(
                 session_id=str(uuid4()),
-                client_name="pyGdbClient",
+                client_name="silicore-dashboard",
                 model=self._model,
                 tools=definitions,
                 available_tools=list(names),

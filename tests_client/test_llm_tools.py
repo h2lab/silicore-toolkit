@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from pyGdbClient.llm.contracts import ActionEffect, ToolCall
-from pyGdbClient.llm.tools import (
+from silicore_dashboard.llm.contracts import ActionEffect, ToolCall
+from silicore_dashboard.llm.tools import (
     MAX_COMMAND_CHARACTERS,
     MAX_MEMORY_READ_BYTES,
     ToolCatalogue,

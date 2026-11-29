@@ -18,9 +18,9 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
-from pyGdbClient.app import PyGdbClientApp
-from pyGdbClient.llm.approval import ApprovalRequest, ApprovalResponse
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
+from silicore_dashboard.llm.contracts import (
     ActionEffect,
     ActionPlan,
     ContextFact,
@@ -29,8 +29,8 @@ from pyGdbClient.llm.contracts import (
     TargetContext,
     ToolCall,
 )
-from pyGdbClient.llm.gateway import GatewayError, ToolGateway
-from pyGdbClient.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.gateway import GatewayError, ToolGateway
+from silicore_dashboard.llm.policy import ProtectionPolicy
 from pyGdbServer.logs import LogStore
 from pyGdbServer.mi import MiResult, MiSession, _decode_mi_string
 from pyGdbServer.rtos import RtosProjects
@@ -603,7 +603,7 @@ def test_agent_workspace_erase_requires_auditor_consent_over_websocket(
     async def exercise() -> None:
         async with serve(server._handle_connection, "127.0.0.1", 0) as listener:
             port = listener.sockets[0].getsockname()[1]
-            app = PyGdbClientApp(f"ws://127.0.0.1:{port}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{port}")
             await app.client.connect()
             try:
                 gateway = ToolGateway(
@@ -707,7 +707,7 @@ def test_client_workspace_commands_over_websocket_do_not_call_gdb(tmp_path: Path
     async def exercise() -> None:
         async with serve(server._handle_connection, "127.0.0.1", 0) as listener:
             port = listener.sockets[0].getsockname()[1]
-            app = PyGdbClientApp(f"ws://127.0.0.1:{port}")
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{port}")
             app._append_output = Mock()
             await app.client.connect()
             app._connected = True

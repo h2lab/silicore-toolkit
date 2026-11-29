@@ -28,7 +28,7 @@ reference are in [LLM integration](llm.md).
 3. Start the client with a provider:
 
    ```console
-   pyGdbClient ws://localhost:1234 --llm github-copilot \
+   silicore-dashboard ws://localhost:1234 --llm github-copilot \
        --copilot-runtime /absolute/path/printed/by/download-runtime/copilot-runtime \
        --llm-store audit.sqlite
    ```
@@ -38,7 +38,7 @@ reference are in [LLM integration](llm.md).
 
    ```console
    python -m pip install '.[openai]'
-   pyGdbClient ws://localhost:1234 --llm openai \
+   silicore-dashboard ws://localhost:1234 --llm openai \
        --openai-url http://ollama.lan:11434/v1 --openai-model qwen3 \
        --llm-store audit.sqlite
    ```
@@ -49,7 +49,7 @@ reference are in [LLM integration](llm.md).
    ```console
    python -m pip install '.[opencode]'
    export OPENCODE_PASSWORD='<server password>'
-   pyGdbClient ws://localhost:1234 --llm opencode \
+   silicore-dashboard ws://localhost:1234 --llm opencode \
        --opencode-url http://opencode.lan:4096 \
        --opencode-password-env OPENCODE_PASSWORD
    ```
@@ -84,7 +84,7 @@ reference are in [LLM integration](llm.md).
    protected file; do not use an admin token:
 
    ```console
-   pyGdbClient ws://localhost:1234 --llm openai \
+   silicore-dashboard ws://localhost:1234 --llm openai \
        --openai-url http://ollama.lan:11434/v1 --openai-model qwen3 \
        --knowledge-url http://localhost:8081 \
        --knowledge-rd-token ~/.config/pygdbknowledge/read-token
@@ -170,13 +170,13 @@ With `--llm opencode`, or with `--llm github-copilot --copilot-allow-project-sou
 and a project loaded before the agent session
 opens, the model is offered three source tools. These are **not dashboard commands**
 or the backend's native filesystem tools: ask for them in natural language in
-the **agent prompt**, and pyGdbClient validates and executes the proposed calls.
+the **agent prompt**, and silicore-dashboard validates and executes the proposed calls.
 Paths are relative to the loaded project root; `.` denotes that root.
 
 For Copilot, launch with explicit consent to disclose source results:
 
 ```console
-pyGdbClient ws://localhost:1235 --llm github-copilot \
+silicore-dashboard ws://localhost:1235 --llm github-copilot \
     --copilot-runtime /absolute/path/to/copilot-runtime \
     --copilot-allow-project-sources
 ```
@@ -375,7 +375,7 @@ and exporting an open dossier produces a provisional report. `audit` and
 `audit FILE` still show and save single snapshots.
 
 The report is validated against the installed package resource
-`pyGdbClient/schemas/audit-report-v1.schema.json`.
+`silicore_dashboard/schemas/audit-report-v1.schema.json`.
 Recognizable secrets are masked by default using the configured rules, even in
 LLM test-data mode. Review the export before sharing: masking is best effort
 and does not remove all target data, source content or paths. Use `--raw` only

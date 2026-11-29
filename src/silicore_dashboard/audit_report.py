@@ -184,7 +184,7 @@ def make_report(
 
 def write_report(path: Path, document: JsonObject) -> None:
     """Validate and atomically replace the destination with a private JSON file."""
-    schema = json.loads(files("pyGdbClient").joinpath(_SCHEMA).read_text(encoding="utf-8"))
+    schema = json.loads(files("silicore_dashboard").joinpath(_SCHEMA).read_text(encoding="utf-8"))
     try:
         Draft202012Validator(schema, format_checker=FormatChecker()).validate(document)
     except ValidationError as error:

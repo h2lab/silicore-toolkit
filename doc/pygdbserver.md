@@ -357,7 +357,7 @@ These methods load a complete RTOS build context from a remote client's
 filesystem without mounting it on the server. They do not flash the target.
 Camelot and single-image Cortex-M Zephyr builds are supported. The existing GDB command
 `rtos load-project --from <path>` continues to refer to the GDB host's filesystem.
-The pyGdbClient `project <path> <type>` command uploads from the client's filesystem.
+The silicore-dashboard `project <path> <type>` command uploads from the client's filesystem.
 Its optional Zephyr `--workspace <path>` authorizes source aliases **only on the
 client**; the server protocol and four-artifact manifest are unchanged.
 
@@ -740,8 +740,8 @@ Requests orderly shutdown of WebSocket, GDB, and the OCD.
 Install the project in the client environment and start the terminal dashboard:
 
 ```console
-pyGdbClient
-pyGdbClient ws://192.0.2.15:1234
+silicore-dashboard
+silicore-dashboard ws://192.0.2.15:1234
 ```
 
 The screen shows live OCD/GDB logs, command output, target execution state and

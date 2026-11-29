@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.llm.contracts import (
     ContextFact,
     JsonObject,
     MemoryMapContext,
@@ -25,8 +25,8 @@ from pyGdbClient.llm.contracts import (
     ToolCall,
     ToolDefinition,
 )
-from pyGdbClient.llm.controller import AgentSettings
-from pyGdbClient.llm.provider import (
+from silicore_dashboard.llm.controller import AgentSettings
+from silicore_dashboard.llm.provider import (
     LlmSession,
     ProviderEvent,
     TextDelta,
@@ -35,9 +35,9 @@ from pyGdbClient.llm.provider import (
     TurnFinished,
     UserPrompt,
 )
-from pyGdbClient.llm.recollection import RECOLLECTION_HEADER
-from pyGdbClient.llm.scripted import ScriptedProvider, ScriptedSession, ScriptedTurn
-from pyGdbClient.llm.store import ContextStore, EntryKind
+from silicore_dashboard.llm.recollection import RECOLLECTION_HEADER
+from silicore_dashboard.llm.scripted import ScriptedProvider, ScriptedSession, ScriptedTurn
+from silicore_dashboard.llm.store import ContextStore, EntryKind
 from agent_harness import AgentApp, decide, output, type_agent, until
 from rpc_fakes import FakeRpcServer
 

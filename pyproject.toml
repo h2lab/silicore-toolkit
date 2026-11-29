@@ -7,7 +7,7 @@ requires = ["setuptools>=80", "setuptools_scm>=9"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pyGdbToolkit"
+name = "silicore-toolkit"
 description = "A complete toolkit for gdb-based audit and debugging"
 dynamic = ["version"]
 requires-python = ">= 3.12"
@@ -44,13 +44,13 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/h2lab"
-Documentation = "https://pygdbtoolkit.readthedocs.io"
+Documentation = "https://silicore-toolkit.readthedocs.io"
 Repository = "https://github.com/h2lab/pyGdbToolkit"
 Issues = "https://github.com/h2lab/pyGdbToolkit/issues"
 
 [project.scripts]
 pyGdbServer = "pyGdbServer.cli:main"
-pyGdbClient = "pyGdbClient.cli:main"
+silicore-dashboard = "silicore_dashboard.cli:main"
 
 [project.optional-dependencies]
 copilot = [
@@ -80,7 +80,7 @@ dev = [
 [tool.setuptools_scm]
 
 [tool.setuptools.package-data]
-pyGdbClient = ["schemas/audit-report-v1.schema.json"]
+silicore_dashboard = ["schemas/audit-report-v1.schema.json"]
 
 [tool.black]
 line-length = 100

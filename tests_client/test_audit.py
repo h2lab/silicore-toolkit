@@ -12,23 +12,23 @@ from unittest.mock import Mock
 
 import pytest
 
-from pyGdbClient.app import PyGdbClientApp
-from pyGdbClient.audit import (
+from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.audit import (
     MAX_SVD_PERIPHERALS,
     AuditContext,
     AuditContextManager,
     AuditObservation,
     ProjectContext,
 )
-from pyGdbClient.llm.rendering import describe_audit
-from pyGdbClient.audit_report import make_report, write_report
-from pyGdbClient.llm.confidentiality import Redactor
-from pyGdbClient.llm.contracts import ContextFact, MemoryMapContext, TargetContext
-from pyGdbClient.llm.controller import AgentSettings
-from pyGdbClient.llm.provider import TextDelta, TurnFinished
-from pyGdbClient.llm.scripted import ScriptedProvider
-from pyGdbClient.project import LoadedProject, ProjectArtifact
-from pyGdbClient.rpc import RpcError
+from silicore_dashboard.llm.rendering import describe_audit
+from silicore_dashboard.audit_report import make_report, write_report
+from silicore_dashboard.llm.confidentiality import Redactor
+from silicore_dashboard.llm.contracts import ContextFact, MemoryMapContext, TargetContext
+from silicore_dashboard.llm.controller import AgentSettings
+from silicore_dashboard.llm.provider import TextDelta, TurnFinished
+from silicore_dashboard.llm.scripted import ScriptedProvider
+from silicore_dashboard.project import LoadedProject, ProjectArtifact
+from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY
 
 NOW = "2026-01-01T00:00:00+00:00"
@@ -253,7 +253,7 @@ def test_audit_is_summarized_for_the_auditor(tmp_path: Path) -> None:
 
 def test_dashboard_audit_command_displays_and_saves_the_context(tmp_path: Path) -> None:
     """``audit FILE`` refreshes from the server, summarizes, then writes local JSON."""
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     app._audit = AuditContextManager(clock=lambda: NOW)
     rpc = FakeRpc(_responses())
@@ -274,7 +274,7 @@ def test_dashboard_audit_command_displays_and_saves_the_context(tmp_path: Path) 
 
 def test_dashboard_audit_command_reports_usage_errors() -> None:
     """Extra arguments are rejected without contacting the server."""
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     rpc = FakeRpc(_responses())
     app.client.request = rpc.request  # type: ignore[method-assign]
@@ -312,9 +312,9 @@ def test_dossier_exports_only_work_in_scope_and_survives_restart(tmp_path: Path)
         "peripherals": [peripheral] * (MAX_SVD_PERIPHERALS + 1),
     }
 
-    def dashboard() -> PyGdbClientApp:
+    def dashboard() -> SilicoreDashboardApp:
         provider = ScriptedProvider(((TextDelta("observed"), TurnFinished()),) * 2)
-        app = PyGdbClientApp("ws://localhost", AgentSettings(provider, store_path=database))
+        app = SilicoreDashboardApp("ws://localhost", AgentSettings(provider, store_path=database))
         app._connected = True
         app.client.request = FakeRpc(responses).request  # type: ignore[method-assign]
         app._append_output = Mock()

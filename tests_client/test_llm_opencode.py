@@ -11,11 +11,11 @@ from typing import Any
 import httpx
 import pytest
 
-from pyGdbClient.llm.approval import ApprovalRequest, ApprovalResponse
-from pyGdbClient.llm.contracts import ToolCall, ToolDefinition, ToolResult
-from pyGdbClient.llm.controller import AgentController, AgentSettings
-from pyGdbClient.llm.opencode import OpenCodeConfig, OpenCodeProvider
-from pyGdbClient.llm.provider import (
+from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
+from silicore_dashboard.llm.contracts import ToolCall, ToolDefinition, ToolResult
+from silicore_dashboard.llm.controller import AgentController, AgentSettings
+from silicore_dashboard.llm.opencode import OpenCodeConfig, OpenCodeProvider
+from silicore_dashboard.llm.provider import (
     AuthenticationState,
     ProviderCancelledError,
     ProviderError,
@@ -25,7 +25,7 @@ from pyGdbClient.llm.provider import (
     TurnFinished,
     UserPrompt,
 )
-from pyGdbClient.rpc import JsonRpcClient
+from silicore_dashboard.rpc import JsonRpcClient
 from rpc_fakes import FakeRpcServer
 from test_llm_contracts import _context
 

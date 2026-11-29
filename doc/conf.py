@@ -2,7 +2,7 @@ from importlib.metadata import PackageNotFoundError, version as package_version
 
 from pygments.lexers import TextLexer
 
-project = "pyGdbToolkit"
+project = "silicore-toolkit"
 author = "H2Lab Development Team"
 try:
     release = package_version(project)
@@ -28,7 +28,7 @@ html_show_sourcelink = False
 
 latex_engine = "pdflatex"
 latex_logo = "logo.png"
-latex_documents = [("index", "pyGdbToolkit-user-guide.tex", html_title, author, "manual")]
+latex_documents = [("index", "silicore-toolkit-user-guide.tex", html_title, author, "manual")]
 latex_elements = {
     "papersize": "a4paper",
     "pointsize": "10pt",

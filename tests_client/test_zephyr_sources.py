@@ -13,13 +13,13 @@ from unittest.mock import Mock
 import pytest
 import yaml
 
-from pyGdbClient.app import PyGdbClientApp
-from pyGdbClient.audit import AuditContextManager
-from pyGdbClient.llm.controller import AgentController, AgentSettings
-from pyGdbClient.llm.sources import SourceBrowser, SourceError
-from pyGdbClient.project import ProjectLoadError, load_project
-from pyGdbClient.project_sources import SourceRoot, SourceWorkspace, discover_sources
-from pyGdbClient.rpc import JsonRpcClient
+from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.audit import AuditContextManager
+from silicore_dashboard.llm.controller import AgentController, AgentSettings
+from silicore_dashboard.llm.sources import SourceBrowser, SourceError
+from silicore_dashboard.project import ProjectLoadError, load_project
+from silicore_dashboard.project_sources import SourceRoot, SourceWorkspace, discover_sources
+from silicore_dashboard.rpc import JsonRpcClient
 from pyGdbToolkit.shared.rtos.zephyr import REQUIRED
 from rpc_fakes import FakeRpcServer
 from test_audit import _responses
@@ -349,7 +349,7 @@ def test_project_transfer_and_audit_keep_source_authorization_client_side(build:
 
 def test_dashboard_parses_explicit_workspace_and_reports_authorized_aliases(build: Path) -> None:
     """The UI uses the same authorization path and records it for the next agent session."""
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     rpc = FakeProjectRpc(rtos="zephyr")
     app.client.request = rpc.request  # type: ignore[method-assign]

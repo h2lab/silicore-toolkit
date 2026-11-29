@@ -14,10 +14,10 @@ import sysconfig
 
 import pytest
 
-from pyGdbClient.audit import AuditContextManager
-from pyGdbClient.llm.sources import SourceBrowser, SourceError
-from pyGdbClient.project import LoadedProject, load_project
-from pyGdbClient.rpc import JsonRpcClient, RpcError
+from silicore_dashboard.audit import AuditContextManager
+from silicore_dashboard.llm.sources import SourceBrowser, SourceError
+from silicore_dashboard.project import LoadedProject, load_project
+from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from pyGdbServer.config import load_config
 from pyGdbServer.server import PyGdbServer
 

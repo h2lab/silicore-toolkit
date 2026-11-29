@@ -50,14 +50,14 @@ target or change its memory.
 ## Projects on a remote client
 
 The CLI path above is always resolved on the **GDB host**, even when entered
-through pyGdbClient. For a project available only on a remote client, pyGdbServer
+through silicore-dashboard. For a project available only on a remote client, pyGdbServer
 also supports the JSON-RPC sequence `rtos.project.begin`, `rtos.project.put`,
 `rtos.project.commit`, and the read-only `rtos.status` method. The server stages
 only the required build files and uses the same GDB loader as the local CLI.
 No shared filesystem or server-to-client filesystem access is needed.
 
 See [the RTOS RPC protocol](pygdbserver.md#remote-rtos-projects) for parameters,
-chunk limits and the versioned status format. In the pyGdbClient dashboard, the
+chunk limits and the versioned status format. In silicore-dashboard, the
 `project <path> <type>` command drives this sequence: it validates the project
 type against the shared registry (`camelot` or `zephyr`), uploads the declaration
 and every manifest-required build artifact from the local `<path>`, then commits

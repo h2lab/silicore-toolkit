@@ -62,7 +62,7 @@ _AGENT_HELP = (
 )
 
 
-class PyGdbClientApp(App[None]):
+class SilicoreDashboardApp(App[None]):
     """Interactive Rich dashboard and command line for pyGdbServer."""
 
     CSS = """
@@ -293,7 +293,7 @@ class PyGdbClientApp(App[None]):
                 placeholder=(
                     "Agent request in natural language | /help"
                     if self._agent is not None
-                    else "Agent disabled: start pyGdbClient with --llm <provider>"
+                    else "Agent disabled: start silicore-dashboard with --llm <provider>"
                 ),
                 id="agent-command",
             )
@@ -454,7 +454,7 @@ class PyGdbClientApp(App[None]):
     def _agent_ready(self) -> AgentController | None:
         if self._agent is None:
             self._append_output(
-                "Agent disabled: start pyGdbClient with --llm <provider>", error=True
+                "Agent disabled: start silicore-dashboard with --llm <provider>", error=True
             )
             return None
         if not self._connected:

@@ -6,7 +6,7 @@
 import pytest
 from rich.text import Text
 
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.llm.contracts import (
     ActionEffect,
     ActionPlan,
     ContextFact,
@@ -17,8 +17,8 @@ from pyGdbClient.llm.contracts import (
     ToolCall,
     ToolResult,
 )
-from pyGdbClient.llm.controller import ContextUsage, ModelListing, OpenedSession
-from pyGdbClient.llm.orchestrator import (
+from silicore_dashboard.llm.controller import ContextUsage, ModelListing, OpenedSession
+from silicore_dashboard.llm.orchestrator import (
     AgentNotice,
     AgentPlan,
     AgentRunFinished,
@@ -27,14 +27,14 @@ from pyGdbClient.llm.orchestrator import (
     RunOutcome,
     RunReason,
 )
-from pyGdbClient.llm.provider import (
+from silicore_dashboard.llm.provider import (
     AuthenticationState,
     ProviderError,
     ProviderStatus,
     ProviderUsage,
     QuotaUsage,
 )
-from pyGdbClient.llm.rendering import (
+from silicore_dashboard.llm.rendering import (
     MAX_BUFFERED_TEXT_CHARS,
     MAX_DISPLAYED_REGIONS,
     AgentTranscript,
@@ -48,7 +48,7 @@ from pyGdbClient.llm.rendering import (
     describe_usage,
     printable,
 )
-from pyGdbClient.llm.store import StoredSession
+from silicore_dashboard.llm.store import StoredSession
 
 
 def _plain(lines: list[Text]) -> list[str]:

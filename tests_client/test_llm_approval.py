@@ -11,8 +11,8 @@ from typing import Any
 
 import pytest
 
-from pyGdbClient.llm.approval import ApprovalRequest, ApprovalResponse, create_approval_request
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse, create_approval_request
+from silicore_dashboard.llm.contracts import (
     ActionEffect,
     ActionPlan,
     ContextFact,
@@ -23,9 +23,9 @@ from pyGdbClient.llm.contracts import (
     TargetContext,
     ToolCall,
 )
-from pyGdbClient.llm.gateway import GatewayCancelledError, GatewayError, ToolGateway
-from pyGdbClient.llm.policy import ProtectionPolicy
-from pyGdbClient.rpc import JsonRpcClient
+from silicore_dashboard.llm.gateway import GatewayCancelledError, GatewayError, ToolGateway
+from silicore_dashboard.llm.policy import ProtectionPolicy
+from silicore_dashboard.rpc import JsonRpcClient
 from rpc_fakes import FakeRpcServer
 
 

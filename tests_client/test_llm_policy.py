@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from pyGdbClient.llm.contracts import (
+from silicore_dashboard.llm.contracts import (
     ActionEffect,
     ActionPlan,
     ContextFact,
@@ -23,10 +23,10 @@ from pyGdbClient.llm.contracts import (
     ToolCall,
     ToolResult,
 )
-from pyGdbClient.llm.gateway import GatewayError, ToolGateway
-from pyGdbClient.llm.policy import ProtectionPolicy
-from pyGdbClient.llm.tools import PreparedCall, ToolCatalogue
-from pyGdbClient.rpc import JsonRpcClient
+from silicore_dashboard.llm.gateway import GatewayError, ToolGateway
+from silicore_dashboard.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.tools import PreparedCall, ToolCatalogue
+from silicore_dashboard.rpc import JsonRpcClient
 from rpc_fakes import FakeRpcServer
 
 

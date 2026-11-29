@@ -12,8 +12,8 @@ from tempfile import mkdtemp
 
 from websockets.exceptions import ConnectionClosed
 
-from pyGdbClient.rpc import RpcError
-from pyGdbClient.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_workspace_file
+from silicore_dashboard.rpc import RpcError
+from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_workspace_file
 
 from .approval import AuditorApprover, create_approval_request
 from .context import RpcRequester, TargetContextError, fetch_target_context

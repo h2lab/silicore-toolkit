@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 version = 1
-SPDX-PackageName = "pyGdbToolkit"
+SPDX-PackageName = "silicore-toolkit"
 SPDX-PackageSupplier = "H2Lab"
 SPDX-PackageDownloadLocation = "https://github.com/h2lab/pyGdbToolkit"
 
@@ -19,7 +19,7 @@ SPDX-FileCopyrightText = "2026 H2Lab Development Team"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
-path = "src/pyGdbClient/schemas/audit-report-v1.schema.json"
+path = "src/silicore_dashboard/schemas/audit-report-v1.schema.json"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 H2Lab Development Team"
 SPDX-License-Identifier = "Apache-2.0"

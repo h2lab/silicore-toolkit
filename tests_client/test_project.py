@@ -12,9 +12,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from pyGdbClient.app import PyGdbClientApp
-from pyGdbClient.project import ProjectLoadError, load_project, supported_project_types
-from pyGdbClient.rpc import RpcError
+from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.project import ProjectLoadError, load_project, supported_project_types
+from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, project_manifest
 from pyGdbToolkit.shared.rtos import zephyr
 
@@ -191,7 +191,7 @@ def test_zephyr_project_transfers_only_manifest_files_and_keeps_identity(tmp_pat
 def test_dashboard_zephyr_project_populates_audit_context(tmp_path: Path) -> None:
     """No RTOS branch in the dashboard is needed to load Zephyr and record its audit identity."""
     _make_zephyr_build(tmp_path)
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     rpc = FakeProjectRpc(rtos="zephyr")
     app.client.request = rpc.request  # type: ignore[method-assign]
@@ -399,7 +399,7 @@ def test_dashboard_project_command_loads_and_summarizes(tmp_path: Path) -> None:
     """The project command transfers through the client RPC and reports the result."""
     root = tmp_path / "blinky project"
     _make_project(root)
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     rpc = FakeProjectRpc()
     app.client.request = rpc.request  # type: ignore[method-assign]
@@ -431,7 +431,7 @@ def test_dashboard_project_command_loads_and_summarizes(tmp_path: Path) -> None:
 
 def test_dashboard_project_command_reports_usage_errors(tmp_path: Path) -> None:
     """Wrong arities show the usage with the supported types, without any RPC."""
-    app = PyGdbClientApp("ws://127.0.0.1:1234")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234")
     app._connected = True
     rpc = FakeProjectRpc()
     app.client.request = rpc.request  # type: ignore[method-assign]

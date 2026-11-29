@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from pyGdbClient.rpc import JsonRpcClient, RpcError
+from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
 
 

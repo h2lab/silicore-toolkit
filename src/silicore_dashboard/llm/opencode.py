@@ -242,7 +242,7 @@ class OpenCodeProvider:
         ):
             raise ProviderError(status.message)
         client = await self._connect()
-        payload: JsonObject = {"title": "pyGdbClient audit", "permissions": _DENY_TOOLS}
+        payload: JsonObject = {"title": "silicore-dashboard audit", "permissions": _DENY_TOOLS}
         if self._config.agent is not None:
             payload["agent"] = self._config.agent
         if self._config.model is not None:
