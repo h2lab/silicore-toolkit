@@ -70,10 +70,11 @@ reference are in [LLM integration](llm.md).
 
    If an agent session is already open, enter `/new` in the agent prompt.
    The local `read`, `glob` and `grep` tools can then share bounded source
-   observations without another approval. For **Copilot**, source tools are
-   disabled by default: restart the client with
-   `--copilot-allow-project-sources` in addition to `--llm github-copilot`
-   to explicitly authorize source disclosure to GitHub Copilot.
+   observations without another approval. For **Copilot** and
+   **OpenAI-compatible** endpoints, source tools are disabled by default:
+   restart the client with `--copilot-allow-project-sources` in addition to
+   `--llm github-copilot`, or with `--openai-allow-project-sources` in
+   addition to `--llm openai`, to explicitly authorize source disclosure.
    Only enable source tools for projects whose non-hidden contents may be
    disclosed to the selected backend and its model.
    See [local project source access](llm.md#local-project-source-access)
@@ -167,24 +168,29 @@ See [Zephyr support](rtos-zephyr.md#remote-client-and-audit-context).
 
 ## Reading project sources
 
-With `--llm opencode`, or with `--llm github-copilot --copilot-allow-project-sources`,
-and a project loaded before the agent session
+With `--llm opencode`, `--llm github-copilot --copilot-allow-project-sources`
+or `--llm openai --openai-allow-project-sources`, and a project loaded before the agent session
 opens, the model is offered three source tools. These are **not dashboard commands**
 or the backend's native filesystem tools: ask for them in natural language in
 the **agent prompt**, and silicore-dashboard validates and executes the proposed calls.
 Paths are relative to the loaded project root; `.` denotes that root.
 
-For Copilot, launch with explicit consent to disclose source results:
+For Copilot or an OpenAI-compatible endpoint, launch with explicit consent to
+disclose source results, for example:
 
 ```console
 silicore-dashboard ws://localhost:1235 --llm github-copilot \
     --copilot-runtime /absolute/path/to/copilot-runtime \
     --copilot-allow-project-sources
+
+silicore-dashboard ws://localhost:1235 --llm openai \
+    --openai-url http://ollama.lan:11434/v1 --openai-model qwen3 \
+    --openai-allow-project-sources
 ```
 
 Then run `project /absolute/path/to/sample-project camelot` in the command
 prompt and request source analysis in the agent prompt. Use `/new` if a
-conversation was already open. Without the flag, Copilot still receives the
+conversation was already open. Without the flag, the model still receives the
 project/target audit context and can propose target tools, but cannot use the
 source tools. `--llm-test-data` does **not** enable source access; it disables
 masking and is not appropriate for confidential sources.

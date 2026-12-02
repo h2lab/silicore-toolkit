@@ -220,6 +220,14 @@ class OpenAiProviderFactory:
             metavar="SECONDS",
             help="Timeout of each request or stream read (default: 120)",
         )
+        group.add_argument(
+            "--openai-allow-project-sources",
+            action="store_true",
+            help=(
+                "Allow read-only project tools to disclose source contents to the endpoint; "
+                "requires --llm openai and a loaded project"
+            ),
+        )
 
     def create(self, arguments: argparse.Namespace, environ: Mapping[str, str]) -> LlmProvider:
         """Resolve the endpoint, model and in-memory key, then build the provider."""

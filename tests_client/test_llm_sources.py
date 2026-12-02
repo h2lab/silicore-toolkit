@@ -18,6 +18,7 @@ from silicore_dashboard.llm import sources
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, PolicyOutcome, ToolCall
 from silicore_dashboard.llm.controller import AgentController, AgentSettings
+from silicore_dashboard.llm.orchestrator import AgentNotice
 from silicore_dashboard.llm.gateway import ToolGateway
 from silicore_dashboard.llm.policy import ProtectionPolicy
 from silicore_dashboard.llm.scripted import ScriptedProvider
@@ -28,6 +29,7 @@ from rpc_fakes import FakeRpcServer
 from test_audit import _loaded, _responses
 from test_llm_contracts import _context
 from test_llm_opencode import Server, answer, provider
+from test_llm_openai import _provider as _openai_provider, _Script, _text_turn
 
 
 def _call(browser: SourceBrowser, name: str, **arguments: Any) -> dict[str, Any]:
@@ -118,6 +120,57 @@ def test_source_consent_settings_cannot_enable_unrelated_providers() -> None:
         AgentSettings(ScriptedProvider(()), copilot_allow_project_sources=True)
     with pytest.raises(ValueError, match="must be a boolean"):
         AgentSettings(ScriptedProvider(()), copilot_allow_project_sources=1)
+    with pytest.raises(ValueError, match="requires the openai provider"):
+        AgentSettings(ScriptedProvider(()), openai_allow_project_sources=True)
+    with pytest.raises(ValueError, match="must be a boolean"):
+        AgentSettings(ScriptedProvider(()), openai_allow_project_sources=1)
+    with pytest.raises(ValueError, match="requires the github-copilot provider"):
+        AgentSettings(
+            _openai_provider(_Script()),
+            copilot_allow_project_sources=True,
+            openai_allow_project_sources=True,
+        )
+
+
+@pytest.mark.parametrize("consent", [False, True])
+def test_openai_offers_source_tools_only_with_explicit_consent(
+    consent: bool, tmp_path: Path
+) -> None:
+    script = _Script(_text_turn("Done."))
+    manager = AuditContextManager()
+    manager.set_project(_loaded(tmp_path))
+    events: list[object] = []
+
+    async def decide(request: ApprovalRequest) -> ApprovalResponse:
+        raise AssertionError("no target operations were requested")
+
+    async def run() -> None:
+        async with FakeRpcServer(_responses() | {"target.context": asdict(_context())}) as target:
+            client = JsonRpcClient(target.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(_openai_provider(script), openai_allow_project_sources=consent),
+                client,
+                approver=decide,
+                sink=events.append,
+                audit=manager,
+            )
+            try:
+                assert (await controller.submit("Explain the project")).reason == "completed"
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(run())
+    offered = {tool["function"]["name"] for tool in script.bodies[0]["tools"]}
+    assert ({"read", "glob", "grep"} <= offered) is consent
+    notices = [event.message for event in events if isinstance(event, AgentNotice)]
+    expected = (
+        "may be sent to the OpenAI-compatible endpoint"
+        if consent
+        else ("restart with --openai-allow-project-sources")
+    )
+    assert any(expected in notice for notice in notices)
 
 
 def test_source_policy_still_applies_denials_and_mixed_plan_approvals() -> None:

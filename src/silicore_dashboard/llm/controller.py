@@ -52,6 +52,15 @@ from .tools import ToolCatalogue
 _READY = {AuthenticationState.AUTHENTICATED, AuthenticationState.NOT_REQUIRED}
 _HISTORY_PAGE = 1000
 _MAX_RECALLED_ENTRIES = 4096
+# Settings fields granting source disclosure, and the provider each one applies to.
+_SOURCE_CONSENTS = {
+    "copilot_allow_project_sources": "github-copilot",
+    "openai_allow_project_sources": "openai",
+}
+_SOURCE_DISCLOSURES = {
+    "github-copilot": ("GitHub Copilot", "--copilot-allow-project-sources"),
+    "openai": ("the OpenAI-compatible endpoint", "--openai-allow-project-sources"),
+}
 
 
 class AgentControllerError(RuntimeError):
@@ -84,6 +93,9 @@ class AgentSettings:
     results from loaded projects to GitHub Copilot. It defaults to False and
     never enables native SDK filesystem tools.
 
+    ``openai_allow_project_sources`` likewise permits disclosing source-tool
+    results to an OpenAI-compatible endpoint. It defaults to False.
+
     ``metrics`` receives timestamped performance records; the default recorder
     is disabled and writes nothing.
     """
@@ -97,6 +109,7 @@ class AgentSettings:
     recollection_chars: int = 12_000
     test_data: bool = False
     copilot_allow_project_sources: bool = False
+    openai_allow_project_sources: bool = False
     knowledge: KnowledgeClient | None = None
     metrics: MetricsRecorder = field(default_factory=MetricsRecorder)
 
@@ -105,14 +118,15 @@ class AgentSettings:
         timeout = self.approval_timeout
         if not isinstance(self.test_data, bool):
             raise ValueError("test_data must be a boolean")
-        if not isinstance(self.copilot_allow_project_sources, bool):
-            raise ValueError("copilot_allow_project_sources must be a boolean")
+        for name, provider_id in _SOURCE_CONSENTS.items():
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean")
+            if getattr(self, name) and self.provider.provider_id != provider_id:
+                raise ValueError(f"{name} requires the {provider_id} provider")
         if self.knowledge is not None and not isinstance(self.knowledge, KnowledgeClient):
             raise ValueError("knowledge must be a KnowledgeClient")
         if not isinstance(self.metrics, MetricsRecorder):
             raise ValueError("metrics must be a MetricsRecorder")
-        if self.copilot_allow_project_sources and self.provider.provider_id != "github-copilot":
-            raise ValueError("copilot_allow_project_sources requires the github-copilot provider")
         if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("approval_timeout must be finite and positive")
         limit = _positive_integer(self.context_limit_chars, "context_limit_chars")
@@ -502,9 +516,7 @@ class AgentController:
             span.set(redactions=redactions, test_data=redactor is None)
         project = None if audit is None else audit.project
         sources = None
-        if project is not None and (
-            provider.provider_id == "opencode" or self._settings.copilot_allow_project_sources
-        ):
+        if project is not None and self._sources_allowed(provider.provider_id):
             with metrics.span("session.sources", session=session_id):
                 try:
                     sources = (
@@ -571,22 +583,33 @@ class AgentController:
             self._settings.test_data,
             audit,
         )
-        if provider.provider_id == "github-copilot" and project is not None:
+        disclosure = _SOURCE_DISCLOSURES.get(provider.provider_id)
+        if disclosure is not None and project is not None:
+            recipient, option = disclosure
             if sources is not None:
                 self._sink(
                     AgentNotice(
                         "Project source access enabled: read, glob and grep results may be "
-                        "sent to GitHub Copilot without another approval; masking is best effort."
+                        f"sent to {recipient} without another approval; masking is best effort."
                     )
                 )
             else:
                 self._sink(
                     AgentNotice(
-                        "Project source tools disabled for GitHub Copilot; restart with "
-                        "--copilot-allow-project-sources only if source disclosure is authorized."
+                        f"Project source tools disabled for {recipient}; restart with "
+                        f"{option} only if source disclosure is authorized."
                     )
                 )
         return self._session
+
+    def _sources_allowed(self, provider_id: str) -> bool:
+        """Return whether source tools may disclose project contents to this provider."""
+        if provider_id == "opencode":
+            return True
+        return any(
+            getattr(self._settings, name) and consent_provider == provider_id
+            for name, consent_provider in _SOURCE_CONSENTS.items()
+        )
 
     def _record_context(
         self,

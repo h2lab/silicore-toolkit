@@ -318,8 +318,9 @@ scans retain existing file/result/depth/time budgets. The server still receives
 exactly the four build artifacts, not the module inventory, workspace permission
 or source files.
 
-Use `/new` after changing the project. OpenCode and Copilot with
-`--copilot-allow-project-sources` use the same local gateway and policy;
+Use `/new` after changing the project. OpenCode, Copilot with
+`--copilot-allow-project-sources` and OpenAI-compatible endpoints with
+`--openai-allow-project-sources` use the same local gateway and policy;
 workspace authorization does not bypass provider disclosure consent. Only
 authorize trees whose filenames and contents may be disclosed to that provider.
 The native SDK has no direct filesystem access. See
