@@ -15,6 +15,7 @@ from silicore_dashboard.llm.contracts import ToolDefinition, ToolResult
 from silicore_dashboard.llm.openai_compat import OpenAiConfig, OpenAiProvider
 from silicore_dashboard.llm.provider import (
     AuthenticationState,
+    GenerationReport,
     PromptComposition,
     ProviderCancelledError,
     ProviderError,
@@ -93,7 +94,9 @@ class _Script:
 
 async def _events(session: Any, message: ProviderInput) -> list[ProviderEvent]:
     return [
-        event async for event in session.stream(message) if not isinstance(event, PromptComposition)
+        event
+        async for event in session.stream(message)
+        if not isinstance(event, (PromptComposition, GenerationReport))
     ]
 
 
@@ -267,6 +270,40 @@ def test_each_request_reports_its_composition_before_being_sent() -> None:
             len(sent),
         )
         assert prompt.input_bytes == len('{"role":"user","content":"\u00e9t\u00e9"}'.encode())
+        await provider.close()
+
+    asyncio.run(exercise())
+
+
+def test_turns_request_and_report_the_token_usage_with_their_timing() -> None:
+    """Usage is always requested; reported counts and stream timing precede TurnFinished."""
+    usage = {
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 1200,
+            "completion_tokens": 40,
+            "total_tokens": 1240,
+            "prompt_tokens_details": {"cached_tokens": 1024},
+        },
+    }
+
+    async def exercise() -> None:
+        script = _Script(
+            _sse(_fragment(0, "c1", "target_status", "{}"), _finish("tool_calls"), usage),
+            _sse(_delta("done"), _finish("stop"), {"choices": [], "usage": {"prompt_tokens": -1}}),
+        )
+        provider = _provider(script)
+        session: Any = await provider.open_session("s1", _context(), _TOOLS)
+        session._clock = iter([10.0, 10.5, 12.0, 20.0, 20.25, 21.0]).__next__
+        events = [event async for event in session.stream(UserPrompt("audit"))]
+        assert script.bodies[-1]["stream_options"] == {"include_usage": True}
+        assert events[-2:] == [
+            GenerationReport(1200, 40, 1024, 0.5, 2.0),
+            TurnFinished("tool_calls"),
+        ]
+        results = ToolResults((ToolResult("c1", "halted"),))
+        events = [event async for event in session.stream(results)]
+        assert events[-2:] == [GenerationReport(None, None, None, 0.25, 1.0), TurnFinished()]
         await provider.close()
 
     asyncio.run(exercise())
