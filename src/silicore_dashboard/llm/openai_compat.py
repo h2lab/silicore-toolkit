@@ -29,6 +29,7 @@ from .provider import (
     ProviderError,
     ProviderEvent,
     ProviderInput,
+    PromptComposition,
     ProviderStatus,
     TextDelta,
     ToolCallProposed,
@@ -42,6 +43,10 @@ _INSTALL_GUIDANCE = "Install pyGdbToolkit[openai] to enable the OpenAI-compatibl
 _LABEL = "OpenAI-compatible"
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _MAX_ERROR_BODY_BYTES = 4096
+
+
+def _json_bytes(value: JsonValue) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
 
 @dataclass(frozen=True)
@@ -327,7 +332,7 @@ class OpenAiLlmSession:
                         {"role": "tool", "tool_call_id": result.call_id, "content": content}
                     )
                 self._pending = {}
-            async for event in self._completion():
+            async for event in self._completion(rollback_length):
                 if isinstance(event, TurnFinished):
                     finished = True
                 yield event
@@ -337,13 +342,21 @@ class OpenAiLlmSession:
                 del self._messages[rollback_length:]
                 self._pending = rollback_pending
 
-    async def _completion(self) -> AsyncIterator[ProviderEvent]:
+    async def _completion(self, input_start: int) -> AsyncIterator[ProviderEvent]:
         payload: JsonObject = {"model": self._model, "messages": list(self._messages)}
         payload["stream"] = True
         if self._tools:
             payload["tools"] = list(self._tools)
             payload["tool_choice"] = "auto"
         request = self._client.build_request("POST", "chat/completions", json=payload)
+        yield PromptComposition(
+            len(self._messages),
+            _json_bytes(self._messages[0]),
+            sum(_json_bytes(message) for message in self._messages[1:input_start]),
+            sum(_json_bytes(message) for message in self._messages[input_start:]),
+            _json_bytes(self._tools),
+            len(request.content),
+        )
         response = await self._step(self._client.send(request, stream=True), "request")
         try:
             if response.status_code != 200:

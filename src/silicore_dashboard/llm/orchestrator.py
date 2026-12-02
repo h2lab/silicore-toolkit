@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from websockets.exceptions import ConnectionClosed
 
+from silicore_dashboard.metrics import MetricsRecorder, estimated_tokens
 from silicore_dashboard.rpc import RpcError
 
 from .confidentiality import Redactor
@@ -21,6 +22,7 @@ from .contracts import ActionPlan, JsonObject, PlannedAction, TargetContext, Too
 from .gateway import GatewayCancelledError, GatewayError, ToolGateway
 from .provider import (
     LlmSession,
+    PromptComposition,
     ProviderCancelledError,
     ProviderError,
     ProviderInput,
@@ -173,11 +175,14 @@ class AgentOrchestrator:
         context_client: RpcRequester | None = None,
         redactor: Redactor | None = None,
         knowledge_enabled: bool = False,
+        metrics: MetricsRecorder | None = None,
     ) -> None:
         """Bind one provider conversation to its gateway, target snapshot and sinks.
 
         A ``redactor`` masks prompts and observations before disclosure; the
         sink and the local store keep the unmasked values for the auditor.
+        ``metrics`` receives the size of each provider input and, when the
+        provider reports it, the composition of each request.
         """
         self._session = session
         self._gateway = gateway
@@ -187,6 +192,7 @@ class AgentOrchestrator:
         self._store = store
         self._context_client = context_client
         self._redactor = redactor
+        self._metrics = MetricsRecorder() if metrics is None else metrics
         self._catalogue = ToolCatalogue(include_knowledge=knowledge_enabled)
         self._task: asyncio.Task[Any] | None = None
         self._cancel_requested = False
@@ -289,6 +295,7 @@ class AgentOrchestrator:
         message: ProviderInput = UserPrompt(self._disclose_text(text_to_send))
         final_turn = False
         while True:
+            self._record_input(message, usage.rounds, len(recollection or ""))
             turn = await self._stream_turn(message, usage)
             if turn.reason == "completed":
                 if final_turn:
@@ -340,6 +347,8 @@ class AgentOrchestrator:
                         calls.append(event.call)
                     elif isinstance(event, TurnFinished):
                         finished = event
+                    elif isinstance(event, PromptComposition):
+                        self._record_prompt(event, usage.rounds)
                     else:
                         raise _Stop("provider_error", "provider sent an unknown event")
         except TimeoutError as error:
@@ -433,6 +442,43 @@ class AgentOrchestrator:
             self._store.save_context(self._session.session_id, context)
         self._context = context
         self._sink(AgentNotice(f"Target context changed; new plans use {context.context_id}"))
+
+    def _record_input(self, message: ProviderInput, round_index: int, recollection: int) -> None:
+        if isinstance(message, UserPrompt):
+            self._metrics.record(
+                "agent.input",
+                session=self._session.session_id,
+                round_index=round_index,
+                kind="prompt",
+                chars=len(message.text),
+                items=1,
+                recollection_chars=recollection,
+            )
+            return
+        self._metrics.record(
+            "agent.input",
+            session=self._session.session_id,
+            round_index=round_index,
+            kind="tool_results",
+            chars=sum(len(result.content) for result in message.results),
+            items=len(message.results),
+            errors=sum(result.is_error for result in message.results),
+        )
+
+    def _record_prompt(self, prompt: PromptComposition, round_index: int) -> None:
+        self._metrics.record(
+            "llm.prompt",
+            session=self._session.session_id,
+            round_index=round_index,
+            messages=prompt.messages,
+            system_bytes=prompt.system_bytes,
+            history_bytes=prompt.history_bytes,
+            input_bytes=prompt.input_bytes,
+            tool_schema_bytes=prompt.tool_schema_bytes,
+            request_bytes=prompt.request_bytes,
+            estimated_tokens=estimated_tokens(prompt.request_bytes),
+            estimated=True,
+        )
 
     def _disclose_text(self, text: str) -> str:
         if self._redactor is None:

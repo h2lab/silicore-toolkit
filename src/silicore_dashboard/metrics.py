@@ -20,6 +20,7 @@ from uuid import uuid4
 
 SCHEMA_VERSION = 1
 MAX_TEXT_ATTRIBUTE = 128
+BYTES_PER_TOKEN = 4
 MetricValue = int | float | bool | str | None
 
 _NAME = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*")
@@ -56,6 +57,24 @@ def _stage(stage: str) -> str:
     if not _NAME.fullmatch(stage):
         raise ValueError(f"invalid metric stage: {stage!r}")
     return stage
+
+
+def estimated_tokens(size: int) -> int:
+    """Estimate the tokens of ``size`` bytes or characters of English text and JSON.
+
+    Parameters
+    ----------
+    size : int
+        Bytes or characters to estimate.
+
+    Returns
+    -------
+    int
+        ``size / BYTES_PER_TOKEN``, rounded up. Tokenizers differ by model, so
+        records carrying this estimate also carry ``estimated=true``; the
+        tokens counted by the provider are authoritative when it reports them.
+    """
+    return math.ceil(size / BYTES_PER_TOKEN)
 
 
 class MetricSpan:
