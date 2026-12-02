@@ -642,7 +642,11 @@ replayed as authorization.
 It yields ordered `TextDelta` and complete `ToolCallProposed` events, followed
 by exactly one `TurnFinished`. The terminal reason is `tool_calls` when the turn
 proposes invocations, otherwise `completed`. Partial tool-call JSON is assembled
-and validated by adapters before it is exposed to the orchestrator.
+and validated by adapters before it is exposed to the orchestrator. Adapters
+replaying the conversation locally may also yield a `PromptComposition` before
+each request: the byte sizes of its system message, replayed history, new input
+and tool schemas, without their content, recorded as
+[performance metrics](#performance-metrics).
 
 The [orchestrator](#agent-orchestrator) collects a complete turn before executing proposals. It
 correlates tool results by call ID, and enforces the advertised schemas, call
@@ -973,7 +977,9 @@ reused call IDs, non-object or non-finite arguments, and a `tool_calls` finish
 without any call raise `ProviderError` before any `ToolCallProposed` is
 emitted. Each gateway result returns as one `role: tool` message correlated by
 `tool_call_id`; failed results are prefixed as explicit failures because the
-API carries no error flag. A turn that does not reach `TurnFinished` —
+API carries no error flag. Before each request, the session yields a
+`PromptComposition` giving the sizes of the replayed parts and of the request
+body. A turn that does not reach `TurnFinished` —
 transport failure, malformed stream, truncated (`length`) or filtered
 response, cancellation — rolls the local history back to the previous turn,
 and a pending batch stays pending so gateway results are not lost; the session
@@ -1271,6 +1277,22 @@ Opening an agent session records these stages:
 | `session.tool_schemas` | Building the tool catalogue. | `tools` |
 | `session.provider_open` | Opening the provider conversation. | |
 | `session.store` | Journaling the new session. | |
+| `session.context` | Event: composition of the context given to the provider, recorded before it is opened. | `instructions_chars` (system instructions, including the masked snapshot and audit context), `snapshot_raw_chars`, `snapshot_chars`, `audit_raw_chars`, `audit_chars` (before and after masking, `0` without audit context), `tools`, `tool_schema_chars`, `recollection_chars`, `estimated_tokens`, `estimated` |
+
+Each request to the provider records these events, with the generation round
+in `round`: `0` for the auditor request, then one more per tool round:
+
+| Stage | Measures | Attributes |
+| ----- | -------- | ---------- |
+| `agent.input` | Input sent to the provider, after masking. | `kind` (`prompt` or `tool_results`), `chars`, `items`; `recollection_chars` for a prompt, `errors` for tool results |
+| `llm.prompt` | Composition of the request, from providers that replay the conversation locally (OpenAI-compatible); Copilot and OpenCode keep the history on their side. | `messages`, `system_bytes`, `history_bytes`, `input_bytes`, `tool_schema_bytes`, `request_bytes` (whole body), `estimated_tokens`, `estimated` |
+
+Sizes named `_chars` count characters of the JSON-serialized value; sizes named
+`_bytes` count UTF-8 bytes of the compact JSON sent to the provider.
+`estimated_tokens` divides the size by four, rounded up, and is always
+accompanied by `estimated: true`: tokenizers differ by model, so it only
+compares runs of the same model, and the counts reported by the provider take
+precedence when available.
 
 ### Agent commands
 

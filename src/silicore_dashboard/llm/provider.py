@@ -129,8 +129,40 @@ class TurnFinished:
     reason: Literal["completed", "tool_calls"] = "completed"
 
 
+@dataclass(frozen=True)
+class PromptComposition:
+    """Sizes of the request about to be sent for one completion, without its content.
+
+    Providers replaying the conversation locally report it before each request.
+    Sizes are UTF-8 bytes of the compact JSON encoding of each part; the parts
+    exclude the request envelope, which ``request_bytes`` includes.
+
+    Attributes
+    ----------
+    messages : int
+        Messages in the request, including the system message.
+    system_bytes : int
+        System message, which carries the instructions and the target context.
+    history_bytes : int
+        Earlier messages of the conversation, replayed with the request.
+    input_bytes : int
+        Messages added for this request: the prompt or the tool results.
+    tool_schema_bytes : int
+        Declared tool schemas.
+    request_bytes : int
+        Whole request body.
+    """
+
+    messages: int
+    system_bytes: int
+    history_bytes: int
+    input_bytes: int
+    tool_schema_bytes: int
+    request_bytes: int
+
+
 type ProviderInput = UserPrompt | ToolResults
-type ProviderEvent = TextDelta | ToolCallProposed | TurnFinished
+type ProviderEvent = TextDelta | ToolCallProposed | TurnFinished | PromptComposition
 
 
 class ProviderError(Exception):

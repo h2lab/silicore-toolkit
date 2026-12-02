@@ -14,12 +14,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..audit import AuditContext, AuditContextManager
-from ..metrics import MetricsRecorder
+from ..metrics import MetricsRecorder, estimated_tokens
 from .approval import AuditorApprover
 from .confidentiality import TEST_DATA_WARNING, Redactor
 from .context import RpcRequester, fetch_target_context
-from .contracts import JsonObject, TargetContext
+from .contracts import JsonObject, TargetContext, ToolDefinition
 from .gateway import ToolGateway
+from .instructions import agent_instructions
 from .knowledge import KnowledgeClient
 from .orchestrator import (
     AgentBudget,
@@ -53,6 +54,10 @@ _MAX_RECALLED_ENTRIES = 4096
 
 class AgentControllerError(RuntimeError):
     """The agent cannot process the request; the message is safe to display."""
+
+
+def _json_chars(value: object) -> int:
+    return len(json.dumps(value, ensure_ascii=True, allow_nan=False))
 
 
 def _positive_integer(value: object, name: str) -> int:
@@ -464,6 +469,10 @@ class AgentController:
                 include_knowledge=self._settings.knowledge is not None,
             )
             span.set(tools=len(tools))
+        if metrics.enabled:
+            self._record_context(
+                session_id, context, disclosed, audit, audit_document, tools, recollection
+            )
         with metrics.span("session.provider_open", session=session_id):
             session = await provider.open_session(session_id, disclosed, tools, audit_document)
         try:
@@ -489,6 +498,7 @@ class AgentController:
                 context_client=self._client,
                 redactor=redactor,
                 knowledge_enabled=self._settings.knowledge is not None,
+                metrics=metrics,
             )
         except BaseException:
             await session.close()
@@ -522,6 +532,33 @@ class AgentController:
                     )
                 )
         return self._session
+
+    def _record_context(
+        self,
+        session_id: str,
+        context: TargetContext,
+        disclosed: TargetContext,
+        audit: AuditContext | None,
+        audit_document: JsonObject | None,
+        tools: tuple[ToolDefinition, ...],
+        recollection: str | None,
+    ) -> None:
+        instructions = len(agent_instructions(disclosed, audit_document))
+        schemas = sum(_json_chars(asdict(tool)) for tool in tools)
+        self._settings.metrics.record(
+            "session.context",
+            session=session_id,
+            instructions_chars=instructions,
+            snapshot_raw_chars=_json_chars(asdict(context)),
+            snapshot_chars=_json_chars(asdict(disclosed)),
+            audit_raw_chars=0 if audit is None else _json_chars(audit.to_json()),
+            audit_chars=0 if audit_document is None else _json_chars(audit_document),
+            tools=len(tools),
+            tool_schema_chars=schemas,
+            recollection_chars=len(recollection or ""),
+            estimated_tokens=estimated_tokens(instructions + schemas),
+            estimated=True,
+        )
 
     async def _close_session(self) -> None:
         orchestrator, self._orchestrator, self._session = self._orchestrator, None, None

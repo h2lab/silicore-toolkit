@@ -44,6 +44,7 @@ from silicore_dashboard.llm.knowledge import KnowledgeClient
 from silicore_dashboard.llm.provider import (
     AuthenticationState,
     LlmSession,
+    PromptComposition,
     ProviderError,
     ProviderEvent,
     ProviderStatus,
@@ -393,6 +394,61 @@ def test_session_open_records_stage_metrics_without_content(tmp_path: Path) -> N
         "server.status",
     }
     assert methods["server.status"] is True
+
+
+def test_requests_record_context_inputs_and_prompt_composition(tmp_path: Path) -> None:
+    composition = PromptComposition(4, 1000, 200, 30, 400, 1700)
+    path = tmp_path / "metrics.jsonl"
+
+    async def exercise() -> None:
+        provider = TrackedProvider(
+            (composition, *_calls(_STATUS)), (composition, *_answer("Halted."))
+        )
+        metrics = JsonlMetricsRecorder.open(path)
+        async with FakeRpcServer(_responses()) as server:
+            controller = await _controller(
+                server, provider, Recorder(), metrics=metrics, session_ids=lambda: "s-3"
+            )
+            await controller.submit("State?")
+            await controller.close()
+        metrics.close()
+
+    asyncio.run(exercise())
+    records = _metric_records(path)
+    (context,) = [record for record in records if record["stage"] == "session.context"]
+    snapshot = len(json.dumps(asdict(_context()), ensure_ascii=True))
+    tools = ToolCatalogue().definitions()
+    schemas = sum(len(json.dumps(asdict(tool), ensure_ascii=True)) for tool in tools)
+    assert context["session"] == "s-3"
+    assert context["attrs"]["snapshot_raw_chars"] == snapshot
+    assert context["attrs"]["snapshot_chars"] == snapshot
+    assert context["attrs"]["audit_chars"] == 0 and context["attrs"]["audit_raw_chars"] == 0
+    assert context["attrs"]["tools"] == len(tools)
+    assert context["attrs"]["tool_schema_chars"] == schemas
+    assert context["attrs"]["instructions_chars"] > snapshot
+    assert context["attrs"]["estimated"] is True
+    assert context["attrs"]["estimated_tokens"] == -(
+        -(context["attrs"]["instructions_chars"] + schemas) // 4
+    )
+    inputs = [record for record in records if record["stage"] == "agent.input"]
+    assert [(r["round"], r["attrs"]["kind"], r["attrs"]["items"]) for r in inputs] == [
+        (0, "prompt", 1),
+        (1, "tool_results", 1),
+    ]
+    assert inputs[0]["attrs"]["chars"] == len("State?")
+    assert inputs[1]["attrs"]["chars"] > 0 and inputs[1]["attrs"]["errors"] == 0
+    prompts = [record for record in records if record["stage"] == "llm.prompt"]
+    assert [record["round"] for record in prompts] == [0, 1]
+    assert prompts[0]["attrs"] == {
+        "messages": 4,
+        "system_bytes": 1000,
+        "history_bytes": 200,
+        "input_bytes": 30,
+        "tool_schema_bytes": 400,
+        "request_bytes": 1700,
+        "estimated_tokens": 425,
+        "estimated": True,
+    }
 
 
 def test_session_open_records_a_provider_not_ready_error(tmp_path: Path) -> None:

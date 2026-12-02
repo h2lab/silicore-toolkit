@@ -15,6 +15,7 @@ from silicore_dashboard.llm.contracts import ToolDefinition, ToolResult
 from silicore_dashboard.llm.openai_compat import OpenAiConfig, OpenAiProvider
 from silicore_dashboard.llm.provider import (
     AuthenticationState,
+    PromptComposition,
     ProviderCancelledError,
     ProviderError,
     ProviderEvent,
@@ -91,7 +92,13 @@ class _Script:
 
 
 async def _events(session: Any, message: ProviderInput) -> list[ProviderEvent]:
-    return [event async for event in session.stream(message)]
+    return [
+        event async for event in session.stream(message) if not isinstance(event, PromptComposition)
+    ]
+
+
+def _compact_bytes(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
 
 @pytest.mark.parametrize(
@@ -232,6 +239,34 @@ def test_streamed_turns_replay_the_history_with_snapshot_and_tools() -> None:
         assert roles == ["system", "user", "assistant", "user"]
         assert "target-1:snapshot-1" in body["messages"][0]["content"]
         assert body["messages"][2]["content"] == "first"
+        await provider.close()
+
+    asyncio.run(exercise())
+
+
+def test_each_request_reports_its_composition_before_being_sent() -> None:
+    """Sizes split the replayed request into system, history, new input and schemas."""
+
+    async def exercise() -> None:
+        script = _Script(_text_turn("first"), _text_turn("s\u00e9cond"))
+        provider = _provider(script)
+        session = await provider.open_session("s1", _context(), _TOOLS)
+        await _events(session, UserPrompt("hello"))
+        events = [event async for event in session.stream(UserPrompt("\u00e9t\u00e9"))]
+        prompt = events[0]
+        assert isinstance(prompt, PromptComposition)
+        sent = script.requests[-1].content
+        body = script.bodies[-1]
+        messages = body["messages"]
+        assert prompt == PromptComposition(
+            4,
+            _compact_bytes(messages[0]),
+            _compact_bytes(messages[1]) + _compact_bytes(messages[2]),
+            _compact_bytes(messages[3]),
+            _compact_bytes(body["tools"]),
+            len(sent),
+        )
+        assert prompt.input_bytes == len('{"role":"user","content":"\u00e9t\u00e9"}'.encode())
         await provider.close()
 
     asyncio.run(exercise())
@@ -547,6 +582,8 @@ def test_cancellation_interrupts_a_hanging_stream_and_rolls_back() -> None:
         received: list[ProviderEvent] = []
         with pytest.raises(ProviderCancelledError):
             async for event in session.stream(UserPrompt("hello")):
+                if isinstance(event, PromptComposition):
+                    continue
                 received.append(event)
                 await session.cancel()
         assert received == [TextDelta("partial")]
@@ -589,7 +626,7 @@ def test_concurrent_turns_are_rejected_and_close_is_idempotent() -> None:
         provider = _provider(script)
         session = await provider.open_session("s1", _context(), _TOOLS)
         stream = session.stream(UserPrompt("hello"))
-        assert isinstance(await anext(stream), TextDelta)
+        assert isinstance(await anext(stream), PromptComposition)
         with pytest.raises(ProviderError, match="already streaming"):
             await _events(session, UserPrompt("concurrent"))
         await stream.aclose()
