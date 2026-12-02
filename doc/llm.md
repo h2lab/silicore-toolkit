@@ -1207,6 +1207,7 @@ agent. Reading Copilot credits starts the runtime at dashboard startup.
 | `--llm-redact REGEX` | Also mask matches of this Python regular expression before disclosure (repeatable, at most 512 characters). |
 | `--llm-test-data` | Analyse test data without automatic masking, including test cryptographic material. Cannot be combined with `--llm-redact`. |
 | `--llm-context-limit CHARS` | Characters exchanged in one conversation before continuing in a new one (default `120000`, at least `24000`). |
+| `--metrics FILE` | Append timestamped agent performance records to this JSON Lines file (created with mode `0600`). Requires `--llm`; see [Performance metrics](#performance-metrics). |
 | `--knowledge-url URL` | pyGdbKnowledge HTTP(S) base URL; opts in to the three read-only knowledge tools. Requires `--llm`. |
 | `--knowledge-rd-token FILE` | Read a read-only pyGdbKnowledge Bearer token from a local UTF-8 file; requires `--knowledge-url`. Never put an admin token here. |
 | `--copilot-runtime PATH` | Copilot runtime executable; defaults to `$PYGDB_COPILOT_RUNTIME`. Relative paths are made absolute; nothing is downloaded. |
@@ -1227,6 +1228,32 @@ agent. Reading Copilot credits starts the runtime at dashboard startup.
 A token is never accepted on the command line, where other local users could
 read it from the process list. Invalid provider options stop the launcher with
 an error before the dashboard starts.
+
+### Performance metrics
+
+`--metrics FILE` records where the agent spends time, to benchmark a provider
+configuration such as a local model. Without it, nothing is measured or written.
+
+Each line of the file is one JSON object:
+
+| Field | Content |
+| ----- | ------- |
+| `schema` | Record format version, currently `1`. |
+| `run` | Identifier shared by all records of one dashboard run; successive runs append to the same file. |
+| `seq` | Sequence number of the record within the run. |
+| `t` | Seconds since the run started, from a monotonic clock. |
+| `stage` | Measured stage, as dotted lowercase names. |
+| `status` | `ok`, `error` or `cancelled`. |
+| `duration_s` | Duration of the stage in seconds, or `null` for an instantaneous event. |
+| `session`, `round` | Agent session and generation round, when relevant. |
+| `attrs` | Numbers, booleans and identifiers of at most 128 characters. |
+
+The first record, `metrics.start`, gives the wall-clock start time in UTC and
+the toolkit version; the last, `metrics.stop`, gives the number of records.
+Records never contain prompts, model output, tool results or target data, only
+sizes, counts, durations and identifiers. A failed stage records the exception
+class name, not its message. If the file cannot be written, recording stops and
+the launcher reports the error and exits with status 1 when the dashboard closes.
 
 ### Agent commands
 

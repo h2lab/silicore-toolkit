@@ -8,12 +8,14 @@ import asyncio
 from collections.abc import Mapping
 import os
 from pathlib import Path
+import sys
 
 from .app import SilicoreDashboardApp
 from .llm.controller import AgentSettings
 from .llm.confidentiality import Redactor
 from .llm.knowledge import KnowledgeClient, KnowledgeError, read_knowledge_token
 from .llm.registry import ProviderRegistry, default_registry
+from .metrics import JsonlMetricsRecorder, MetricsError, MetricsRecorder
 
 
 def _parser(registry: ProviderRegistry) -> argparse.ArgumentParser:
@@ -73,6 +75,12 @@ def _parser(registry: ProviderRegistry) -> argparse.ArgumentParser:
         metavar="FILE",
         help="File containing the pyGdbKnowledge read-only bearer token",
     )
+    agent.add_argument(
+        "--metrics",
+        type=Path,
+        metavar="FILE",
+        help="Append timestamped agent performance records to this JSON Lines file",
+    )
     registry.add_arguments(parser)
     return parser
 
@@ -97,9 +105,11 @@ def agent_settings(
             or arguments.llm_context_limit != AgentSettings.context_limit_chars
             or arguments.knowledge_url is not None
             or arguments.knowledge_rd_token is not None
+            or arguments.metrics is not None
         ):
             parser.error(
-                "agent options, including --knowledge-url and --knowledge-rd-token, require --llm"
+                "agent options, including --knowledge-url, --knowledge-rd-token and --metrics, "
+                "require --llm"
             )
         return None
     if arguments.llm_test_data and arguments.llm_redact:
@@ -120,6 +130,12 @@ def agent_settings(
     except KnowledgeError as error:
         parser.error(str(error))
     store = arguments.llm_store.expanduser() if arguments.llm_store is not None else None
+    metrics = MetricsRecorder()
+    if arguments.metrics is not None:
+        try:
+            metrics = JsonlMetricsRecorder.open(arguments.metrics.expanduser())
+        except OSError as error:
+            parser.error(f"--metrics: cannot open {arguments.metrics}: {error.strerror}")
     try:
         return AgentSettings(
             provider,
@@ -129,9 +145,27 @@ def agent_settings(
             test_data=arguments.llm_test_data,
             copilot_allow_project_sources=copilot_sources,
             knowledge=knowledge,
+            metrics=metrics,
         )
     except ValueError as error:
+        close_metrics(metrics)
         parser.error(f"--llm-context-limit: {error}")
+
+
+def close_metrics(metrics: MetricsRecorder) -> bool:
+    """Close the metrics destination, reporting a failure on standard error.
+
+    Returns
+    -------
+    bool
+        False when metrics were not fully written.
+    """
+    try:
+        metrics.close()
+    except MetricsError as error:
+        print(f"silicore-dashboard: {error}", file=sys.stderr)
+        return False
+    return True
 
 
 def main() -> None:
@@ -140,7 +174,12 @@ def main() -> None:
     parser = _parser(registry)
     arguments = parser.parse_args()
     agent = agent_settings(parser, arguments, registry, os.environ)
-    asyncio.run(SilicoreDashboardApp(arguments.url, agent).run_async())
+    try:
+        asyncio.run(SilicoreDashboardApp(arguments.url, agent).run_async())
+    finally:
+        metrics_failed = agent is not None and not close_metrics(agent.metrics)
+    if metrics_failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

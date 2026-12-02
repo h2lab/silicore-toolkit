@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..audit import AuditContext, AuditContextManager
+from ..metrics import MetricsRecorder
 from .approval import AuditorApprover
 from .confidentiality import TEST_DATA_WARNING, Redactor
 from .context import RpcRequester, fetch_target_context
@@ -75,6 +76,9 @@ class AgentSettings:
     ``copilot_allow_project_sources`` explicitly permits disclosing source-tool
     results from loaded projects to GitHub Copilot. It defaults to False and
     never enables native SDK filesystem tools.
+
+    ``metrics`` receives timestamped performance records; the default recorder
+    is disabled and writes nothing.
     """
 
     provider: LlmProvider
@@ -87,6 +91,7 @@ class AgentSettings:
     test_data: bool = False
     copilot_allow_project_sources: bool = False
     knowledge: KnowledgeClient | None = None
+    metrics: MetricsRecorder = field(default_factory=MetricsRecorder)
 
     def __post_init__(self) -> None:
         """Reject unbounded deadlines and inconsistent context limits."""
@@ -97,6 +102,8 @@ class AgentSettings:
             raise ValueError("copilot_allow_project_sources must be a boolean")
         if self.knowledge is not None and not isinstance(self.knowledge, KnowledgeClient):
             raise ValueError("knowledge must be a KnowledgeClient")
+        if not isinstance(self.metrics, MetricsRecorder):
+            raise ValueError("metrics must be a MetricsRecorder")
         if self.copilot_allow_project_sources and self.provider.provider_id != "github-copilot":
             raise ValueError("copilot_allow_project_sources requires the github-copilot provider")
         if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
