@@ -1215,6 +1215,29 @@ Providers without this capability show `credits not reported`; a failed read
 shows a sanitized error. Without `--llm`, the panel explains how to enable the
 agent. Reading Copilot credits starts the runtime at dashboard startup.
 
+### Token usage panel
+
+The **LLM USAGE** panel, below the credits panel, shows the tokens of the open
+conversation as reported by the provider, independently of `--metrics`:
+
+```text
+Last request: 1200 prompt (1000 cached) · 41 completion tokens
+TTFT 0.50 s · total 2.50 s
+Prefill 400 tok/s · decode 20 tok/s
+Session: 2400 prompt · 82 completion tokens in 2 request(s)
+```
+
+A request is one provider turn, so a prompt that calls tools spans several
+requests. The prefill rate is `(prompt - cached) / TTFT` and the decode rate is
+`(completion - 1) / (total - TTFT)`; each is `--` when an input is missing.
+The cached count appears only when the server reports it. Requests whose usage
+the provider did not report (Copilot, OpenCode, OpenAI-compatible servers that
+ignore `stream_options.include_usage`) are counted but add no tokens; the
+session line then ends with `(N reported)`. The panel is updated after each
+provider turn and reset when a conversation is opened or closed. `/status`
+writes the same summary below the context usage. The orchestrator delivers
+these figures as `AgentGeneration` events, which the transcript does not print.
+
 ### Launcher options
 
 | Option | Purpose |
@@ -1329,7 +1352,7 @@ Lines starting with `/` are handled locally and never sent to the model:
 | Command | Effect |
 | ------- | ------ |
 | *text* | Send a natural-language request. The first one opens a session. |
-| `/status` | Show provider readiness, authentication guidance (for example, run `copilot login`) and the session's context usage. |
+| `/status` | Show provider readiness, authentication guidance (for example, run `copilot login`), the session's context usage and its provider-reported tokens. |
 | `/list` | List the models served by the provider, marking the one used for new sessions. |
 | `/use MODEL` | Use a served model for the sessions opened afterwards; the launcher option stays the default until then. |
 | `/new` | Cancel any request, close the session and open one on a fresh target snapshot. |

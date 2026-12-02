@@ -34,6 +34,7 @@ from silicore_dashboard.llm.controller import (
 )
 from silicore_dashboard.llm.orchestrator import (
     AgentEvent,
+    AgentGeneration,
     AgentNotice,
     AgentPlan,
     AgentRunFinished,
@@ -513,6 +514,37 @@ def test_generations_record_reported_usage_and_run_totals(tmp_path: Path) -> Non
     assert outcome["attrs"]["prompt_tokens"] is None
 
 
+def test_token_usage_accumulates_reported_generations_per_session() -> None:
+    report = GenerationReport(1200, 41, 1000, 0.5, 2.5)
+
+    async def exercise() -> None:
+        recorder = Recorder()
+        provider = TrackedProvider(
+            (*_calls(_STATUS)[:-1], report, TurnFinished("tool_calls")),
+            (TextDelta("Halted."), TurnFinished()),
+            (TextDelta("Again."), report, TurnFinished()),
+        )
+        async with FakeRpcServer(_responses()) as server:
+            controller = await _controller(server, provider, recorder)
+            assert controller.tokens is None
+            await controller.submit("State?")
+            tokens = controller.tokens
+            assert tokens is not None and tokens.last is not None
+            assert (tokens.requests, tokens.reported) == (2, 1)
+            assert (tokens.prompt_tokens, tokens.completion_tokens) == (1200, 41)
+            assert not tokens.last.usage_available and tokens.last.prompt_tokens is None
+            generations = [e for e in recorder.events if isinstance(e, AgentGeneration)]
+            assert generations[0].prefill_tps == 400.0 and generations[0].decode_tps == 20.0
+            await controller.new_session()
+            assert controller.tokens is not None and controller.tokens.requests == 0
+            await controller.submit("Again?")
+            assert controller.tokens is not None and controller.tokens.prompt_tokens == 1200
+            await controller.close()
+            assert controller.tokens is None
+
+    asyncio.run(exercise())
+
+
 def test_session_open_records_a_provider_not_ready_error(tmp_path: Path) -> None:
     async def exercise() -> None:
         provider = TrackedProvider(
@@ -890,6 +922,34 @@ def _credits(app: SilicoreDashboardApp) -> str:
     return str(app.query_one("#llm-credits", Static).render())
 
 
+def _tokens(app: SilicoreDashboardApp) -> str:
+    return str(app.query_one("#llm-usage", Static).render())
+
+
+def test_usage_panel_shows_reported_tokens_after_each_request() -> None:
+    report = GenerationReport(1200, 41, 1000, 0.5, 2.5)
+
+    async def exercise() -> None:
+        provider = TrackedProvider((TextDelta("Done."), report, TurnFinished()))
+        async with FakeRpcServer(_responses()) as server:
+            app = AgentApp(server.url, AgentSettings(provider))
+            async with app.run_test(size=(110, 45)) as pilot:
+                await pilot.pause()
+                assert "none open" in _tokens(app)
+                ids = [child.id for child in app.query_one("#logs-column").children]
+                assert ids.index("llm-usage") > ids.index("llm-credits")
+                await until(pilot, lambda: app._connected)
+                await type_agent(pilot, app, "Summarize")
+                await until(pilot, lambda: "Session:" in _tokens(app))
+                assert "1200 prompt (1000 cached) · 41 completion" in _tokens(app)
+                assert "Prefill 400 tok/s · decode 20 tok/s" in _tokens(app)
+                await until(pilot, lambda: "Done." in console(app))
+                await type_agent(pilot, app, "/status")
+                await until(pilot, lambda: "in 1 request(s)" in console(app))
+
+    asyncio.run(exercise())
+
+
 def test_credits_panel_sits_below_the_ocd_log_and_refreshes_after_each_request() -> None:
     async def exercise() -> None:
         provider = CreditProvider(_answer("Done."))
@@ -938,6 +998,7 @@ def test_credits_panel_explains_disabled_agent() -> None:
         async with app.run_test(size=(110, 45)) as pilot:
             await pilot.pause()
             assert "Agent disabled" in _credits(app)
+            assert "Agent disabled" in _tokens(app)
 
     asyncio.run(exercise())
 

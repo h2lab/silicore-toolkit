@@ -9,9 +9,10 @@ from rich.text import Text
 
 from ..audit import AuditContext, AuditObservation
 from .contracts import ContextFact, JsonObject, JsonValue, TargetContext
-from .controller import ContextUsage, ModelListing, OpenedSession
+from .controller import ContextUsage, ModelListing, OpenedSession, TokenUsage
 from .orchestrator import (
     AgentEvent,
+    AgentGeneration,
     AgentNotice,
     AgentPlan,
     AgentRunFinished,
@@ -198,6 +199,41 @@ def describe_usage(usage: ContextUsage | None) -> Text:
     return Text(f"Agent session context: {usage.used} / {usage.limit} characters ({percent}%)")
 
 
+def _rate(label: str, value: float | None) -> str:
+    return f"{label} {value:.0f} tok/s" if value is not None else f"{label} --"
+
+
+def _last_generation(generation: AgentGeneration) -> list[str]:
+    ttft = "--" if generation.ttft_s is None else f"{generation.ttft_s:.2f} s"
+    timing = f"TTFT {ttft} · total {generation.duration_s:.2f} s"
+    if not generation.usage_available:
+        return ["Last request: tokens not reported by the provider", timing]
+    cached = "" if generation.cached_tokens is None else f" ({generation.cached_tokens} cached)"
+    return [
+        f"Last request: {generation.prompt_tokens} prompt{cached} · "
+        f"{generation.completion_tokens} completion tokens",
+        timing,
+        f"{_rate('Prefill', generation.prefill_tps)} · {_rate('decode', generation.decode_tps)}",
+    ]
+
+
+def describe_tokens(tokens: TokenUsage | None) -> Text:
+    """Summarize provider-reported tokens and timing of the open conversation."""
+    if tokens is None:
+        return Text("Agent session: none open")
+    if tokens.last is None:
+        return Text("Agent session tokens: no request yet")
+    lines = _last_generation(tokens.last)
+    session = (
+        f"Session: {tokens.prompt_tokens} prompt · {tokens.completion_tokens} completion "
+        f"tokens in {tokens.requests} request(s)"
+    )
+    if tokens.reported < tokens.requests:
+        session += f" ({tokens.reported} reported)"
+    lines.append(session)
+    return Text("\n".join(lines))
+
+
 def describe_sessions(sessions: tuple[StoredSession, ...]) -> list[Text]:
     """List journaled conversations that ``/resume`` can continue."""
     if not sessions:
@@ -293,6 +329,8 @@ class AgentTranscript:
 
     def feed(self, event: AgentEvent) -> list[Text]:
         """Return the lines that became complete with this event."""
+        if isinstance(event, AgentGeneration):
+            return []
         if isinstance(event, AgentText):
             self._pending += event.text
             if "\n" not in self._pending and len(self._pending) < MAX_BUFFERED_TEXT_CHARS:

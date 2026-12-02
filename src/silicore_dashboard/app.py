@@ -24,7 +24,7 @@ from .llm.approval import ApprovalRequest, ApprovalResponse
 from .llm.approval_screen import ApprovalScreen
 from .llm.contracts import JsonObject
 from .llm.controller import AgentController, AgentSettings, OpenedSession
-from .llm.orchestrator import AgentEvent
+from .llm.orchestrator import AgentEvent, AgentGeneration
 from .llm.rendering import (
     AgentTranscript,
     describe_audit,
@@ -34,6 +34,7 @@ from .llm.rendering import (
     describe_session,
     describe_sessions,
     describe_status,
+    describe_tokens,
     describe_usage,
     printable,
 )
@@ -104,7 +105,7 @@ class SilicoreDashboardApp(App[None]):
         border: tall $surface;
         scrollbar-size-vertical: 1;
     }
-    #llm-credits {
+    #llm-credits, #llm-usage {
         height: auto;
         min-height: 2;
         max-height: 12;
@@ -273,6 +274,16 @@ class SilicoreDashboardApp(App[None]):
                         else "Agent disabled: start with --llm <provider>"
                     ),
                     id="llm-credits",
+                    markup=False,
+                )
+                yield Static("LLM USAGE", classes="panel-title")
+                yield Static(
+                    (
+                        str(describe_tokens(None))
+                        if self._agent is not None
+                        else "Agent disabled: start with --llm <provider>"
+                    ),
+                    id="llm-usage",
                     markup=False,
                 )
             with Vertical(id="output-column"):
@@ -478,6 +489,7 @@ class SilicoreDashboardApp(App[None]):
         finally:
             self._agent_running -= 1
             self.refresh_credits()
+            self._update_llm_usage()
 
     async def _agent_command(self, name: str, argument: str = "") -> None:
         local = name in {"/status", "/sessions", "/list", "/use"}
@@ -492,7 +504,7 @@ class SilicoreDashboardApp(App[None]):
         try:
             if name == "/status":
                 self._write_output(describe_status(agent.provider_id, await agent.status()))
-                self._write_output([describe_usage(agent.usage)])
+                self._write_output([describe_usage(agent.usage), describe_tokens(agent.tokens)])
                 self.refresh_credits()
             elif name == "/list":
                 self._write_output(describe_models(agent.provider_id, await agent.models()))
@@ -524,12 +536,20 @@ class SilicoreDashboardApp(App[None]):
         finally:
             if not local:
                 self._agent_running -= 1
+            self._update_llm_usage()
 
     def _show_agent_session(self, session: OpenedSession) -> None:
         self._write_output(describe_session(session))
+        self._update_llm_usage()
 
     def _show_agent_event(self, event: AgentEvent) -> None:
         self._write_output(self._transcript.feed(event))
+        if isinstance(event, AgentGeneration):
+            self._update_llm_usage()
+
+    def _update_llm_usage(self) -> None:
+        if self._agent is not None and self.is_running:
+            self.query_one("#llm-usage", Static).update(describe_tokens(self._agent.tokens))
 
     def _show_agent_error(self, error: Exception) -> None:
         self._record_audit("agent_error", {"message": str(error) or type(error).__name__})
