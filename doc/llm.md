@@ -1364,6 +1364,10 @@ accompanied by `estimated: true`: tokenizers differ by model, so it only
 compares runs of the same model, and the counts reported by the provider take
 precedence when available.
 
+The benchmark report tool in `benchmarks/report.py` aggregates these files
+into per-run tables and bootstrap comparisons; its README describes the
+`bench.run` records that delimit benchmark runs.
+
 ### Agent commands
 
 Lines starting with `/` are handled locally and never sent to the model:
