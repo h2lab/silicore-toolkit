@@ -174,6 +174,7 @@ class _Usage:
     reported: int = 0
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    context_refreshes: int = 0
 
 
 @dataclass(frozen=True)
@@ -337,6 +338,7 @@ class AgentOrchestrator:
                 usage_complete=complete,
                 prompt_tokens=usage.prompt_tokens if complete else None,
                 completion_tokens=usage.completion_tokens if complete else None,
+                context_refreshes=usage.context_refreshes,
             )
             self._sink(AgentRunFinished(outcome))
             return outcome
@@ -398,7 +400,7 @@ class AgentOrchestrator:
                 results = tuple(_not_executed(call.call_id, reason) for call in calls)
             else:
                 usage.tool_calls += len(calls)
-                results = await self._execute(turn, usage.rounds)
+                results = await self._execute(turn, usage)
             self._report(results)
             message = ToolResults(self._disclose_results(results))
 
@@ -500,7 +502,8 @@ class AgentOrchestrator:
         self._unanswered = tuple(call.call_id for call in calls)
         return _Turn(text, tuple(calls), finished.reason)
 
-    async def _execute(self, turn: _Turn, round_number: int) -> tuple[ToolResult, ...]:
+    async def _execute(self, turn: _Turn, usage: _Usage) -> tuple[ToolResult, ...]:
+        round_number = usage.rounds
         invalid: dict[str, str] = {}
         for call in turn.calls:
             try:
@@ -523,7 +526,12 @@ class AgentOrchestrator:
         )
         self._sink(AgentPlan(plan))
         try:
-            results = await self._gateway.execute(plan, self._context)
+            results = await self._gateway.execute(
+                plan,
+                self._context,
+                session=self._session.session_id,
+                round_index=round_number,
+            )
             reason = "not executed: the chain stopped after a failed operation"
         except GatewayCancelledError as error:
             self._report(error.results)
@@ -538,26 +546,32 @@ class AgentOrchestrator:
             results = error.results
             reason = f"not executed: {error}"
             if error.decision is None:
-                await self._refresh_context()
+                if await self._refresh_context(round_number):
+                    usage.context_refreshes += 1
         done = {result.call_id for result in results}
         return results + tuple(
             _not_executed(call.call_id, reason) for call in turn.calls if call.call_id not in done
         )
 
-    async def _refresh_context(self) -> None:
+    async def _refresh_context(self, round_index: int) -> bool:
         if self._context_client is None:
-            return
+            return False
         try:
-            context = await fetch_target_context(self._context_client)
+            with self._metrics.span(
+                "agent.context_refresh", session=self._session.session_id, round_index=round_index
+            ) as span:
+                context = await fetch_target_context(self._context_client)
+                span.set(changed=context != self._context)
         except (RpcError, OSError, ConnectionClosed, TargetContextError) as error:
             self._sink(AgentNotice(f"Cannot refresh target context: {error}", True))
-            return
+            return True
         if context == self._context:
-            return
+            return True
         if self._store is not None:
             self._store.save_context(self._session.session_id, context)
         self._context = context
         self._sink(AgentNotice(f"Target context changed; new plans use {context.context_id}"))
+        return True
 
     def _record_input(self, message: ProviderInput, round_index: int, recollection: int) -> None:
         if isinstance(message, UserPrompt):

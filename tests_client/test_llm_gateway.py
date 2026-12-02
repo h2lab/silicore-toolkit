@@ -34,6 +34,7 @@ from silicore_dashboard.llm.gateway import (
 )
 from silicore_dashboard.llm.policy import ProtectionPolicy
 from silicore_dashboard.llm.tools import ToolValidationError
+from silicore_dashboard.metrics import JsonlMetricsRecorder
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
 
@@ -160,6 +161,97 @@ class RecordingRequester:
         if self.failure is not None:
             raise self.failure
         return self.response
+
+
+def _metrics(path: Path) -> list[dict[str, Any]]:
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return [record for record in records if record["stage"].startswith("gateway.")]
+
+
+def test_execution_records_each_stage_without_arguments_or_results(tmp_path: Path) -> None:
+    """Approval wait, snapshot checks, dispatch and serialization are measured apart."""
+    path = tmp_path / "metrics.jsonl"
+    requester = RecordingRequester(response=_mi_result(output=["x" * MAX_RESULT_BYTES]))
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        return request.respond(approved=True)
+
+    async def exercise() -> None:
+        metrics = JsonlMetricsRecorder.open(path)
+        gateway = ToolGateway(
+            requester,
+            RecordingPolicy(PolicyOutcome.REQUIRE_APPROVAL),
+            approver=approve,
+            metrics=metrics,
+        )
+        plan = _plan(
+            ToolCall("read", "memory_read", {"address": 0x20000000, "length": 4}),
+            ToolCall("cmd", "ocd_command", {"command": "reset halt"}),
+        )
+        await gateway.execute(plan, _context(), session="s-1", round_index=2)
+        metrics.close()
+
+    asyncio.run(exercise())
+    records = _metrics(path)
+    assert [record["stage"] for record in records] == [
+        "gateway.validate",
+        "gateway.policy",
+        "gateway.approval",
+        *["gateway.context", "gateway.policy", "gateway.call", "gateway.result"] * 2,
+        "gateway.execute",
+    ]
+    assert all(record["session"] == "s-1" and record["round"] == 2 for record in records)
+    assert all(record["status"] == "ok" for record in records)
+    assert [r["attrs"]["phase"] for r in records if r["stage"] == "gateway.policy"] == [
+        "initial",
+        "recheck",
+        "recheck",
+    ]
+    calls = [record["attrs"] for record in records if record["stage"] == "gateway.call"]
+    assert calls[1] == {
+        "kind": "rpc",
+        "step": 1,
+        "tool": "ocd_command",
+        "method": "command.execute",
+    }
+    result = next(record["attrs"] for record in records if record["stage"] == "gateway.result")
+    assert result["truncated"] is True and result["is_error"] is False
+    total = records[-1]["attrs"]
+    assert total["outcome"] == "require_approval" and total["steps"] == 2
+    assert (total["results"], total["errors"]) == (2, 0)
+    assert (total["context_fetches"], total["policy_checks"]) == (2, 3)
+    assert total["approval_s"] >= 0 and total["result_bytes"] == 2 * result["result_bytes"]
+    text = path.read_text(encoding="utf-8")
+    assert "reset halt" not in text and "xxxx" not in text and str(0x20000000) not in text
+
+
+def test_blocked_and_failed_executions_record_their_outcome(tmp_path: Path) -> None:
+    path = tmp_path / "metrics.jsonl"
+
+    async def exercise() -> None:
+        metrics = JsonlMetricsRecorder.open(path)
+        denied = ToolGateway(
+            RecordingRequester(), RecordingPolicy(PolicyOutcome.DENY), metrics=metrics
+        )
+        with pytest.raises(GatewayError):
+            await denied.execute(_plan(), _context())
+        failing = ToolGateway(
+            RecordingRequester(failure=RpcError(-1, "lost")), RecordingPolicy(), metrics=metrics
+        )
+        (result,) = await failing.execute(_plan(), _context())
+        assert result.is_error
+        metrics.close()
+
+    asyncio.run(exercise())
+    records = _metrics(path)
+    blocked = [record for record in records if record["stage"] == "gateway.execute"][0]
+    assert blocked["status"] == "error" and blocked["attrs"]["error"] == "GatewayError"
+    assert blocked["attrs"]["outcome"] == "deny" and blocked["attrs"]["results"] == 0
+    (call,) = [record for record in records if record["stage"] == "gateway.call"]
+    assert call["status"] == "error" and call["attrs"]["error"] == "RpcError"
+    failed = records[-1]
+    assert failed["stage"] == "gateway.execute" and failed["status"] == "ok"
+    assert (failed["attrs"]["results"], failed["attrs"]["errors"]) == (1, 1)
 
 
 def test_allow_routes_through_real_rpc_and_replaces_model_effect_claims() -> None:

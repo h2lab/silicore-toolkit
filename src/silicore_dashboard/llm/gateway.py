@@ -5,13 +5,17 @@
 
 import asyncio
 from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
 from tempfile import mkdtemp
+import time
 
 from websockets.exceptions import ConnectionClosed
 
+from silicore_dashboard.metrics import MetricSpan, MetricsRecorder, MetricValue
 from silicore_dashboard.rpc import RpcError
 from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_workspace_file
 
@@ -31,6 +35,7 @@ from .tools import PreparedCall, ToolCatalogue
 from .sources import SourceBrowser, SourceError
 
 MAX_RESULT_BYTES = 64 * 1024
+_TRUNCATED = '"truncated": true}'
 
 
 class GatewayError(RuntimeError):
@@ -98,6 +103,56 @@ def _result(call_id: str, response: object, command_result: bool) -> ToolResult:
     return ToolResult(call_id, content, is_error=response.get("class") == "error")
 
 
+@dataclass
+class _Trace:
+    """Metrics labels and counters of one plan execution."""
+
+    metrics: MetricsRecorder
+    session: str | None
+    round_index: int | None
+    context_fetches: int = 0
+    policy_checks: int = 0
+    approval_s: float | None = None
+    outcome: PolicyOutcome | None = None
+
+    def span(self, stage: str, **attributes: MetricValue) -> AbstractContextManager[MetricSpan]:
+        return self.metrics.span(
+            stage, session=self.session, round_index=self.round_index, **attributes
+        )
+
+    def evaluate(
+        self, policy: TargetPolicy, plan: ActionPlan, context: TargetContext, phase: str
+    ) -> PolicyDecision:
+        self.policy_checks += 1
+        with self.span("gateway.policy", phase=phase, steps=len(plan.steps)) as span:
+            decision = policy.evaluate(plan, context)
+            span.set(outcome=decision.outcome.value)
+        if self.outcome is None:
+            self.outcome = decision.outcome
+        return decision
+
+    def result(self, step: int, call_id: str, response: object, *, command: bool) -> ToolResult:
+        with self.span("gateway.result", step=step) as span:
+            result = _result(call_id, response, command)
+            span.set(
+                result_bytes=len(result.content),
+                truncated=result.content.endswith(_TRUNCATED),
+                is_error=result.is_error,
+            )
+        return result
+
+    def summarize(self, span: MetricSpan, results: tuple[ToolResult, ...]) -> None:
+        span.set(
+            outcome=None if self.outcome is None else self.outcome.value,
+            results=len(results),
+            errors=sum(result.is_error for result in results),
+            result_bytes=sum(len(result.content) for result in results),
+            context_fetches=self.context_fetches,
+            policy_checks=self.policy_checks,
+            approval_s=self.approval_s,
+        )
+
+
 class ToolGateway:
     """Execute validated plans with local policy and optional one-attempt auditor consent.
 
@@ -115,8 +170,14 @@ class ToolGateway:
         sources: SourceBrowser | None = None,
         sources_current: Callable[[], bool] | None = None,
         knowledge: KnowledgeClient | None = None,
+        metrics: MetricsRecorder | None = None,
     ) -> None:
-        """Bind transport, policy and an optional auditor UI with a finite deadline."""
+        """Bind transport, policy and an optional auditor UI with a finite deadline.
+
+        ``metrics`` receives the stages of each plan execution; see
+        :meth:`execute`. Records carry identifiers and sizes, never arguments
+        or results.
+        """
         if (
             isinstance(approval_timeout, bool)
             or not math.isfinite(approval_timeout)
@@ -132,15 +193,38 @@ class ToolGateway:
         self._knowledge = knowledge
         self._catalogue = ToolCatalogue(include_knowledge=knowledge is not None)
         self._lock = asyncio.Lock()
+        self._metrics = MetricsRecorder() if metrics is None else metrics
 
-    async def execute(self, plan: ActionPlan, context: TargetContext) -> tuple[ToolResult, ...]:
+    async def execute(
+        self,
+        plan: ActionPlan,
+        context: TargetContext,
+        *,
+        session: str | None = None,
+        round_index: int | None = None,
+    ) -> tuple[ToolResult, ...]:
         """Validate an entire plan, then dispatch sequentially while its context stays live.
 
         Failures during dispatch yield an error result and stop the chain without
         retry. Context/policy blocks raise GatewayError with earlier results.
         Cancellation propagates and never implies rollback of target operations.
+        ``session`` and ``round_index`` only label the recorded metrics.
         """
-        calls = tuple(self._catalogue.prepare(step.call) for step in plan.steps)
+        trace = _Trace(self._metrics, session, round_index)
+        with trace.span("gateway.execute", steps=len(plan.steps)) as span:
+            try:
+                results = await self._execute(plan, context, trace)
+            except (GatewayError, GatewayCancelledError) as error:
+                trace.summarize(span, error.results)
+                raise
+            trace.summarize(span, results)
+        return results
+
+    async def _execute(
+        self, plan: ActionPlan, context: TargetContext, trace: _Trace
+    ) -> tuple[ToolResult, ...]:
+        with trace.span("gateway.validate", steps=len(plan.steps)):
+            calls = tuple(self._catalogue.prepare(step.call) for step in plan.steps)
         plan_id, context_id, rationale = plan.plan_id, plan.target_context_id, plan.rationale
         purposes = tuple(step.purpose for step in plan.steps)
 
@@ -159,9 +243,10 @@ class ToolGateway:
             raise GatewayError("plan does not match the supplied target context")
         if self._policy is None:
             raise GatewayError("no target policy configured; execution is disabled")
+        policy = self._policy
         results: list[ToolResult] = []
         async with self._lock:
-            decision = self._policy.evaluate(normalized(), context)
+            decision = trace.evaluate(policy, normalized(), context, "initial")
             if decision.outcome not in (PolicyOutcome.ALLOW, PolicyOutcome.REQUIRE_APPROVAL) or (
                 decision.outcome is PolicyOutcome.REQUIRE_APPROVAL and self._approver is None
             ):
@@ -172,10 +257,18 @@ class ToolGateway:
             pending_call_id = None
             try:
                 if decision.outcome is PolicyOutcome.REQUIRE_APPROVAL:
-                    await self._approve(normalized(), context, decision)
-                for call in calls:
+                    started = time.perf_counter()
                     try:
-                        live = await fetch_target_context(self._client)
+                        with trace.span("gateway.approval", steps=len(calls)):
+                            await self._approve(normalized(), context, decision)
+                    finally:
+                        trace.approval_s = time.perf_counter() - started
+                for step, call in enumerate(calls):
+                    trace.context_fetches += 1
+                    try:
+                        with trace.span("gateway.context", step=step) as span:
+                            live = await fetch_target_context(self._client)
+                            span.set(changed=live != context)
                     except (RpcError, OSError, ConnectionClosed, TargetContextError) as error:
                         raise GatewayError(
                             f"cannot verify live target context: {error}", tuple(results)
@@ -184,13 +277,18 @@ class ToolGateway:
                         raise GatewayError(
                             "target context changed; replan before dispatch", tuple(results)
                         )
-                    current = self._policy.evaluate(normalized(), context)
+                    current = trace.evaluate(policy, normalized(), context, "recheck")
                     if current != decision:
                         raise GatewayError(
                             "target policy changed; a fresh assessment is required",
                             tuple(results),
                             decision=current,
                         )
+                    labels: dict[str, MetricValue] = {
+                        "step": step,
+                        "tool": call.name,
+                        "method": call.method,
+                    }
                     if call.method.startswith("knowledge."):
                         if self._knowledge is None:
                             raise GatewayError(
@@ -198,9 +296,10 @@ class ToolGateway:
                                 tuple(results),
                             )
                         try:
-                            knowledge_result = await self._knowledge.execute(
-                                call.name, json.loads(call.params_json), call.timeout
-                            )
+                            with trace.span("gateway.call", kind="knowledge", **labels):
+                                knowledge_result = await self._knowledge.execute(
+                                    call.name, json.loads(call.params_json), call.timeout
+                                )
                         except KnowledgeError as error:
                             results.append(
                                 ToolResult(
@@ -210,7 +309,9 @@ class ToolGateway:
                                 )
                             )
                             break
-                        results.append(_result(call.call_id, knowledge_result, False))
+                        results.append(
+                            trace.result(step, call.call_id, knowledge_result, command=False)
+                        )
                         continue
                     if call.method.startswith("local.source."):
                         if (
@@ -224,12 +325,15 @@ class ToolGateway:
                                 tuple(results),
                             )
                         try:
-                            source_result = await asyncio.wait_for(
-                                asyncio.to_thread(
-                                    self._sources.execute, call.name, json.loads(call.params_json)
-                                ),
-                                timeout=call.timeout,
-                            )
+                            with trace.span("gateway.call", kind="source", **labels):
+                                source_result = await asyncio.wait_for(
+                                    asyncio.to_thread(
+                                        self._sources.execute,
+                                        call.name,
+                                        json.loads(call.params_json),
+                                    ),
+                                    timeout=call.timeout,
+                                )
                         except TimeoutError:
                             results.append(
                                 ToolResult(
@@ -259,23 +363,26 @@ class ToolGateway:
                                 "open a new agent session",
                                 tuple(results),
                             )
-                        result = _result(call.call_id, source_result, False)
+                        result = trace.result(step, call.call_id, source_result, command=False)
                         results.append(result)
                         if result.is_error:
                             break
                         continue
                     pending_call_id = call.call_id
                     if call.name == "workspace_download":
-                        result = await self._download(call)
+                        with trace.span("gateway.call", kind="download", **labels) as span:
+                            result = await self._download(call)
+                            span.set(result_bytes=len(result.content), is_error=result.is_error)
                         results.append(result)
                         pending_call_id = None
                         if result.is_error:
                             break
                         continue
                     try:
-                        response = await self._client.request(
-                            call.method, json.loads(call.params_json), timeout=call.timeout + 5
-                        )
+                        with trace.span("gateway.call", kind="rpc", **labels):
+                            response = await self._client.request(
+                                call.method, json.loads(call.params_json), timeout=call.timeout + 5
+                            )
                     except (RpcError, OSError, ConnectionClosed) as error:
                         results.append(
                             _failure(
@@ -283,8 +390,11 @@ class ToolGateway:
                             )
                         )
                         break
-                    result = _result(
-                        call.call_id, response, call.method in ("command.execute", "mi.execute")
+                    result = trace.result(
+                        step,
+                        call.call_id,
+                        response,
+                        command=call.method in ("command.execute", "mi.execute"),
                     )
                     results.append(result)
                     pending_call_id = None
