@@ -26,6 +26,7 @@ from pyGdbToolkit.shared.rtos import ProjectDescription
 from websockets.exceptions import ConnectionClosed
 
 from .llm.contracts import JsonObject, JsonValue
+from .metrics import MetricsRecorder
 from .project import LoadedProject, ProjectArtifact, RpcRequester
 from .project_sources import SourceWorkspace
 from .rpc import RpcError
@@ -335,7 +336,14 @@ class AuditContextManager:
         """Forget the loaded project."""
         self._project = None
 
-    async def refresh(self, client: RpcRequester, *, detailed_svd: bool = False) -> AuditContext:
+    async def refresh(
+        self,
+        client: RpcRequester,
+        *,
+        detailed_svd: bool = False,
+        metrics: MetricsRecorder | None = None,
+        session: str | None = None,
+    ) -> AuditContext:
         """Gather a new audit context from pyGdbServer.
 
         Parameters
@@ -345,6 +353,12 @@ class AuditContextManager:
         detailed_svd : bool
             Keep the full SVD metadata for a local report, without replacing the
             compact agent snapshot.
+        metrics : MetricsRecorder or None
+            Receives ``audit.refresh`` and one ``audit.rpc`` record per server
+            method. Requests are issued concurrently but the server may serialize
+            them, so each ``audit.rpc`` duration includes its wait on the server.
+        session : str or None
+            Agent session the records belong to.
 
         Returns
         -------
@@ -353,13 +367,26 @@ class AuditContextManager:
             unavailable with their reason; this method does not raise for them.
         """
         timeout = self._timeout
-        rtos, execution, cores, svd, server = await asyncio.gather(
-            self._observe(client, "rtos.status", {"timeout": timeout}, _rtos),
-            self._observe(client, "target.status", None, _identity),
-            self._observe(client, "target.cores", {"timeout": timeout}, _identity),
-            self._observe(client, "svd.peripherals", None, _detailed_svd if detailed_svd else _svd),
-            self._observe(client, "server.status", None, _identity),
-        )
+        recorder = MetricsRecorder() if metrics is None else metrics
+        with recorder.span("audit.refresh", session=session, detailed_svd=detailed_svd):
+            rtos, execution, cores, svd, server = await asyncio.gather(
+                self._observe(
+                    client, "rtos.status", {"timeout": timeout}, _rtos, recorder, session
+                ),
+                self._observe(client, "target.status", None, _identity, recorder, session),
+                self._observe(
+                    client, "target.cores", {"timeout": timeout}, _identity, recorder, session
+                ),
+                self._observe(
+                    client,
+                    "svd.peripherals",
+                    None,
+                    _detailed_svd if detailed_svd else _svd,
+                    recorder,
+                    session,
+                ),
+                self._observe(client, "server.status", None, _identity, recorder, session),
+            )
         snapshot = AuditContext(self._clock(), self._project, rtos, execution, cores, svd, server)
         if not detailed_svd:
             self._latest = snapshot
@@ -371,13 +398,18 @@ class AuditContextManager:
         method: str,
         params: Mapping[str, JsonValue] | None,
         summarize: Callable[[JsonObject], JsonObject | str],
+        metrics: MetricsRecorder,
+        session: str | None,
     ) -> AuditObservation:
         source = f"pyGdbServer {method}"
-        try:
-            result = await client.request(method, params, timeout=self._timeout + 5)
-            data = summarize(_json_object(result, method))
-        except (RpcError, OSError, ConnectionClosed, AuditContextError) as error:
-            return AuditObservation.unavailable(source, str(error) or type(error).__name__)
+        with metrics.span("audit.rpc", session=session, method=method) as span:
+            try:
+                result = await client.request(method, params, timeout=self._timeout + 5)
+                data = summarize(_json_object(result, method))
+            except (RpcError, OSError, ConnectionClosed, AuditContextError) as error:
+                span.set(available=False, error=type(error).__name__)
+                return AuditObservation.unavailable(source, str(error) or type(error).__name__)
+            span.set(available=not isinstance(data, str))
         if isinstance(data, str):
             return AuditObservation.unavailable(source, data)
         return AuditObservation(source, data)

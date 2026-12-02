@@ -60,6 +60,7 @@ from silicore_dashboard.llm.scripted import ScriptedSession, ScriptedTurn
 from silicore_dashboard.llm.store import ContextStore, EntryKind
 from silicore_dashboard.llm.tools import ToolCatalogue
 from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.metrics import JsonlMetricsRecorder
 from silicore_dashboard.rpc import JsonRpcClient
 from agent_harness import AgentApp, type_agent, until
 from agent_harness import output as console
@@ -327,6 +328,99 @@ def test_failed_open_closes_the_provider_session(tmp_path: Path) -> None:
             await controller.close()
 
     asyncio.run(exercise())
+
+
+def _metric_records(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_session_open_records_stage_metrics_without_content(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        responses = _responses()
+        responses["server.status"] = {"ready": True, "log_file": "/srv/log?api_key=hunter2"}
+        provider = TrackedProvider(_answer("ok"))
+        audit = AuditContextManager(clock=lambda: "2026-01-01T00:00:00+00:00")
+        metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+        async with FakeRpcServer(responses) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider, metrics=metrics),
+                client,
+                approver=Recorder().approver,
+                sink=lambda event: None,
+                audit=audit,
+                session_ids=lambda: "s-1",
+            )
+            await controller.new_session()
+            await controller.close()
+        metrics.close()
+
+    asyncio.run(exercise())
+    text = (tmp_path / "metrics.jsonl").read_text(encoding="utf-8")
+    assert "hunter2" not in text and "STM32U585" not in text
+    records = {record["stage"]: record for record in _metric_records(tmp_path / "metrics.jsonl")}
+    for stage in (
+        "session.provider_status",
+        "session.target_context",
+        "audit.refresh",
+        "session.store_open",
+        "session.masking",
+        "session.tool_schemas",
+        "session.provider_open",
+        "session.store",
+    ):
+        assert records[stage]["status"] == "ok" and records[stage]["session"] == "s-1", stage
+    opened = records["session.open"]
+    assert opened["attrs"]["provider"] == "scripted"
+    assert opened["attrs"]["continuation"] is False
+    assert opened["attrs"]["redactions"] == 1 and opened["attrs"]["audit"] is True
+    assert opened["attrs"]["context_chars"] > 0
+    assert records["session.masking"]["attrs"] == {"redactions": 1, "test_data": False}
+    assert records["session.tool_schemas"]["attrs"]["tools"] == len(
+        ToolCatalogue().definitions(include_sources=False, include_knowledge=False)
+    )
+    methods = {
+        record["attrs"]["method"]: record["attrs"]["available"]
+        for record in _metric_records(tmp_path / "metrics.jsonl")
+        if record["stage"] == "audit.rpc"
+    }
+    assert set(methods) == {
+        "rtos.status",
+        "target.status",
+        "target.cores",
+        "svd.peripherals",
+        "server.status",
+    }
+    assert methods["server.status"] is True
+
+
+def test_session_open_records_a_provider_not_ready_error(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        provider = TrackedProvider(
+            _answer("never"),
+            status=ProviderStatus(True, AuthenticationState.REQUIRED, "Run 'copilot login'."),
+        )
+        metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+        async with FakeRpcServer(_responses()) as server:
+            controller = await _controller(
+                server, provider, Recorder(), metrics=metrics, session_ids=lambda: "s-2"
+            )
+            with pytest.raises(AgentControllerError, match="not ready"):
+                await controller.new_session()
+            await controller.close()
+        metrics.close()
+
+    asyncio.run(exercise())
+    records = {record["stage"]: record for record in _metric_records(tmp_path / "metrics.jsonl")}
+    assert records["session.provider_status"]["status"] == "ok"
+    assert records["session.provider_status"]["attrs"] == {
+        "available": True,
+        "authentication": "required",
+    }
+    assert records["session.open"]["status"] == "error"
+    assert records["session.open"]["attrs"]["error"] == "AgentControllerError"
+    assert "session.target_context" not in records
 
 
 def test_end_and_close_release_sessions_and_provider_idempotently() -> None:

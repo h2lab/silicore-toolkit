@@ -388,59 +388,88 @@ class AgentController:
     async def _open(self, continues: str | None = None) -> OpenedSession:
         if self._closed:
             raise AgentControllerError("agent controller is closed")
+        session_id = self._session_ids()
+        with self._settings.metrics.span(
+            "session.open",
+            session=session_id,
+            provider=self._settings.provider.provider_id,
+            continuation=continues is not None,
+        ) as span:
+            opened = await self._open_session(session_id, continues)
+            span.set(
+                context_chars=self._used,
+                redactions=opened.redactions,
+                recollection_chars=opened.recollection_chars,
+                audit=opened.audit is not None,
+            )
+        return opened
+
+    async def _open_session(self, session_id: str, continues: str | None) -> OpenedSession:
+        metrics = self._settings.metrics
         provider = self._settings.provider
-        status = await provider.status()
+        with metrics.span("session.provider_status", session=session_id) as span:
+            status = await provider.status()
+            span.set(available=status.available, authentication=status.authentication.value)
         if not status.available or status.authentication not in _READY:
             raise AgentControllerError(
                 f"provider {provider.provider_id} is not ready "
                 f"({status.authentication.value}): {status.message}"
             )
-        context = await fetch_target_context(self._client)
-        audit = None if self._audit is None else await self._audit.refresh(self._client)
-        store = self._open_store()
+        with metrics.span("session.target_context", session=session_id):
+            context = await fetch_target_context(self._client)
+        audit = None
+        if self._audit is not None:
+            audit = await self._audit.refresh(self._client, metrics=metrics, session=session_id)
+        with metrics.span("session.store_open", session=session_id):
+            store = self._open_store()
         recollection = None
         if continues is not None:
-            recollection = build_recollection(
-                continues, self._history(store, continues), self._settings.recollection_chars
-            )
+            with metrics.span("session.recollection", session=session_id) as span:
+                history = self._history(store, continues)
+                recollection = build_recollection(
+                    continues, history, self._settings.recollection_chars
+                )
+                span.set(entries=len(history), chars=len(recollection or ""))
         redactor = None if self._settings.test_data else self._settings.redactor
-        audit_document: JsonObject | None = None if audit is None else audit.to_json()
-        if redactor is None:
-            self._sink(AgentNotice(TEST_DATA_WARNING))
-            disclosed, redactions = context, 0
-        else:
-            disclosed, redactions = redactor.context(context)
-            if audit_document is not None:
-                audit_document, masked = redactor.document(audit_document)
-                redactions += masked
+        with metrics.span("session.masking", session=session_id) as span:
+            audit_document: JsonObject | None = None if audit is None else audit.to_json()
+            if redactor is None:
+                self._sink(AgentNotice(TEST_DATA_WARNING))
+                disclosed, redactions = context, 0
+            else:
+                disclosed, redactions = redactor.context(context)
+                if audit_document is not None:
+                    audit_document, masked = redactor.document(audit_document)
+                    redactions += masked
+            span.set(redactions=redactions, test_data=redactor is None)
         project = None if audit is None else audit.project
         sources = None
         if project is not None and (
             provider.provider_id == "opencode" or self._settings.copilot_allow_project_sources
         ):
-            try:
-                sources = (
-                    SourceBrowser.for_workspace(project.source_workspace)
-                    if project.source_workspace is not None
-                    else SourceBrowser(Path(project.local_root))
-                )
-            except SourceError as error:
-                raise AgentControllerError(
-                    f"cannot enable project source access: {error}"
-                ) from error
-        session_id = self._session_ids()
-        session = await provider.open_session(
-            session_id,
-            disclosed,
-            ToolCatalogue().definitions(
+            with metrics.span("session.sources", session=session_id):
+                try:
+                    sources = (
+                        SourceBrowser.for_workspace(project.source_workspace)
+                        if project.source_workspace is not None
+                        else SourceBrowser(Path(project.local_root))
+                    )
+                except SourceError as error:
+                    raise AgentControllerError(
+                        f"cannot enable project source access: {error}"
+                    ) from error
+        with metrics.span("session.tool_schemas", session=session_id) as span:
+            tools = ToolCatalogue().definitions(
                 include_sources=sources is not None,
                 include_knowledge=self._settings.knowledge is not None,
-            ),
-            audit_document,
-        )
+            )
+            span.set(tools=len(tools))
+        with metrics.span("session.provider_open", session=session_id):
+            session = await provider.open_session(session_id, disclosed, tools, audit_document)
         try:
             title = f"continues {continues}" if continues is not None else ""
-            store.create_session(session_id, provider.provider_id, context, title)
+            with metrics.span("session.store", session=session_id):
+                store.create_session(session_id, provider.provider_id, context, title)
             gateway = ToolGateway(
                 self._client,
                 ProtectionPolicy(knowledge_enabled=self._settings.knowledge is not None),

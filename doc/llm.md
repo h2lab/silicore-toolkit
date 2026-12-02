@@ -1255,6 +1255,23 @@ sizes, counts, durations and identifiers. A failed stage records the exception
 class name, not its message. If the file cannot be written, recording stops and
 the launcher reports the error and exits with status 1 when the dashboard closes.
 
+Opening an agent session records these stages:
+
+| Stage | Measures | Attributes |
+| ----- | -------- | ---------- |
+| `session.open` | The whole opening, including the stages below. | `provider`, `continuation`, `context_chars` (characters of the masked snapshot and audit context sent to the provider), `redactions`, `recollection_chars`, `audit` |
+| `session.provider_status` | Provider readiness check. | `available`, `authentication` |
+| `session.target_context` | `target.context` request. | |
+| `audit.refresh` | Audit context collection, when the dashboard has one. | `detailed_svd` |
+| `audit.rpc` | One audit request; the requests are concurrent, but the server may serialize them, so a duration includes the wait for the server. | `method`, `available` |
+| `session.store_open` | Opening the session journal. | |
+| `session.recollection` | Building the recollection of a continued session. | `entries`, `chars` |
+| `session.masking` | Masking the snapshot and audit context. | `redactions`, `test_data` |
+| `session.sources` | Enabling project source access, when allowed. | |
+| `session.tool_schemas` | Building the tool catalogue. | `tools` |
+| `session.provider_open` | Opening the provider conversation. | |
+| `session.store` | Journaling the new session. | |
+
 ### Agent commands
 
 Lines starting with `/` are handled locally and never sent to the model:
