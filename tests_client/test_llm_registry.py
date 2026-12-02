@@ -9,6 +9,7 @@ import base64
 from collections.abc import Mapping
 from importlib.metadata import distribution
 from importlib.resources import files
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -17,7 +18,7 @@ import sys
 import httpx
 import pytest
 
-from silicore_dashboard.cli import _parser, agent_settings
+from silicore_dashboard.cli import _parser, agent_settings, close_metrics
 from silicore_dashboard.llm.copilot import CopilotProvider
 from silicore_dashboard.llm.provider import LlmProvider
 from silicore_dashboard.llm.opencode import OpenCodeProvider
@@ -31,6 +32,7 @@ from silicore_dashboard.llm.registry import (
     default_registry,
 )
 from silicore_dashboard.llm.scripted import ScriptedProvider
+from silicore_dashboard.metrics import JsonlMetricsRecorder, MetricsError, MetricsRecorder
 
 
 class ScriptedFactory:
@@ -368,6 +370,44 @@ def test_confidentiality_and_context_limit_options() -> None:
     )
 
 
+def test_metrics_option_appends_jsonl_records(tmp_path: Path) -> None:
+    path = tmp_path / "metrics.jsonl"
+    registry = ProviderRegistry((ScriptedFactory(),))
+    parser, arguments = _parse(registry, "--llm", "scripted", "--metrics", str(path))
+    settings = agent_settings(parser, arguments, registry, {})
+    assert settings is not None and isinstance(settings.metrics, JsonlMetricsRecorder)
+    assert close_metrics(settings.metrics)
+    stages = [json.loads(line)["stage"] for line in path.read_text(encoding="utf-8").splitlines()]
+    assert stages == ["metrics.start", "metrics.stop"]
+
+
+def test_metrics_are_disabled_by_default() -> None:
+    registry = ProviderRegistry((ScriptedFactory(),))
+    parser, arguments = _parse(registry, "--llm", "scripted")
+    settings = agent_settings(parser, arguments, registry, {})
+    assert settings is not None and not settings.metrics.enabled
+
+
+def test_unwritable_metrics_file_exits_through_the_parser(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    registry = ProviderRegistry((ScriptedFactory(),))
+    target = str(tmp_path / "missing" / "metrics.jsonl")
+    parser, arguments = _parse(registry, "--llm", "scripted", "--metrics", target)
+    with pytest.raises(SystemExit):
+        agent_settings(parser, arguments, registry, {})
+    assert "--metrics: cannot open" in capsys.readouterr().err
+
+
+def test_metrics_write_failure_is_reported_at_exit(capsys: pytest.CaptureFixture[str]) -> None:
+    class Failing(MetricsRecorder):
+        def close(self) -> None:
+            raise MetricsError("metrics were not fully written to m.jsonl: disk full")
+
+    assert not close_metrics(Failing())
+    assert "disk full" in capsys.readouterr().err
+
+
 def test_agent_is_disabled_without_llm() -> None:
     registry = default_registry()
     parser, arguments = _parse(registry, "ws://server:1")
@@ -419,6 +459,7 @@ def test_test_data_mode_is_explicit() -> None:
         ("--llm-redact", "SN-[0-9]+"),
         ("--llm-context-limit", "50000"),
         ("--knowledge-rd-token", "read-token"),
+        ("--metrics", "metrics.jsonl"),
         ("--llm", "scripted", "--llm-redact", "("),
         ("--llm", "scripted", "--llm-redact", "a*"),
         ("--llm", "scripted", "--llm-context-limit", "100"),
