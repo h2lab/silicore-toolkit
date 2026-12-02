@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+from typing import Self
 from uuid import uuid4
 
 from ..audit import AuditContext, AuditContextManager
@@ -25,6 +26,7 @@ from .knowledge import KnowledgeClient
 from .orchestrator import (
     AgentBudget,
     AgentEvent,
+    AgentGeneration,
     AgentNotice,
     AgentOrchestrator,
     AgentSink,
@@ -143,6 +145,47 @@ class ContextUsage:
 
 
 @dataclass(frozen=True)
+class TokenUsage:
+    """Provider-reported tokens of the open conversation.
+
+    Attributes
+    ----------
+    last : AgentGeneration or None
+        The latest completed provider turn, or None before the first one.
+    requests : int
+        Completed provider turns in the conversation.
+    reported : int
+        Turns for which the provider reported the token usage.
+    prompt_tokens, completion_tokens : int
+        Tokens summed over the reported turns.
+    """
+
+    last: AgentGeneration | None = None
+    requests: int = 0
+    reported: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+    def add(self, generation: AgentGeneration) -> Self:
+        """Return the usage including ``generation``."""
+        if not generation.usage_available:
+            return type(self)(
+                generation,
+                self.requests + 1,
+                self.reported,
+                self.prompt_tokens,
+                self.completion_tokens,
+            )
+        return type(self)(
+            generation,
+            self.requests + 1,
+            self.reported + 1,
+            self.prompt_tokens + (generation.prompt_tokens or 0),
+            self.completion_tokens + (generation.completion_tokens or 0),
+        )
+
+
+@dataclass(frozen=True)
 class ModelListing:
     """Models served by the provider and the one requested for new conversations."""
 
@@ -184,6 +227,7 @@ class AgentController:
         self._store: ContextStore | None = None
         self._recollection: str | None = None
         self._used = 0
+        self._tokens = TokenUsage()
         self._closed = False
 
     @property
@@ -213,6 +257,13 @@ class AgentController:
         if self._session is None:
             return None
         return ContextUsage(self._used, self._settings.context_limit_chars)
+
+    @property
+    def tokens(self) -> TokenUsage | None:
+        """Return the open conversation's provider-reported tokens, if one is open."""
+        if self._session is None:
+            return None
+        return self._tokens
 
     async def status(self) -> ProviderStatus:
         """Report provider readiness without opening a conversation."""
@@ -388,6 +439,8 @@ class AgentController:
             self._used += len(event.text)
         elif isinstance(event, AgentToolResults):
             self._used += sum(len(result.content) for result in event.results)
+        elif isinstance(event, AgentGeneration):
+            self._tokens = self._tokens.add(event)
         self._sink(event)
 
     async def _open(self, continues: str | None = None) -> OpenedSession:
@@ -504,6 +557,7 @@ class AgentController:
             await session.close()
             raise
         self._recollection = recollection
+        self._tokens = TokenUsage()
         self._used = len(json.dumps(asdict(disclosed)))
         if audit_document is not None:
             self._used += len(json.dumps(audit_document))
@@ -564,6 +618,7 @@ class AgentController:
         orchestrator, self._orchestrator, self._session = self._orchestrator, None, None
         self._recollection = None
         self._used = 0
+        self._tokens = TokenUsage()
         if orchestrator is not None:
             await orchestrator.close()
 

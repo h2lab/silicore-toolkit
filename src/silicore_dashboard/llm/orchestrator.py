@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from websockets.exceptions import ConnectionClosed
 
-from silicore_dashboard.metrics import MetricValue, MetricsRecorder, estimated_tokens
+from silicore_dashboard.metrics import MetricsRecorder, estimated_tokens
 from silicore_dashboard.rpc import RpcError
 
 from .confidentiality import Redactor
@@ -127,7 +127,41 @@ class AgentRunFinished:
     outcome: RunOutcome
 
 
-type AgentEvent = AgentText | AgentPlan | AgentToolResults | AgentNotice | AgentRunFinished
+@dataclass(frozen=True)
+class AgentGeneration:
+    """Token counts and timing of one provider turn, without its content.
+
+    Attributes
+    ----------
+    prompt_tokens, completion_tokens, cached_tokens : int or None
+        Tokens reported by the provider, or None when it did not report them.
+    ttft_s : float or None
+        Seconds to the first streamed output, measured by the provider adapter
+        when it reports the turn, otherwise by the orchestrator.
+    duration_s : float
+        Seconds the turn took, as measured by the provider adapter when available.
+    prefill_tps, decode_tps : float or None
+        Uncached prompt tokens per second until the first output, and completion
+        tokens per second afterwards; None without reported tokens.
+    """
+
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    cached_tokens: int | None
+    ttft_s: float | None
+    duration_s: float
+    prefill_tps: float | None
+    decode_tps: float | None
+
+    @property
+    def usage_available(self) -> bool:
+        """Return whether the provider reported the prompt and completion tokens."""
+        return self.prompt_tokens is not None and self.completion_tokens is not None
+
+
+type AgentEvent = (
+    AgentText | AgentPlan | AgentToolResults | AgentNotice | AgentRunFinished | AgentGeneration
+)
 type AgentSink = Callable[[AgentEvent], None]
 
 
@@ -155,32 +189,23 @@ class _Generation:
     first_output_s: float | None = None
     report: GenerationReport | None = None
 
-    def attributes(self, turn: _Turn) -> dict[str, MetricValue]:
+    def measured(self, ended: float) -> AgentGeneration:
         report = self.report
-        prompt = completion = cached = None
-        first_output = self.first_output_s
+        if report is None:
+            return AgentGeneration(
+                None, None, None, self.first_output_s, ended - self.started, None, None
+            )
+        prompt, completion = report.prompt_tokens, report.completion_tokens
+        cached, first_output = report.cached_prompt_tokens, report.first_output_s
         prefill = decode = None
-        if report is not None:
-            prompt, completion = report.prompt_tokens, report.completion_tokens
-            cached, first_output = report.cached_prompt_tokens, report.first_output_s
-            if prompt is not None and first_output:
-                prefill = (prompt - (cached or 0)) / first_output
-            decoding = None if first_output is None else report.duration_s - first_output
-            if completion is not None and completion > 1 and decoding is not None and decoding > 0:
-                decode = (completion - 1) / decoding
-        return {
-            "usage_available": prompt is not None and completion is not None,
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "cached_tokens": cached,
-            "ttft_s": first_output,
-            "provider_duration_s": None if report is None else report.duration_s,
-            "prefill_tps": prefill,
-            "decode_tps": decode,
-            "finish": turn.reason,
-            "tool_calls": len(turn.calls),
-            "output_chars": len(turn.text),
-        }
+        if prompt is not None and first_output:
+            prefill = (prompt - (cached or 0)) / first_output
+        decoding = None if first_output is None else report.duration_s - first_output
+        if completion is not None and completion > 1 and decoding is not None and decoding > 0:
+            decode = (completion - 1) / decoding
+        return AgentGeneration(
+            prompt, completion, cached, first_output, report.duration_s, prefill, decode
+        )
 
 
 class _Stop(Exception):
@@ -384,12 +409,25 @@ class AgentOrchestrator:
             "llm.generation", session=self._session.session_id, round_index=usage.rounds
         ) as span:
             turn = await self._collect_turn(message, usage, generation)
-            span.set(**generation.attributes(turn))
-        report = generation.report
-        if report is not None and None not in (report.prompt_tokens, report.completion_tokens):
+            measured = generation.measured(time.perf_counter())
+            span.set(
+                usage_available=measured.usage_available,
+                prompt_tokens=measured.prompt_tokens,
+                completion_tokens=measured.completion_tokens,
+                cached_tokens=measured.cached_tokens,
+                ttft_s=measured.ttft_s,
+                provider_duration_s=None if generation.report is None else measured.duration_s,
+                prefill_tps=measured.prefill_tps,
+                decode_tps=measured.decode_tps,
+                finish=turn.reason,
+                tool_calls=len(turn.calls),
+                output_chars=len(turn.text),
+            )
+        if measured.usage_available:
             usage.reported += 1
-            usage.prompt_tokens += report.prompt_tokens or 0
-            usage.completion_tokens += report.completion_tokens or 0
+            usage.prompt_tokens += measured.prompt_tokens or 0
+            usage.completion_tokens += measured.completion_tokens or 0
+        self._sink(measured)
         return turn
 
     async def _collect_turn(

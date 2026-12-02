@@ -17,8 +17,14 @@ from silicore_dashboard.llm.contracts import (
     ToolCall,
     ToolResult,
 )
-from silicore_dashboard.llm.controller import ContextUsage, ModelListing, OpenedSession
+from silicore_dashboard.llm.controller import (
+    ContextUsage,
+    ModelListing,
+    OpenedSession,
+    TokenUsage,
+)
 from silicore_dashboard.llm.orchestrator import (
+    AgentGeneration,
     AgentNotice,
     AgentPlan,
     AgentRunFinished,
@@ -45,6 +51,7 @@ from silicore_dashboard.llm.rendering import (
     describe_session,
     describe_sessions,
     describe_status,
+    describe_tokens,
     describe_usage,
     printable,
 )
@@ -229,6 +236,37 @@ def test_usage_is_reported_as_a_bounded_percentage() -> None:
         "Agent session context: 30 / 120 characters (25%)"
     )
     assert describe_usage(ContextUsage(500, 100)).plain.endswith("(100%)")
+
+
+def test_tokens_report_the_last_request_and_the_session_totals() -> None:
+    assert describe_tokens(None).plain == "Agent session: none open"
+    assert describe_tokens(TokenUsage()).plain == "Agent session tokens: no request yet"
+    reported = AgentGeneration(1200, 41, 1000, 0.5, 2.5, 400.0, 20.0)
+    tokens = TokenUsage().add(reported).add(reported)
+    assert describe_tokens(tokens).plain.splitlines() == [
+        "Last request: 1200 prompt (1000 cached) · 41 completion tokens",
+        "TTFT 0.50 s · total 2.50 s",
+        "Prefill 400 tok/s · decode 20 tok/s",
+        "Session: 2400 prompt · 82 completion tokens in 2 request(s)",
+    ]
+    unreported = AgentGeneration(None, None, None, None, 1.25, None, None)
+    assert describe_tokens(tokens.add(unreported)).plain.splitlines() == [
+        "Last request: tokens not reported by the provider",
+        "TTFT -- · total 1.25 s",
+        "Session: 2400 prompt · 82 completion tokens in 3 request(s) (2 reported)",
+    ]
+    uncached = AgentGeneration(10, 1, None, 0.1, 0.1, 100.0, None)
+    assert describe_tokens(TokenUsage().add(uncached)).plain.splitlines()[::2] == [
+        "Last request: 10 prompt · 1 completion tokens",
+        "Prefill 100 tok/s · decode --",
+    ]
+
+
+def test_transcript_ignores_generation_reports_without_flushing_text() -> None:
+    transcript = AgentTranscript()
+    assert transcript.feed(AgentText("partial")) == []
+    assert transcript.feed(AgentGeneration(1, 1, None, 0.1, 0.2, None, None)) == []
+    assert _plain(transcript.flush()) == ["partial"]
 
 
 def test_sessions_are_listed_with_their_titles() -> None:
