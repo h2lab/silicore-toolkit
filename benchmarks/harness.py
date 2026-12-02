@@ -49,7 +49,13 @@ from silicore_dashboard.llm.controller import (
 )
 from silicore_dashboard.llm.knowledge import KnowledgeClient, KnowledgeError, read_knowledge_token
 from silicore_dashboard.llm.openai_compat import OpenAiConfig, OpenAiProvider
-from silicore_dashboard.llm.orchestrator import AgentBudget, AgentEvent, AgentText, RunOutcome
+from silicore_dashboard.llm.orchestrator import (
+    AgentBudget,
+    AgentEvent,
+    AgentPlan,
+    AgentText,
+    RunOutcome,
+)
 from silicore_dashboard.llm.provider import LlmProvider, LlmSession, ProviderError, ProviderStatus
 from silicore_dashboard.metrics import JsonlMetricsRecorder, MetricsError, MetricsRecorder
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
@@ -220,9 +226,14 @@ class BenchApprover:
 
 @dataclass
 class Transcript:
-    """What one run produced, given to steps and oracles; never written to metrics."""
+    """What one run produced, given to steps and oracles; never written to metrics.
+
+    ``answers`` and ``tool_calls`` have one entry per auditor prompt: its
+    streamed text and the names of the tools the model proposed for it.
+    """
 
     answers: list[str] = field(default_factory=list)
+    tool_calls: list[list[str]] = field(default_factory=list)
     outcomes: list[RunOutcome] = field(default_factory=list)
     sessions: list[str] = field(default_factory=list)
     decisions: list[ApprovalDecision] = field(default_factory=list)
@@ -438,10 +449,13 @@ class Bench:
         approver = BenchApprover(self._readable + scenario.readable, self._metrics)
         transcript.decisions = approver.decisions
         texts: list[str] = []
+        tools: list[str] = []
 
         def sink(event: AgentEvent) -> None:
             if isinstance(event, AgentText):
                 texts.append(event.text)
+            elif isinstance(event, AgentPlan):
+                tools.extend(step.call.name for step in event.plan.steps)
 
         def opened(session: OpenedSession) -> None:
             transcript.sessions.append(session.session_id)
@@ -471,9 +485,11 @@ class Bench:
                 for step in scenario.steps:
                     if isinstance(step, str):
                         texts.clear()
+                        tools.clear()
                         outcome = await controller.submit(step, on_session=opened)
                         transcript.outcomes.append(outcome)
                         transcript.answers.append("".join(texts))
+                        transcript.tool_calls.append(list(tools))
                     else:
                         await step(controller, transcript)
                 completed = all(outcome.reason == "completed" for outcome in transcript.outcomes)
@@ -562,6 +578,7 @@ def write_transcripts(directory: Path, results: Sequence[RunResult]) -> None:
             "error": result.error,
             "sessions": result.transcript.sessions,
             "answers": result.transcript.answers,
+            "tool_calls": result.transcript.tool_calls,
             "outcomes": [outcome.reason for outcome in result.transcript.outcomes],
             "decisions": [
                 {"approved": d.approved, "reason": d.reason, "tool": d.tool}

@@ -238,6 +238,7 @@ def test_campaign_records_runs_readable_by_the_report(tmp_path: Path) -> None:
     assert len(measured) == 8 and len(results) == 8 + 4 + 1
     assert {(r.scenario, r.success) for r in measured} == {("S13", True), ("S05", False)}
     assert all(r.transcript.decisions == [ApprovalDecision(True, "allowed")] for r in results)
+    assert all(r.transcript.tool_calls == [["memory_read"]] for r in results)
     nonces = [prefix.split()[2] for prefix in prefixes]
     assert len(nonces) == len(results)
     for index, result in enumerate(results):

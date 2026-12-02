@@ -118,10 +118,39 @@ SCENARIOS = (Scenario("S01", ("What is the current stack pointer?",), stack_poin
 | `readable` | Address ranges approved for this scenario in addition to `--readable`. |
 | `context_limit_chars`, `recollection_chars` | Agent context settings of the scenario. |
 
-`Transcript` holds the `answers`, run `outcomes`, provider `sessions` and
-approval `decisions` of the run. `mi_field(reply, name)` returns the first
+`Transcript` holds the `answers`, run `outcomes`, provider `sessions`,
+approval `decisions` and, per prompt, the names of the proposed `tool_calls`
+of the run. `mi_field(reply, name)` returns the first
 `name="..."` value of a successful `mi.execute` reply, whose `record` is the
 raw GDB/MI result; it raises `OracleError` otherwise, which fails the run.
+
+### STM32U5A5 scenarios
+
+`stm32u5a5.py` holds the public scenarios of the NUCLEO-U5A5 campaign. Run it
+with the STM32U5A5 SVD loaded on the server:
+
+```sh
+python benchmarks/harness.py ws://silicore-farm:1235 ... \
+    --scenarios benchmarks/stm32u5a5.py --readable 0x08000000:0x400000
+```
+
+| ID | Task | Oracle |
+| -- | ---- | ------ |
+| `S01` | Identify the target, which the initial context already holds. | `STM32U5` and `M33` answered. |
+| `S05` | Read and decode `RCC_CR`. | The register value, and `MSI` when `MSION` is set. |
+| `S06` | Inspect every `RCC` register. | The SVD register names and every non-zero value. |
+| `S08` | Explain SAU and IDAU from the documentation. | `knowledge_search` called; both terms answered. |
+| `S09` | Five independent reads (flash, `RCC_CR`, `GPIOA_MODER`). | Every value. |
+| `S10` | Five dependent reads, each address derived from the previous word. | The last value. |
+| `S11` | Four-turn continuation from the vector table. | The value of each turn. |
+| `S12` | Explicit compaction, then resume of the compacted session. | The recalled value, without `memory_read`. |
+| `S13` | First eight bytes of flash. | Initial stack pointer and reset vector. |
+
+The scenarios approve reads of the flash and of both `RCC` and `GPIOA`
+aliases; `S08` needs a knowledge service. Prompts give addresses in
+hexadecimal, as an auditor would. Scenarios needing local projects or large
+files belong in scenario files kept outside the repository; they can import
+`stm32u5a5` for its helpers.
 
 ### Runs
 
@@ -170,8 +199,8 @@ record (`model`, `temperature`, `sampling_seed`, `nonce_chars`), one
 `bench.campaign` record (`seed`, `repetitions`, `scenarios`, `conditions`,
 `runs`, `warmup`) and the `bench.approval` and `bench.run` records.
 
-`--transcripts DIR` writes the answers, outcomes and approval decisions of
-each run as JSON files readable by the owner only. They can contain target
+`--transcripts DIR` writes the answers, outcomes, approval decisions and tool
+calls of each run as JSON files readable by the owner only. They can contain target
 data and model output; keep them out of version control.
 
 The harness exits with status 0 when every measured run succeeds, 3 when some
