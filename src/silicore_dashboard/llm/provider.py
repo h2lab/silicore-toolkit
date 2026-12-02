@@ -161,8 +161,34 @@ class PromptComposition:
     request_bytes: int
 
 
+@dataclass(frozen=True)
+class GenerationReport:
+    """Token counts and timing of one completion, reported just before ``TurnFinished``.
+
+    Attributes
+    ----------
+    prompt_tokens, completion_tokens : int or None
+        Tokens counted by the provider, or None when it did not report them.
+    cached_prompt_tokens : int or None
+        Prompt tokens served from the provider's prefix cache, when reported.
+    first_output_s : float or None
+        Seconds from sending the request to the first streamed output, text or
+        tool-call fragment; None when the completion streamed none.
+    duration_s : float
+        Seconds from sending the request to the end of the stream.
+    """
+
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    cached_prompt_tokens: int | None
+    first_output_s: float | None
+    duration_s: float
+
+
 type ProviderInput = UserPrompt | ToolResults
-type ProviderEvent = TextDelta | ToolCallProposed | TurnFinished | PromptComposition
+type ProviderEvent = (
+    TextDelta | ToolCallProposed | TurnFinished | PromptComposition | GenerationReport
+)
 
 
 class ProviderError(Exception):

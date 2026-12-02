@@ -8,12 +8,13 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 import json
 import math
+import time
 from typing import Any, Literal
 from uuid import uuid4
 
 from websockets.exceptions import ConnectionClosed
 
-from silicore_dashboard.metrics import MetricsRecorder, estimated_tokens
+from silicore_dashboard.metrics import MetricValue, MetricsRecorder, estimated_tokens
 from silicore_dashboard.rpc import RpcError
 
 from .confidentiality import Redactor
@@ -21,6 +22,7 @@ from .context import RpcRequester, TargetContextError, fetch_target_context
 from .contracts import ActionPlan, JsonObject, PlannedAction, TargetContext, ToolCall, ToolResult
 from .gateway import GatewayCancelledError, GatewayError, ToolGateway
 from .provider import (
+    GenerationReport,
     LlmSession,
     PromptComposition,
     ProviderCancelledError,
@@ -134,6 +136,10 @@ class _Usage:
     rounds: int = 0
     tool_calls: int = 0
     output_chars: int = 0
+    requests: int = 0
+    reported: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -141,6 +147,40 @@ class _Turn:
     text: str
     calls: tuple[ToolCall, ...]
     reason: Literal["completed", "tool_calls"]
+
+
+@dataclass
+class _Generation:
+    started: float
+    first_output_s: float | None = None
+    report: GenerationReport | None = None
+
+    def attributes(self, turn: _Turn) -> dict[str, MetricValue]:
+        report = self.report
+        prompt = completion = cached = None
+        first_output = self.first_output_s
+        prefill = decode = None
+        if report is not None:
+            prompt, completion = report.prompt_tokens, report.completion_tokens
+            cached, first_output = report.cached_prompt_tokens, report.first_output_s
+            if prompt is not None and first_output:
+                prefill = (prompt - (cached or 0)) / first_output
+            decoding = None if first_output is None else report.duration_s - first_output
+            if completion is not None and completion > 1 and decoding is not None and decoding > 0:
+                decode = (completion - 1) / decoding
+        return {
+            "usage_available": prompt is not None and completion is not None,
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "cached_tokens": cached,
+            "ttft_s": first_output,
+            "provider_duration_s": None if report is None else report.duration_s,
+            "prefill_tps": prefill,
+            "decode_tps": decode,
+            "finish": turn.reason,
+            "tool_calls": len(turn.calls),
+            "output_chars": len(turn.text),
+        }
 
 
 class _Stop(Exception):
@@ -241,6 +281,7 @@ class AgentOrchestrator:
         self._task = task
         self._cancel_requested = False
         usage = _Usage()
+        started = time.perf_counter()
         try:
             try:
                 reason, message = await self._run(text, usage, recollection)
@@ -257,6 +298,20 @@ class AgentOrchestrator:
                 self._record(EntryKind.ERROR, {"reason": reason, "message": message})
             outcome = RunOutcome(
                 reason, message, usage.rounds, usage.tool_calls, usage.output_chars
+            )
+            complete = usage.reported == usage.requests
+            self._metrics.record(
+                "agent.run",
+                duration_s=time.perf_counter() - started,
+                session=self._session.session_id,
+                reason=reason,
+                requests=usage.requests,
+                rounds=usage.rounds,
+                tool_calls=usage.tool_calls,
+                output_chars=usage.output_chars,
+                usage_complete=complete,
+                prompt_tokens=usage.prompt_tokens if complete else None,
+                completion_tokens=usage.completion_tokens if complete else None,
             )
             self._sink(AgentRunFinished(outcome))
             return outcome
@@ -323,6 +378,23 @@ class AgentOrchestrator:
             message = ToolResults(self._disclose_results(results))
 
     async def _stream_turn(self, message: ProviderInput, usage: _Usage) -> _Turn:
+        generation = _Generation(time.perf_counter())
+        usage.requests += 1
+        with self._metrics.span(
+            "llm.generation", session=self._session.session_id, round_index=usage.rounds
+        ) as span:
+            turn = await self._collect_turn(message, usage, generation)
+            span.set(**generation.attributes(turn))
+        report = generation.report
+        if report is not None and None not in (report.prompt_tokens, report.completion_tokens):
+            usage.reported += 1
+            usage.prompt_tokens += report.prompt_tokens or 0
+            usage.completion_tokens += report.completion_tokens or 0
+        return turn
+
+    async def _collect_turn(
+        self, message: ProviderInput, usage: _Usage, generation: _Generation
+    ) -> _Turn:
         self._unanswered = ()
         parts: list[str] = []
         calls: list[ToolCall] = []
@@ -333,6 +405,10 @@ class AgentOrchestrator:
                 async for event in stream:
                     if finished is not None:
                         raise _Stop("provider_error", "provider sent events after TurnFinished")
+                    if generation.first_output_s is None and isinstance(
+                        event, (TextDelta, ToolCallProposed)
+                    ):
+                        generation.first_output_s = time.perf_counter() - generation.started
                     if isinstance(event, TextDelta):
                         usage.output_chars += len(event.text)
                         if usage.output_chars > self._budget.max_output_chars:
@@ -349,6 +425,8 @@ class AgentOrchestrator:
                         finished = event
                     elif isinstance(event, PromptComposition):
                         self._record_prompt(event, usage.rounds)
+                    elif isinstance(event, GenerationReport):
+                        generation.report = event
                     else:
                         raise _Stop("provider_error", "provider sent an unknown event")
         except TimeoutError as error:

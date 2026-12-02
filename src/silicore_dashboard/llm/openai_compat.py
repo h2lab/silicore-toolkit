@@ -10,13 +10,14 @@ executed here.
 """
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncIterator, Awaitable, Callable
 import contextlib
 from copy import deepcopy
 from dataclasses import dataclass, field
 import json
 import math
 import re
+import time
 from urllib.parse import urlsplit
 
 from ._http import SSE_DONE, AsyncBaseTransport, AsyncClient, finite_json, open_client, sse_data
@@ -25,6 +26,7 @@ from .contracts import JsonObject, JsonValue, TargetContext, ToolCall, ToolDefin
 from .instructions import agent_instructions
 from .provider import (
     AuthenticationState,
+    GenerationReport,
     LlmSession,
     ProviderError,
     ProviderEvent,
@@ -47,6 +49,31 @@ _MAX_ERROR_BODY_BYTES = 4096
 
 def _json_bytes(value: JsonValue) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def _token_count(value: JsonValue | None) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _generation_report(
+    usage: JsonObject | None, first_output_s: float | None, duration_s: float
+) -> GenerationReport:
+    usage = usage or {}
+    details = usage.get("prompt_tokens_details")
+    return GenerationReport(
+        _token_count(usage.get("prompt_tokens")),
+        _token_count(usage.get("completion_tokens")),
+        _token_count(details.get("cached_tokens")) if isinstance(details, dict) else None,
+        first_output_s,
+        duration_s,
+    )
+
+
+def _has_output(choice: JsonObject) -> bool:
+    delta = choice.get("delta")
+    return isinstance(delta, dict) and bool(delta.get("content") or delta.get("tool_calls"))
 
 
 @dataclass(frozen=True)
@@ -296,6 +323,7 @@ class OpenAiLlmSession:
         self._active = False
         self._closed = False
         self._cancel_event = asyncio.Event()
+        self._clock: Callable[[], float] = time.perf_counter
 
     async def _step[T](self, operation: Awaitable[T], stage: str) -> T:
         """Await one transport step, racing cancellation and a finite timeout."""
@@ -345,6 +373,7 @@ class OpenAiLlmSession:
     async def _completion(self, input_start: int) -> AsyncIterator[ProviderEvent]:
         payload: JsonObject = {"model": self._model, "messages": list(self._messages)}
         payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
         if self._tools:
             payload["tools"] = list(self._tools)
             payload["tool_choice"] = "auto"
@@ -357,6 +386,7 @@ class OpenAiLlmSession:
             _json_bytes(self._tools),
             len(request.content),
         )
+        started = self._clock()
         response = await self._step(self._client.send(request, stream=True), "request")
         try:
             if response.status_code != 200:
@@ -366,6 +396,8 @@ class OpenAiLlmSession:
             text_parts: list[str] = []
             fragments: dict[int, dict[str, str]] = {}
             finish: str | None = None
+            usage: JsonObject | None = None
+            first_output: float | None = None
             lines = aiter(response.aiter_lines())
             while True:
                 try:
@@ -377,15 +409,23 @@ class OpenAiLlmSession:
                     continue
                 if data == SSE_DONE:
                     break
-                choice = self._chunk(data)
+                chunk = self._chunk(data)
+                reported = chunk.get("usage")
+                if isinstance(reported, dict):
+                    usage = reported
+                choice = self._choice(chunk)
                 if choice is None:
                     continue
+                if first_output is None and _has_output(choice):
+                    first_output = self._clock() - started
                 for delta in self._choice_events(choice, text_parts, fragments):
                     yield delta
                 reason = choice.get("finish_reason")
                 if isinstance(reason, str):
                     finish = reason
-            for event in self._turn_events(finish, "".join(text_parts), fragments):
+            events = self._turn_events(finish, "".join(text_parts), fragments)
+            events.insert(-1, _generation_report(usage, first_output, self._clock() - started))
+            for event in events:
                 yield event
         finally:
             with contextlib.suppress(Exception):
@@ -437,13 +477,17 @@ class OpenAiLlmSession:
         return ProviderError(message)
 
     @staticmethod
-    def _chunk(data: str) -> JsonObject | None:
+    def _chunk(data: str) -> JsonObject:
         try:
             parsed = json.loads(data)
         except ValueError:
             raise ProviderError("the endpoint streamed a malformed completion chunk") from None
         if not isinstance(parsed, dict):
             raise ProviderError("the endpoint streamed a malformed completion chunk")
+        return parsed
+
+    @staticmethod
+    def _choice(parsed: JsonObject) -> JsonObject | None:
         choices = parsed.get("choices")
         if not isinstance(choices, list) or not choices:
             return None  # usage-only or keep-alive chunks carry no choice

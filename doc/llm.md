@@ -645,8 +645,11 @@ proposes invocations, otherwise `completed`. Partial tool-call JSON is assembled
 and validated by adapters before it is exposed to the orchestrator. Adapters
 replaying the conversation locally may also yield a `PromptComposition` before
 each request: the byte sizes of its system message, replayed history, new input
-and tool schemas, without their content, recorded as
-[performance metrics](#performance-metrics).
+and tool schemas, without their content. Adapters may also yield a
+`GenerationReport` just before `TurnFinished`: the prompt, completion and cached
+tokens counted by the provider, and the time to the first streamed output and
+to the end of the stream. Both are recorded as
+[performance metrics](#performance-metrics) and never shown to the model.
 
 The [orchestrator](#agent-orchestrator) collects a complete turn before executing proposals. It
 correlates tool results by call ID, and enforces the advertised schemas, call
@@ -979,7 +982,15 @@ emitted. Each gateway result returns as one `role: tool` message correlated by
 `tool_call_id`; failed results are prefixed as explicit failures because the
 API carries no error flag. Before each request, the session yields a
 `PromptComposition` giving the sizes of the replayed parts and of the request
-body. A turn that does not reach `TurnFinished` —
+body.
+
+Every request sets `stream_options.include_usage`, so that the server ends the
+stream with a chunk carrying the token usage; servers that ignore the option
+still work. Before `TurnFinished`, the session yields a `GenerationReport` with
+the reported `prompt_tokens`, `completion_tokens` and
+`prompt_tokens_details.cached_tokens`, or `None` for counts the server omitted
+or sent malformed, and the time from sending the request to the first content
+or tool-call fragment and to the end of the stream. A turn that does not reach `TurnFinished` —
 transport failure, malformed stream, truncated (`length`) or filtered
 response, cancellation — rolls the local history back to the previous turn,
 and a pending batch stays pending so gateway results are not lost; the session
@@ -1286,6 +1297,23 @@ in `round`: `0` for the auditor request, then one more per tool round:
 | ----- | -------- | ---------- |
 | `agent.input` | Input sent to the provider, after masking. | `kind` (`prompt` or `tool_results`), `chars`, `items`; `recollection_chars` for a prompt, `errors` for tool results |
 | `llm.prompt` | Composition of the request, from providers that replay the conversation locally (OpenAI-compatible); Copilot and OpenCode keep the history on their side. | `messages`, `system_bytes`, `history_bytes`, `input_bytes`, `tool_schema_bytes`, `request_bytes` (whole body), `estimated_tokens`, `estimated` |
+| `llm.generation` | One provider turn, as consumed by the orchestrator, including tool-call assembly. | `usage_available`, `prompt_tokens`, `completion_tokens`, `cached_tokens`, `ttft_s`, `provider_duration_s`, `prefill_tps`, `decode_tps`, `finish`, `tool_calls`, `output_chars` |
+
+At the end of each auditor request, `agent.run` gives its duration and totals:
+`reason`, `requests`, `rounds`, `tool_calls`, `output_chars`, and the
+`prompt_tokens` and `completion_tokens` summed over its requests, which are
+`null` unless `usage_complete` is true, that is, unless the provider reported
+the usage of every request.
+
+Token counts come from the provider; only the OpenAI-compatible adapter reports
+them, and `usage_available` is false for Copilot and OpenCode. `ttft_s` is the
+time from sending the request to the first streamed text or tool-call
+fragment, measured by the adapter; without a provider report, it is measured by
+the orchestrator from the start of the turn to the first text or complete tool
+call. `prefill_tps` divides the uncached prompt tokens by `ttft_s`, and
+`decode_tps` divides the completion tokens after the first by the time from the
+first output to the end of the stream. Both include network and queueing
+delays, so they are lower bounds of the server throughput.
 
 Sizes named `_chars` count characters of the JSON-serialized value; sizes named
 `_bytes` count UTF-8 bytes of the compact JSON sent to the provider.

@@ -43,6 +43,7 @@ from silicore_dashboard.llm.orchestrator import (
 from silicore_dashboard.llm.knowledge import KnowledgeClient
 from silicore_dashboard.llm.provider import (
     AuthenticationState,
+    GenerationReport,
     LlmSession,
     PromptComposition,
     ProviderError,
@@ -449,6 +450,67 @@ def test_requests_record_context_inputs_and_prompt_composition(tmp_path: Path) -
         "estimated_tokens": 425,
         "estimated": True,
     }
+
+
+def test_generations_record_reported_usage_and_run_totals(tmp_path: Path) -> None:
+    path = tmp_path / "metrics.jsonl"
+    report = GenerationReport(1200, 41, 1000, 0.5, 2.5)
+
+    def run(*turns: ScriptedTurn) -> list[dict[str, Any]]:
+        async def exercise() -> None:
+            metrics = JsonlMetricsRecorder.open(path)
+            async with FakeRpcServer(_responses()) as server:
+                controller = await _controller(
+                    server, TrackedProvider(*turns), Recorder(), metrics=metrics
+                )
+                await controller.submit("State?")
+                await controller.close()
+            metrics.close()
+
+        path.unlink(missing_ok=True)
+        asyncio.run(exercise())
+        return _metric_records(path)
+
+    records = run(
+        (*_calls(_STATUS)[:-1], report, TurnFinished("tool_calls")),
+        (TextDelta("Halted."), report, TurnFinished()),
+    )
+    generations = [record for record in records if record["stage"] == "llm.generation"]
+    assert [(r["round"], r["status"]) for r in generations] == [(0, "ok"), (1, "ok")]
+    assert generations[0]["attrs"] == {
+        "usage_available": True,
+        "prompt_tokens": 1200,
+        "completion_tokens": 41,
+        "cached_tokens": 1000,
+        "ttft_s": 0.5,
+        "provider_duration_s": 2.5,
+        "prefill_tps": 400.0,
+        "decode_tps": 20.0,
+        "finish": "tool_calls",
+        "tool_calls": 1,
+        "output_chars": 0,
+    }
+    (outcome,) = [record for record in records if record["stage"] == "agent.run"]
+    assert outcome["duration_s"] >= 0
+    assert outcome["attrs"] == {
+        "reason": "completed",
+        "requests": 2,
+        "rounds": 1,
+        "tool_calls": 1,
+        "output_chars": len("Halted."),
+        "usage_complete": True,
+        "prompt_tokens": 2400,
+        "completion_tokens": 82,
+    }
+
+    records = run(_calls(_STATUS), (TextDelta("Halted."), report, TurnFinished()))
+    generations = [record for record in records if record["stage"] == "llm.generation"]
+    unreported = generations[0]["attrs"]
+    assert unreported["usage_available"] is False and unreported["prompt_tokens"] is None
+    assert unreported["ttft_s"] is not None and unreported["decode_tps"] is None
+    (outcome,) = [record for record in records if record["stage"] == "agent.run"]
+    assert outcome["attrs"]["usage_complete"] is False
+    assert outcome["attrs"]["prompt_tokens"] is None
 
 
 def test_session_open_records_a_provider_not_ready_error(tmp_path: Path) -> None:
