@@ -1364,9 +1364,14 @@ accompanied by `estimated: true`: tokenizers differ by model, so it only
 compares runs of the same model, and the counts reported by the provider take
 precedence when available.
 
-The benchmark report tool in `benchmarks/report.py` aggregates these files
-into per-run tables and bootstrap comparisons; its README describes the
-`bench.run` records that delimit benchmark runs.
+The benchmark harness in `benchmarks/harness.py` runs scenarios headlessly
+and writes these files; the report tool in `benchmarks/report.py` aggregates
+them into per-run tables and bootstrap comparisons. Their README describes the
+scenarios, the automatic approvals and the `bench.run` records that delimit
+benchmark runs. For reproducible measurements, the harness sets the
+`temperature` and `seed` of `OpenAiConfig` and the provider's
+`instructions_prefix`, which starts the system message of later sessions;
+`silicore-dashboard` exposes none of them.
 
 ### Agent commands
 

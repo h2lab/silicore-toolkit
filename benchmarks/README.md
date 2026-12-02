@@ -8,8 +8,9 @@ SPDX-License-Identifier: Apache-2.0
 These tools turn the `--metrics` files of `silicore-dashboard` (see
 [Performance metrics](../doc/llm.md#performance-metrics)) into tables and
 statistics to compare agent configurations, for example before and after an
-optimization. They use the standard library only and are not part of the
-installed package.
+optimization. The report tool uses the standard library only; the harness
+needs the dashboard with its `openai` extra. Neither is part of the installed
+package.
 
 ## Report tool
 
@@ -41,7 +42,7 @@ The benchmark harness closes each scenario run with an instantaneous
 | `condition` | `cold` or `warm`. |
 | `run` | Repetition number. |
 | `success` | Whether the scenario oracle accepted the answer. |
-| `discarded` | Optional; `true` for warm-up runs, which the report leaves out. |
+| `discarded` | Optional; `true` for warm-up and priming runs, which the report leaves out. |
 
 The records of a run are those of the same dashboard run (`run` field of the
 records) since its previous `bench.run` record, so several files or interleaved
@@ -77,6 +78,104 @@ Statistics use successful runs only. A comparison reports the ratio of the
 medians with a 95 % percentile bootstrap interval (10 000 resamples of both
 groups by default); it is significant when the interval excludes 1. The seed
 makes the intervals reproducible.
+
+## Harness
+
+```sh
+python benchmarks/harness.py ws://silicore-farm:1235 \
+    --openai-url http://silicore-llm:8080/v1 --openai-model qwen3-coder \
+    --scenarios scenarios.py --metrics campaign.jsonl \
+    --readable 0x08000000:0x400000 [--transcripts DIR] [--repetitions 10] [--seed N]
+```
+
+The harness drives the dashboard agent (`AgentController`) headlessly against
+a debug server and an OpenAI-compatible model server, and writes the metrics
+file read by the report tool. It prints the shuffle seed; rerunning with
+`--seed` replays the same run order.
+
+### Scenario files
+
+`--scenarios` (repeatable) loads Python files defining a `SCENARIOS` sequence
+of `Scenario` objects; `--only ID` keeps the named ones. Import the classes from
+`harness`, which the harness puts on the import path:
+
+```python
+from harness import Scenario, Transcript, mi_field
+
+async def stack_pointer_found(client, transcript: Transcript) -> bool:
+    reply = await client.request("mi.execute", {"command": "-data-list-register-values x 13"})
+    return f"{int(mi_field(reply, 'value'), 16):#x}" in transcript.answers[-1].lower()
+
+SCENARIOS = (Scenario("S01", ("What is the current stack pointer?",), stack_pointer_found),)
+```
+
+| Field | Content |
+| ----- | ------- |
+| `scenario_id` | Identifier, up to 64 letters, digits, `.`, `_` or `-`. |
+| `steps` | Auditor prompts, or `async (controller, transcript)` callables acting between prompts, for example `controller.new_session()`. |
+| `oracle` | `async (client, transcript) -> bool`; decides success from direct server reads, never from the model's answer alone. |
+| `setup` | Optional `async (client, audit)` run when the scenario changes, after the setup commands. |
+| `readable` | Address ranges approved for this scenario in addition to `--readable`. |
+| `context_limit_chars`, `recollection_chars` | Agent context settings of the scenario. |
+
+`Transcript` holds the `answers`, run `outcomes`, provider `sessions` and
+approval `decisions` of the run. `mi_field(reply, name)` returns the first
+`name="..."` value of a successful `mi.execute` reply, whose `record` is the
+raw GDB/MI result; it raises `OracleError` otherwise, which fails the run.
+
+### Runs
+
+Each run:
+
+1. when the scenario differs from the previous run, clears the audit project,
+   runs the `--setup` commands (default `svd load`) and the scenario `setup`;
+2. runs the `--prepare` commands (default `monitor reset halt`) so every run
+   starts from the same target state;
+3. opens a new controller and audit context, plays the steps and closes the
+   run with a `bench.run` record, which also counts the model `requests`,
+   `approvals` and `denials` and gives the `error` of a failed run.
+
+A run succeeds when every agent run completes and the oracle accepts it.
+Provider, RPC, connection and timeout errors fail the run without stopping the
+campaign; a failing setup or prepare command stops it.
+
+### Conditions
+
+| Condition | Content |
+| --------- | ------- |
+| `cold` | The system message starts with a unique nonce (`Benchmark run <uuid>.`), so the model server has no reusable prompt prefix. |
+| `warm` | A discarded run of the same scenario with the same nonce precedes the measured run, which can reuse its cached prefix. |
+
+Runs of every scenario, condition and repetition are shuffled. Unless
+`--no-warmup` is given, a discarded cold run first warms the connections.
+Sampling is deterministic by default (`--temperature 0`, `--sampling-seed 0`).
+
+### Approvals
+
+The harness approves a tool plan only when every step is read-only:
+
+* steps whose effects are all `observe`;
+* `memory_read` steps whose only other effect is `read_memory` and whose
+  address range lies inside a `--readable` or scenario range.
+
+Any other plan, including opaque commands (`toolkit_command`,
+`gdb_command`) and every write, is denied with the denied effect as reason.
+Each decision is recorded as a `bench.approval` event (`approved`, `reason`,
+`tool`, `steps`).
+
+### Records and outputs
+
+Besides the dashboard records, the metrics file holds one `bench.config`
+record (`model`, `temperature`, `sampling_seed`, `nonce_chars`), one
+`bench.campaign` record (`seed`, `repetitions`, `scenarios`, `conditions`,
+`runs`, `warmup`) and the `bench.approval` and `bench.run` records.
+
+`--transcripts DIR` writes the answers, outcomes and approval decisions of
+each run as JSON files readable by the owner only. They can contain target
+data and model output; keep them out of version control.
+
+The harness exits with status 0 when every measured run succeeds, 3 when some
+fail, and 1 with an error message when the campaign cannot run.
 
 ## Checks
 
