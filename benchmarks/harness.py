@@ -253,6 +253,8 @@ class Scenario:
     the model alone. ``setup`` runs after the campaign setup commands, before
     the board is prepared, when the previous run belonged to another scenario.
     ``readable`` adds ranges to the campaign's approved memory reads.
+    ``project_sources`` offers the source tools of a project loaded by
+    ``setup`` to the model, as ``--openai-allow-project-sources`` does.
     """
 
     scenario_id: str
@@ -262,6 +264,7 @@ class Scenario:
     readable: tuple[AddressRange, ...] = ()
     context_limit_chars: int = AgentSettings.context_limit_chars
     recollection_chars: int = AgentSettings.recollection_chars
+    project_sources: bool = False
 
     def __post_init__(self) -> None:
         """Require a short identifier and at least one step."""
@@ -394,7 +397,8 @@ class Bench:
         Raises
         ------
         ValueError
-            When scenarios, conditions or repetitions are invalid.
+            When scenarios, conditions or repetitions are invalid, or when a
+            scenario enables project sources with a provider other than openai.
         BenchError
             When the target cannot be set up or prepared.
         """
@@ -405,6 +409,9 @@ class Bench:
             raise ValueError(f"conditions must be among {', '.join(CONDITIONS)}")
         if isinstance(repetitions, bool) or repetitions < 1:
             raise ValueError("repetitions must be a positive integer")
+        sourced = [scenario.scenario_id for scenario in scenarios if scenario.project_sources]
+        if sourced and self._provider.provider_id != "openai":
+            raise ValueError(f"project sources of {', '.join(sourced)} require the openai provider")
         order = schedule(list(by_id), conditions, repetitions, seed)
         self._metrics.record(
             "bench.campaign",
@@ -465,6 +472,7 @@ class Bench:
             budget=self._budget,
             context_limit_chars=scenario.context_limit_chars,
             recollection_chars=scenario.recollection_chars,
+            openai_allow_project_sources=scenario.project_sources,
             knowledge=self._knowledge,
             metrics=self._metrics,
         )

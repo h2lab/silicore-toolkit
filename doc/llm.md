@@ -1011,6 +1011,12 @@ unchanged. A local model on trusted equipment is the recommended setup for
 production data, but only after verifying what the server logs and retains: an
 OpenAI-compatible URL is not by itself proof of a local or trustworthy model.
 
+Project source tools are not offered by default. `--openai-allow-project-sources`
+opts in, with the same notice, gateway, policy and limits as
+[Copilot source consent](#project-source-tools-and-explicit-consent): source-only
+calls then run without another approval and their results are sent to the
+configured URL.
+
 ## OpenCode V2 provider
 
 `silicore_dashboard.llm.opencode.OpenCodeProvider` connects to an **already running
@@ -1134,7 +1140,7 @@ prompt **before** the first agent request. If an agent session is already
 open, use `/new` in the agent prompt. When the loaded project changes, source
 calls from the old session are refused until another session is opened.
 
-OpenCode, and Copilot with
+OpenCode, and Copilot or an OpenAI-compatible endpoint with
 [explicit source consent](#project-source-tools-and-explicit-consent), can
 propose three locally executed tools: `read` reads UTF-8 text
 from a project-relative file with an optional 1-based `offset` and line
@@ -1258,6 +1264,7 @@ these figures as `AgentGeneration` events, which the transcript does not print.
 | `--openai-model MODEL` | Default model served by the endpoint; defaults to `$PYGDB_OPENAI_MODEL`. `/use` switches it at runtime. |
 | `--openai-key-env NAME` | Read an API key from environment variable `NAME`. Without it, access is anonymous. |
 | `--openai-timeout SECONDS` | Bound of each request and stream read (default `120`). |
+| `--openai-allow-project-sources` | Explicitly allow `read`, `glob` and `grep` results from loaded projects to be disclosed to the OpenAI-compatible endpoint without another approval. Disabled by default; requires `--llm openai`. |
 | `--opencode-url URL` | OpenCode V2 server URL; defaults to `$PYGDB_OPENCODE_URL`. |
 | `--opencode-agent AGENT` | Select an agent configured on the OpenCode server. |
 | `--opencode-model PROVIDER/MODEL[#VARIANT]` | Select a model and optional variant configured on the OpenCode server. |

@@ -343,6 +343,17 @@ def test_failed_preparation_aborts_the_campaign(tmp_path: Path) -> None:
     metrics.close()
 
 
+def test_project_sources_require_the_openai_provider(tmp_path: Path) -> None:
+    metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+    server = FakeServer()
+    bench = _bench(server, metrics, [], _answer("x"))
+    scenario = Scenario("S07", ("a",), _accept, project_sources=True)
+    with pytest.raises(ValueError, match="S07 require the openai provider"):
+        asyncio.run(bench.campaign([scenario], repetitions=1, seed=0))
+    metrics.close()
+    assert server.requests == []
+
+
 def test_scenario_files_must_define_scenarios(tmp_path: Path) -> None:
     valid = tmp_path / "valid.py"
     valid.write_text(

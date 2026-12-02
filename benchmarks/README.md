@@ -117,6 +117,7 @@ SCENARIOS = (Scenario("S01", ("What is the current stack pointer?",), stack_poin
 | `setup` | Optional `async (client, audit)` run when the scenario changes, after the setup commands. |
 | `readable` | Address ranges approved for this scenario in addition to `--readable`. |
 | `context_limit_chars`, `recollection_chars` | Agent context settings of the scenario. |
+| `project_sources` | Offers the `read`, `glob` and `grep` tools of the project loaded by `setup`, as `--openai-allow-project-sources` does. Default false. |
 
 `Transcript` holds the `answers`, run `outcomes`, provider `sessions`,
 approval `decisions` and, per prompt, the names of the proposed `tool_calls`

@@ -95,6 +95,9 @@ def agent_settings(
     copilot_sources: bool = getattr(arguments, "copilot_allow_project_sources", False)
     if copilot_sources and arguments.llm != "github-copilot":
         parser.error("--copilot-allow-project-sources requires --llm github-copilot")
+    openai_sources: bool = getattr(arguments, "openai_allow_project_sources", False)
+    if openai_sources and arguments.llm != "openai":
+        parser.error("--openai-allow-project-sources requires --llm openai")
     if arguments.knowledge_rd_token is not None and arguments.knowledge_url is None:
         parser.error("--knowledge-rd-token requires --knowledge-url")
     if arguments.llm is None:
@@ -144,6 +147,7 @@ def agent_settings(
             context_limit_chars=arguments.llm_context_limit,
             test_data=arguments.llm_test_data,
             copilot_allow_project_sources=copilot_sources,
+            openai_allow_project_sources=openai_sources,
             knowledge=knowledge,
             metrics=metrics,
         )

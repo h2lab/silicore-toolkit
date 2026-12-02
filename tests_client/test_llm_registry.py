@@ -554,6 +554,32 @@ def test_copilot_project_source_consent_cannot_be_used_with_another_provider(
     )
 
 
+def test_openai_project_sources_require_explicit_cli_consent() -> None:
+    registry = default_registry()
+    base = ("--llm", "openai", "--openai-url", "http://server.lan/v1", "--openai-model", "m")
+    parser, arguments = _parse(registry, *base)
+    settings = agent_settings(parser, arguments, registry, {})
+    assert settings is not None and settings.openai_allow_project_sources is False
+    parser, arguments = _parse(registry, *base, "--openai-allow-project-sources")
+    settings = agent_settings(parser, arguments, registry, {})
+    assert settings is not None and settings.openai_allow_project_sources is True
+    assert "disclose source contents to the endpoint" in " ".join(parser.format_help().split())
+
+
+@pytest.mark.parametrize("provider", [None, "opencode", "github-copilot"])
+def test_openai_project_source_consent_cannot_be_used_with_another_provider(
+    provider: str | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ("--openai-allow-project-sources",)
+    if provider is not None:
+        argv += ("--llm", provider)
+    registry = default_registry()
+    parser, arguments = _parse(registry, *argv)
+    with pytest.raises(SystemExit):
+        agent_settings(parser, arguments, registry, {})
+    assert "--openai-allow-project-sources requires --llm openai" in capsys.readouterr().err
+
+
 def test_copilot_reads_runtime_and_token_from_the_environment_only() -> None:
     registry = default_registry()
     parser, arguments = _parse(registry, "--llm", "github-copilot", "--copilot-token-env", "TOK")
