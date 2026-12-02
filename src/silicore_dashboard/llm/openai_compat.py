@@ -78,12 +78,19 @@ def _has_output(choice: JsonObject) -> bool:
 
 @dataclass(frozen=True)
 class OpenAiConfig:
-    """Explicit endpoint, model and optional in-memory credential."""
+    """Explicit endpoint, model and optional in-memory credential.
+
+    ``temperature`` and ``seed`` are sent with every completion request when
+    set; otherwise the server defaults apply. Benchmarks set them to reduce
+    run-to-run variance; servers may ignore ``seed``.
+    """
 
     base_url: str
     model: str
     api_key: str | None = field(default=None, repr=False)
     request_timeout: float = 120.0
+    temperature: float | None = None
+    seed: int | None = None
 
     def __post_init__(self) -> None:
         """Reject unusable endpoints, ambiguous credentials and unbounded waits."""
@@ -100,6 +107,18 @@ class OpenAiConfig:
             or self.request_timeout <= 0
         ):
             raise ValueError("request_timeout must be finite and positive")
+        temperature = self.temperature
+        if temperature is not None and (
+            isinstance(temperature, bool)
+            or not isinstance(temperature, (int, float))
+            or not 0 <= temperature <= 2
+        ):
+            raise ValueError("temperature must be a number between 0 and 2")
+        seed = self.seed
+        if seed is not None and (
+            isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2**63
+        ):
+            raise ValueError("seed must be a non-negative 64-bit integer")
 
 
 class OpenAiProvider:
@@ -124,6 +143,28 @@ class OpenAiProvider:
         self._sessions: list[OpenAiLlmSession] = []
         self._lock = asyncio.Lock()
         self._closed = False
+        self._instructions_prefix = ""
+
+    @property
+    def instructions_prefix(self) -> str:
+        """Return the text prepended to the system message of new conversations."""
+        return self._instructions_prefix
+
+    @instructions_prefix.setter
+    def instructions_prefix(self, prefix: str) -> None:
+        """Prepend ``prefix`` to the system message of conversations opened afterwards.
+
+        Benchmarks set a unique prefix per run so that the server cannot reuse
+        a cached prompt prefix; the dashboard leaves it empty.
+
+        Raises
+        ------
+        ValueError
+            When ``prefix`` is not a string.
+        """
+        if not isinstance(prefix, str):
+            raise ValueError("instructions prefix must be a string")
+        self._instructions_prefix = prefix
 
     async def _connect(self) -> AsyncClient:
         async with self._lock:
@@ -267,7 +308,7 @@ class OpenAiProvider:
                 client,
                 self._config,
                 tools,
-                agent_instructions(context, audit),
+                self._instructions_prefix + agent_instructions(context, audit),
                 model=self._model,
             )
             self._sessions.append(session)
@@ -305,6 +346,8 @@ class OpenAiLlmSession:
         self._client = client
         self._model = config.model if model is None else model
         self._timeout = config.request_timeout
+        self._temperature = config.temperature
+        self._seed = config.seed
         self._names = {tool.name for tool in tools}
         self._tools: list[JsonValue] = [
             {
@@ -374,6 +417,10 @@ class OpenAiLlmSession:
         payload: JsonObject = {"model": self._model, "messages": list(self._messages)}
         payload["stream"] = True
         payload["stream_options"] = {"include_usage": True}
+        if self._temperature is not None:
+            payload["temperature"] = self._temperature
+        if self._seed is not None:
+            payload["seed"] = self._seed
         if self._tools:
             payload["tools"] = list(self._tools)
             payload["tool_choice"] = "auto"

@@ -114,6 +114,14 @@ def _compact_bytes(value: Any) -> int:
         {"request_timeout": 0.0},
         {"request_timeout": float("nan")},
         {"request_timeout": True},
+        {"temperature": -0.1},
+        {"temperature": 2.5},
+        {"temperature": float("nan")},
+        {"temperature": True},
+        {"seed": -1},
+        {"seed": 2**63},
+        {"seed": 1.0},
+        {"seed": False},
     ],
 )
 def test_config_rejects_unusable_endpoint_credential_or_timeout(options: dict[str, Any]) -> None:
@@ -321,6 +329,44 @@ def test_audit_context_is_part_of_the_system_message() -> None:
         system = script.bodies[-1]["messages"][0]["content"]
         assert "target-1:snapshot-1" in system
         assert system.endswith(json.dumps(audit))
+        await provider.close()
+
+    asyncio.run(exercise())
+
+
+def test_sampling_is_sent_only_when_configured() -> None:
+    """Temperature and seed reach every request when set, and are omitted otherwise."""
+
+    async def exercise(**config: Any) -> dict[str, Any]:
+        script = _Script(_text_turn("ok"))
+        provider = _provider(script, **config)
+        session = await provider.open_session("s1", _context(), _TOOLS)
+        await _events(session, UserPrompt("hello"))
+        await provider.close()
+        return script.bodies[-1]
+
+    default = asyncio.run(exercise())
+    assert "temperature" not in default and "seed" not in default
+    configured = asyncio.run(exercise(temperature=0, seed=7))
+    assert (configured["temperature"], configured["seed"]) == (0, 7)
+
+
+def test_instructions_prefix_starts_the_system_message_of_later_sessions() -> None:
+    """A prefix applies to conversations opened after it is set, before the instructions."""
+
+    async def exercise() -> None:
+        script = _Script(_text_turn("a"), _text_turn("b"))
+        provider = _provider(script)
+        assert provider.instructions_prefix == ""
+        before = await provider.open_session("s1", _context(), _TOOLS)
+        provider.instructions_prefix = "[run 1]\n"
+        after = await provider.open_session("s2", _context(), _TOOLS)
+        await _events(before, UserPrompt("hello"))
+        await _events(after, UserPrompt("hello"))
+        plain, prefixed = (body["messages"][0]["content"] for body in script.bodies)
+        assert prefixed == "[run 1]\n" + plain
+        with pytest.raises(ValueError):
+            provider.instructions_prefix = None  # type: ignore[assignment]
         await provider.close()
 
     asyncio.run(exercise())

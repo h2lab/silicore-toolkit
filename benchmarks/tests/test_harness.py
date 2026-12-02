@@ -1,0 +1,360 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""The harness drives the real agent stack against a scripted model and server double."""
+
+import asyncio
+from collections.abc import Mapping
+from dataclasses import asdict
+import itertools
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from harness import (
+    AddressRange,
+    ApprovalDecision,
+    Bench,
+    BenchError,
+    OracleError,
+    RunResult,
+    Scenario,
+    Transcript,
+    decide,
+    load_scenarios,
+    mi_field,
+    schedule,
+)
+import report
+from silicore_dashboard.llm.approval import create_approval_request
+from silicore_dashboard.llm.contracts import (
+    ActionEffect,
+    ActionPlan,
+    ContextFact,
+    MemoryMapContext,
+    PlannedAction,
+    PolicyDecision,
+    PolicyOutcome,
+    TargetContext,
+    ToolCall,
+)
+from silicore_dashboard.llm.context import RpcRequester
+from silicore_dashboard.llm.provider import ToolCallProposed, TextDelta, TurnFinished
+from silicore_dashboard.llm.scripted import ScriptedProvider, ScriptedTurn
+from silicore_dashboard.metrics import JsonlMetricsRecorder
+from silicore_dashboard.rpc import RpcError
+
+_FLASH = AddressRange(0x08000000, 0x08400000)
+
+
+def _context() -> TargetContext:
+    return TargetContext(
+        "ctx-u5a5",
+        ContextFact("STM32U5A5", "lscpu"),
+        ContextFact("rev X", "DBGMCU_IDCODE"),
+        ContextFact("armv8-m.main", "gdb"),
+        ContextFact("swd", "ocd"),
+        ContextFact("pyocd", "server"),
+        ContextFact("cortex-m33 core 0", "target.core"),
+        MemoryMapContext((), "svd", "no memory map"),
+        ContextFact("STM32U5A5.svd", "configuration"),
+    )
+
+
+class FakeServer:
+    """In-process pyGdbServer double recording every request."""
+
+    def __init__(self, *, prepare_error: bool = False, context_error: bool = False) -> None:
+        self.requests: list[tuple[str, dict[str, Any]]] = []
+        self.prepare_error = prepare_error
+        self.context_error = context_error
+
+    @property
+    def commands(self) -> list[str]:
+        return [p["command"] for m, p in self.requests if m == "command.execute"]
+
+    async def request(
+        self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+    ) -> Any:
+        self.requests.append((method, dict(params or {})))
+        if method == "target.context":
+            if self.context_error:
+                raise RpcError(-32000, "target unavailable")
+            return json.loads(json.dumps(asdict(_context())))
+        if method == "command.execute":
+            failed = self.prepare_error and params is not None and "reset" in params["command"]
+            return {"class": "error" if failed else "done", "record": "failed", "output": []}
+        if method == "mi.execute":
+            record = 'done,memory=[{begin="0x08000000",end="0x08000004",contents="00100020"}]'
+            return {"class": "done", "record": record, "output": []}
+        raise RpcError(-32601, f"Method not found: {method}")
+
+
+def _read(address: int, length: int = 4) -> ScriptedTurn:
+    call = ToolCall("c1", "memory_read", {"address": address, "length": length})
+    return (ToolCallProposed(call), TurnFinished("tool_calls"))
+
+
+def _answer(text: str) -> ScriptedTurn:
+    return (TextDelta(text), TurnFinished())
+
+
+async def _accept(client: RpcRequester, transcript: Transcript) -> bool:
+    reply = await client.request("mi.execute", {"command": "-data-read-memory-bytes 0x08000000 4"})
+    stack = int.from_bytes(bytes.fromhex(mi_field(reply, "contents")), "little")
+    return transcript.answers == [f"SP {stack:#010x}"]
+
+
+async def _reject(client: RpcRequester, transcript: Transcript) -> bool:
+    return False
+
+
+def _bench(
+    server: FakeServer, metrics: JsonlMetricsRecorder, prefixes: list[str], *turns: ScriptedTurn
+) -> Bench:
+    counter = itertools.count()
+    return Bench(
+        server,
+        ScriptedProvider(turns),
+        metrics,
+        set_prefix=prefixes.append,
+        readable=(_FLASH,),
+        nonces=lambda: f"{next(counter):032x}",
+    )
+
+
+def _records(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def _payload(*steps: tuple[str, dict[str, Any], tuple[ActionEffect, ...]]) -> dict[str, Any]:
+    plan = {
+        "steps": [
+            {"call": {"call_id": f"c{i}", "name": name, "arguments": args}, "effects": effects}
+            for i, (name, args, effects) in enumerate(steps)
+        ]
+    }
+    return {"plan": plan}
+
+
+_OBSERVE = (ActionEffect.OBSERVE,)
+_READ = (ActionEffect.READ_MEMORY,)
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        ((("register_values", {}, _OBSERVE),), ApprovalDecision(True, "allowed")),
+        (
+            (("memory_read", {"address": 0x08000000, "length": 8}, _READ),),
+            ApprovalDecision(True, "allowed"),
+        ),
+        (
+            (("memory_read", {"address": 0x083FFFFC, "length": 8}, _READ),),
+            ApprovalDecision(False, "read_outside", "memory_read"),
+        ),
+        (
+            (("memory_read", {"address": 0x40021000, "length": 4}, _READ),),
+            ApprovalDecision(False, "read_outside", "memory_read"),
+        ),
+        (
+            (("toolkit_command", {"command": "x"}, (ActionEffect.UNKNOWN,)),),
+            ApprovalDecision(False, "unknown", "toolkit_command"),
+        ),
+        (
+            (
+                ("register_values", {}, _OBSERVE),
+                (
+                    "target_select_core",
+                    {"core": 1},
+                    (ActionEffect.EXECUTION_CONTROL, ActionEffect.UNKNOWN),
+                ),
+            ),
+            ApprovalDecision(False, "execution_control", "target_select_core"),
+        ),
+        (
+            (("workspace_upload", {}, (ActionEffect.PERSISTENT_CHANGE,)),),
+            ApprovalDecision(False, "persistent_change", "workspace_upload"),
+        ),
+        (
+            (("other", {}, (ActionEffect.READ_MEMORY, ActionEffect.WRITE_MEMORY)),),
+            ApprovalDecision(False, "read_memory", "other"),
+        ),
+    ],
+)
+def test_only_observations_and_declared_reads_are_approved(
+    steps: tuple[tuple[str, dict[str, Any], tuple[ActionEffect, ...]], ...],
+    expected: ApprovalDecision,
+) -> None:
+    payload = json.loads(json.dumps(_payload(*steps)))
+    assert decide(payload, (_FLASH,)) == expected
+
+
+def test_decisions_use_the_catalogue_effects_of_the_frozen_request() -> None:
+    claimed = PlannedAction(
+        ToolCall("c1", "memory_read", {"address": 0x08000000, "length": 4}), "read", _OBSERVE
+    )
+    plan = ActionPlan("p1", "ctx-u5a5", "read", (claimed,))
+    decision = PolicyDecision(PolicyOutcome.REQUIRE_APPROVAL, ("read",))
+    request = create_approval_request(plan, _context(), decision)
+    payload = json.loads(request.payload_json)
+    assert decide(payload, (_FLASH,)) == ApprovalDecision(True, "allowed")
+    assert decide(payload, ()) == ApprovalDecision(False, "read_outside", "memory_read")
+
+
+def test_address_ranges_are_parsed_as_start_and_size() -> None:
+    assert AddressRange.parse("0x08000000:0x1000") == AddressRange(0x08000000, 0x08001000)
+    for text in ("0x08000000", "0x10:0", "x:1"):
+        with pytest.raises(ValueError):
+            AddressRange.parse(text)
+
+
+def test_schedule_is_complete_and_reproducible() -> None:
+    order = schedule(["A", "B"], ["cold", "warm"], 3, seed=4)
+    assert sorted(order) == sorted(
+        (s, c, r) for s in "AB" for c in ("cold", "warm") for r in range(3)
+    )
+    assert order == schedule(["A", "B"], ["cold", "warm"], 3, seed=4)
+    assert order != schedule(["A", "B"], ["cold", "warm"], 3, seed=5)
+
+
+def test_campaign_records_runs_readable_by_the_report(tmp_path: Path) -> None:
+    server = FakeServer()
+    path = tmp_path / "metrics.jsonl"
+    metrics = JsonlMetricsRecorder.open(path)
+    prefixes: list[str] = []
+    bench = _bench(server, metrics, prefixes, _read(0x08000000), _answer("SP 0x20001000"))
+    scenarios = [
+        Scenario("S13", ("read the vector table",), _accept),
+        Scenario("S05", ("read the vector table",), _reject),
+    ]
+
+    results = asyncio.run(bench.campaign(scenarios, repetitions=2, seed=1))
+    metrics.close()
+
+    measured = [r for r in results if not r.discarded]
+    assert len(measured) == 8 and len(results) == 8 + 4 + 1
+    assert {(r.scenario, r.success) for r in measured} == {("S13", True), ("S05", False)}
+    assert all(r.transcript.decisions == [ApprovalDecision(True, "allowed")] for r in results)
+    nonces = [prefix.split()[2] for prefix in prefixes]
+    assert len(nonces) == len(results)
+    for index, result in enumerate(results):
+        if result.condition == "warm" and not result.discarded:
+            assert results[index - 1].discarded and nonces[index - 1] == nonces[index]
+        elif not result.discarded:
+            assert nonces.count(nonces[index]) == 1
+    assert server.commands.count("monitor reset halt") == len(results)
+    assert 1 <= server.commands.count("svd load") <= len(results)
+
+    records = _records(path)
+    campaign = next(r for r in records if r["stage"] == "bench.campaign")
+    assert campaign["attrs"]["seed"] == 1 and campaign["attrs"]["runs"] == 8
+    approvals = [r for r in records if r["stage"] == "bench.approval"]
+    assert len(approvals) == len(results) and all(r["attrs"]["approved"] for r in approvals)
+    runs, rounds = report.load([path])
+    assert len(runs) == 8 and len(rounds) == 16
+    assert {(row["scenario"], row["success"]) for row in runs} == {
+        ("S13", "true"),
+        ("S05", "false"),
+    }
+
+
+def test_failed_runs_are_recorded_and_the_campaign_continues(tmp_path: Path) -> None:
+    server = FakeServer(context_error=True)
+    path = tmp_path / "metrics.jsonl"
+    metrics = JsonlMetricsRecorder.open(path)
+    bench = _bench(server, metrics, [], _answer("SP 0x20001000"))
+    scenario = Scenario("S01", ("hello",), _accept)
+
+    results = asyncio.run(
+        bench.campaign([scenario], repetitions=2, seed=0, conditions=["cold"], warmup=False)
+    )
+    metrics.close()
+
+    assert [(r.success, r.error) for r in results] == [(False, "RpcError")] * 2
+    ends = [r for r in _records(path) if r["stage"] == "bench.run"]
+    assert [r["attrs"]["error"] for r in ends] == ["RpcError", "RpcError"]
+
+
+def test_steps_act_on_the_controller_between_prompts(tmp_path: Path) -> None:
+    metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+    bench = _bench(FakeServer(), metrics, [], _answer("SP 0x20001000"))
+    seen: list[int] = []
+
+    async def new_session(controller: Any, transcript: Transcript) -> None:
+        seen.append(len(transcript.answers))
+        await controller.new_session()
+
+    async def oracle(client: RpcRequester, transcript: Transcript) -> bool:
+        return len(transcript.answers) == 2
+
+    scenario = Scenario("S11", ("first", new_session, "second"), oracle)
+    result: RunResult = asyncio.run(bench.run(scenario, "cold", 0, "0" * 32, False))
+    metrics.close()
+    assert result.success and seen == [1] and len(result.transcript.sessions) == 1
+
+
+def test_oracle_read_failures_fail_the_run(tmp_path: Path) -> None:
+    metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+    bench = _bench(FakeServer(), metrics, [], _answer("SP 0x20001000"))
+
+    async def oracle(client: RpcRequester, transcript: Transcript) -> bool:
+        return bool(mi_field({"class": "error", "record": 'error,msg="x"'}, "value"))
+
+    result = asyncio.run(bench.run(Scenario("S01", ("a",), oracle), "cold", 0, "0" * 32, False))
+    metrics.close()
+    assert (result.success, result.error) == (False, "OracleError")
+
+
+@pytest.mark.parametrize(
+    ("record", "name", "value"),
+    [
+        ('done,register-values=[{number="13",value="0x200017d0"}]', "value", "0x200017d0"),
+        ('done,value="\\"a\\", b",other="c"', "value", '\\"a\\", b'),
+        ('done,xvalue="1",value="2"', "value", "2"),
+    ],
+)
+def test_mi_field_reads_the_named_result(record: str, name: str, value: str) -> None:
+    assert mi_field({"class": "done", "record": record}, name) == value
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"class": "error", "record": 'error,msg="No symbol"'},
+        {"class": "done", "record": "done"},
+        {"class": "done"},
+        None,
+    ],
+)
+def test_mi_field_rejects_failed_or_incomplete_replies(reply: object) -> None:
+    with pytest.raises(OracleError):
+        mi_field(reply, "value")
+
+
+def test_failed_preparation_aborts_the_campaign(tmp_path: Path) -> None:
+    metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+    bench = _bench(FakeServer(prepare_error=True), metrics, [], _answer("x"))
+    with pytest.raises(BenchError, match="monitor reset halt"):
+        asyncio.run(bench.campaign([Scenario("S01", ("a",), _accept)], repetitions=1, seed=0))
+    metrics.close()
+
+
+def test_scenario_files_must_define_scenarios(tmp_path: Path) -> None:
+    valid = tmp_path / "valid.py"
+    valid.write_text(
+        "from harness import Scenario\n"
+        "async def oracle(client, transcript):\n"
+        "    return True\n"
+        "SCENARIOS = (Scenario('S01', ('hello',), oracle),)\n",
+        encoding="utf-8",
+    )
+    invalid = tmp_path / "invalid.py"
+    invalid.write_text("SCENARIOS = ('S01',)\n", encoding="utf-8")
+    assert [s.scenario_id for s in load_scenarios([valid])] == ["S01"]
+    with pytest.raises(BenchError, match="must define SCENARIOS"):
+        load_scenarios([invalid])
+    with pytest.raises(ValueError):
+        Scenario("bad id", ("a",), _accept)
