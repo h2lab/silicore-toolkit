@@ -502,6 +502,7 @@ def test_generations_record_reported_usage_and_run_totals(tmp_path: Path) -> Non
         "usage_complete": True,
         "prompt_tokens": 2400,
         "completion_tokens": 82,
+        "context_refreshes": 0,
     }
 
     records = run(_calls(_STATUS), (TextDelta("Halted."), report, TurnFinished()))

@@ -47,6 +47,7 @@ from silicore_dashboard.llm.provider import (
 )
 from silicore_dashboard.llm.scripted import ScriptedProvider
 from silicore_dashboard.llm.store import ContextStore, EntryKind
+from silicore_dashboard.metrics import JsonlMetricsRecorder, MetricsRecorder
 from silicore_dashboard.rpc import JsonRpcClient
 from rpc_fakes import FakeRpcServer
 
@@ -170,6 +171,7 @@ class Harness:
         store: ContextStore | None = None,
         client: Any = None,
         redactor: Redactor | None = None,
+        metrics: MetricsRecorder | None = None,
     ) -> None:
         self.events: list[AgentEvent] = []
         self.requests: list[ApprovalRequest] = []
@@ -183,6 +185,7 @@ class Harness:
             self.client,
             policy or ProtectionPolicy(),
             approver=None if approve is None else approver,
+            metrics=metrics,
         )
         self.agent = AgentOrchestrator(
             session,
@@ -193,6 +196,7 @@ class Harness:
             store=store,
             context_client=self.client,
             redactor=redactor,
+            metrics=metrics,
         )
 
     def of[T](self, kind: type[T]) -> list[T]:
@@ -353,6 +357,31 @@ def test_context_change_blocks_chain_and_rebinds_later_plans(tmp_path: Path) -> 
             assert kinds.count(EntryKind.TOOL_RESULT) == 2
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_context_refreshes_and_gateway_rounds_are_recorded(failures: int, tmp_path: Path) -> None:
+    path = tmp_path / "metrics.jsonl"
+
+    async def exercise() -> None:
+        metrics = JsonlMetricsRecorder.open(path)
+        harness = Harness(FakeSession(_tools(_status()), _answer()), metrics=metrics)
+        harness.client.context_failures = failures
+        assert (await harness.agent.submit("Go")).reason == "completed"
+        metrics.close()
+
+    asyncio.run(exercise())
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    (execution,) = [record for record in records if record["stage"] == "gateway.execute"]
+    assert execution["round"] == 1 and execution["attrs"]["error"] == "GatewayError"
+    (refresh,) = [record for record in records if record["stage"] == "agent.context_refresh"]
+    assert refresh["round"] == 1
+    if failures == 1:
+        assert refresh["status"] == "ok" and refresh["attrs"] == {"changed": False}
+    else:
+        assert refresh["status"] == "error"
+    (run,) = [record for record in records if record["stage"] == "agent.run"]
+    assert run["attrs"]["context_refreshes"] == 1
 
 
 @pytest.mark.parametrize("failures", [1, 2])

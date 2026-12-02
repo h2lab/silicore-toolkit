@@ -1322,8 +1322,27 @@ in `round`: `0` for the auditor request, then one more per tool round:
 | `llm.prompt` | Composition of the request, from providers that replay the conversation locally (OpenAI-compatible); Copilot and OpenCode keep the history on their side. | `messages`, `system_bytes`, `history_bytes`, `input_bytes`, `tool_schema_bytes`, `request_bytes` (whole body), `estimated_tokens`, `estimated` |
 | `llm.generation` | One provider turn, as consumed by the orchestrator, including tool-call assembly. | `usage_available`, `prompt_tokens`, `completion_tokens`, `cached_tokens`, `ttft_s`, `provider_duration_s`, `prefill_tps`, `decode_tps`, `finish`, `tool_calls`, `output_chars` |
 
+Each tool round submitted to the gateway records these stages, with the round
+of the tool results in `round`; `step` is the 0-based position of a call in the
+plan:
+
+| Stage | Measures | Attributes |
+| ----- | -------- | ---------- |
+| `gateway.execute` | The whole plan, including the stages below and the approval wait. A blocked plan ends with status `error`. | `steps`, `outcome` (first policy outcome: `allow`, `require_approval`, `deny`), `results`, `errors`, `result_bytes`, `context_fetches`, `policy_checks`, `approval_s` (`null` without approval) |
+| `gateway.validate` | Validating and normalizing every call against the tool catalogue. | `steps` |
+| `gateway.policy` | One policy evaluation of the whole plan: once before dispatch, then again before each call. | `phase` (`initial` or `recheck`), `steps`, `outcome` |
+| `gateway.approval` | Waiting for the auditor's decision; subtract it from `gateway.execute` to obtain the gateway's own time. | `steps` |
+| `gateway.context` | The `target.context` request checking that the target did not change before a call. | `step`, `changed` |
+| `gateway.call` | One operation, from dispatch to response; the client awaits each response, so dispatch and response are one round trip. A transport failure ends with status `error`. | `step`, `tool`, `method`, `kind` (`rpc`, `download`, `source`, `knowledge`); `result_bytes` and `is_error` for a download |
+| `gateway.result` | Checking and serializing a response into the tool result sent to the provider. | `step`, `result_bytes`, `truncated`, `is_error` |
+
+When a plan stops on an unverifiable or changed context, the orchestrator reads
+the snapshot again before the next round and records `agent.context_refresh`
+with `changed`; a failed read ends with status `error`.
+
 At the end of each auditor request, `agent.run` gives its duration and totals:
-`reason`, `requests`, `rounds`, `tool_calls`, `output_chars`, and the
+`reason`, `requests`, `rounds`, `tool_calls`, `output_chars`,
+`context_refreshes`, and the
 `prompt_tokens` and `completion_tokens` summed over its requests, which are
 `null` unless `usage_complete` is true, that is, unless the provider reported
 the usage of every request.

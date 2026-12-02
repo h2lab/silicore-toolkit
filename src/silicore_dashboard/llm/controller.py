@@ -540,6 +540,7 @@ class AgentController:
                 sources=sources,
                 sources_current=lambda: self._audit is not None and self._audit.project is project,
                 knowledge=self._settings.knowledge,
+                metrics=metrics,
             )
             self._orchestrator = AgentOrchestrator(
                 session,
