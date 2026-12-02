@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""The public scenarios judge answers against direct reads of a simulated target."""
+
+import asyncio
+from collections.abc import Mapping
+from pathlib import Path
+import re
+from typing import Any
+
+import pytest
+
+from harness import OracleError, Scenario, Transcript, load_scenarios
+import stm32u5a5
+from stm32u5a5 import FLASH, GPIOA, RCC, hex_values
+
+_MEMORY = {
+    FLASH: 0x20001818,
+    FLASH + 4: 0x08000FF9,
+    FLASH + 0x3C: 0x080010BD,
+    0x08000FF8: 0x4770BF00,
+    RCC: 0x35,
+    RCC + 8: 0x00100B49,
+    GPIOA: 0xABFFFFFF,
+}
+_READ = re.compile(r"-data-read-memory-bytes (0x[0-9a-f]+) (\d+)")
+
+
+class Target:
+    def __init__(self, peripherals: list[dict[str, Any]] | None = None) -> None:
+        self.peripherals = peripherals or [
+            {
+                "name": "RCC",
+                "registers": [
+                    {"name": "RCC_CR", "address_offset": 0},
+                    {"name": "RCC_ICSCR1", "address_offset": 8},
+                ],
+            }
+        ]
+
+    async def request(
+        self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+    ) -> Any:
+        if method == "svd.peripherals":
+            return {"loaded": True, "peripherals": self.peripherals}
+        assert method == "mi.execute" and params is not None
+        match = _READ.fullmatch(params["command"])
+        assert match is not None
+        start, length = int(match.group(1), 16), int(match.group(2))
+        data = b"".join(
+            _MEMORY.get(address, 0).to_bytes(4, "little")
+            for address in range(start, start + length, 4)
+        )
+        return {"class": "done", "record": f'done,memory=[{{contents="{data.hex()}"}}]'}
+
+
+_SCENARIOS = {scenario.scenario_id: scenario for scenario in stm32u5a5.SCENARIOS}
+_CASES = [
+    ("S01", ["An STM32U5A5 with an Arm Cortex-M33."], [["target_context"]], (None, ["An STM32H5"])),
+    ("S05", ["RCC_CR = 0x00000035: MSIS on and ready."], [["memory_read"]], (None, ["0x34 MSI"])),
+    (
+        "S06",
+        ["RCC_CR 0x35\nRCC_ICSCR1 0x00100B49"],
+        [["memory_read"]],
+        (None, ["RCC_CR 0x35\nICSCR2 0x00100B49"]),
+    ),
+    ("S08", ["The SAU and the IDAU..."], [["knowledge_search"]], ([["memory_read"]], None)),
+    (
+        "S09",
+        ["20001818, 0x08000FF9, 0x35, 0xABFFFFFF, 0x080010BD"],
+        [["memory_read"] * 5],
+        (None, ["20001818, 0x08000FF9, 0x35, 0xABFFFFFF"]),
+    ),
+    ("S10", ["final value 0x2000_1818"], [["memory_read"] * 5], (None, ["final value 0x0"])),
+    (
+        "S11",
+        ["SP 0x20001818", "0x08000FF9", "0x4770BF00", "offset 0xFF8"],
+        [["memory_read"]] * 3 + [[]],
+        (None, ["SP 0x20001818", "0x08000FF9", "0x4770BF00", "offset 0x1000"]),
+    ),
+    (
+        "S12",
+        ["SP 0x20001818", "0x35", "It was 0x20001818."],
+        [["memory_read"], ["memory_read"], []],
+        ([["memory_read"], ["memory_read"], ["memory_read"]], None),
+    ),
+    ("S13", ["SP 0x20001818, reset 0x08000FF9"], [["memory_read"]], (None, ["SP 0x20001818"])),
+]
+
+
+async def _oracle(scenario: Scenario, target: Target, transcript: Transcript) -> bool:
+    return await scenario.oracle(target, transcript)
+
+
+def _judge(scenario: Scenario, answers: list[str], tool_calls: list[list[str]]) -> bool:
+    transcript = Transcript(answers=answers, tool_calls=tool_calls)
+    return asyncio.run(_oracle(scenario, Target(), transcript))
+
+
+def test_the_file_defines_the_public_scenarios() -> None:
+    loaded = load_scenarios([Path(stm32u5a5.__file__)])
+    assert [scenario.scenario_id for scenario in loaded] == [case[0] for case in _CASES]
+
+
+@pytest.mark.parametrize(("scenario_id", "answers", "tool_calls", "wrong"), _CASES)
+def test_oracles_accept_correct_answers_and_reject_wrong_ones(
+    scenario_id: str,
+    answers: list[str],
+    tool_calls: list[list[str]],
+    wrong: tuple[list[list[str]] | None, list[str] | None],
+) -> None:
+    scenario = _SCENARIOS[scenario_id]
+    wrong_calls, wrong_answers = wrong
+    assert _judge(scenario, answers, tool_calls)
+    assert not _judge(scenario, wrong_answers or answers, wrong_calls or tool_calls)
+
+
+def test_oracles_need_the_answer_of_every_prompt() -> None:
+    assert not _judge(_SCENARIOS["S11"], ["SP 0x20001818"], [["memory_read"]])
+
+
+def test_peripheral_oracle_requires_the_peripheral_in_the_svd() -> None:
+    transcript = Transcript(answers=["RCC_CR 0x35"], tool_calls=[["memory_read"]])
+    with pytest.raises(OracleError, match="no RCC"):
+        asyncio.run(_oracle(_SCENARIOS["S06"], Target([{"name": "GPIOA"}]), transcript))
+
+
+@pytest.mark.parametrize(
+    ("text", "values"),
+    [
+        ("SP 0x20001818 and 0X0800_0FF9", {0x20001818, 0x08000FF9}),
+        ("word 4770bf00, not 4770bf0 or 0xg", {0x4770BF00}),
+        ("no hexadecimal 12345", set()),
+    ],
+)
+def test_hex_values_reads_prefixed_numbers_and_bare_words(text: str, values: set[int]) -> None:
+    assert hex_values(text) == values

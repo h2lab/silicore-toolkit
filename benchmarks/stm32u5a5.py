@@ -1,0 +1,231 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""Public benchmark scenarios for a NUCLEO-U5A5 board running any firmware.
+
+The prompts use the target's natural hexadecimal addresses. Every oracle
+compares the answers with direct reads of the target made after the run,
+on the board state set by the harness ``--prepare`` commands, never with
+values written in this file.
+
+Memory reads are approved in the flash and in the RCC and GPIOA register
+blocks only, in their secure and non-secure aliases; reading these registers
+has no side effect. S06 inspects RCC rather than a GPIO port because GPIO
+ports read a constant value while their clock is disabled.
+
+Scenario S08 needs the knowledge service (``--knowledge-url``).
+"""
+
+import re
+
+from harness import AddressRange, OracleError, Scenario, Transcript, mi_field
+from silicore_dashboard.llm.context import RpcRequester
+from silicore_dashboard.llm.controller import AgentController
+
+FLASH = 0x08000000
+RCC = 0x46020C00
+GPIOA = 0x42020000
+FLASH_RANGES = (AddressRange(FLASH, FLASH + 0x400000), AddressRange(0x0C000000, 0x0C400000))
+RCC_RANGES = (AddressRange(RCC, RCC + 0x400), AddressRange(0x56020C00, 0x56021000))
+GPIOA_RANGES = (AddressRange(GPIOA, GPIOA + 0x400), AddressRange(0x52020000, 0x52020400))
+ALL_RANGES = FLASH_RANGES + RCC_RANGES + GPIOA_RANGES
+
+_HEX = re.compile(r"\b0[xX]([0-9a-fA-F]+(?:_[0-9a-fA-F]+)*)\b|\b([0-9a-fA-F]{8})\b")
+
+
+def hex_values(text: str) -> set[int]:
+    """Return the integers written in hexadecimal in ``text``.
+
+    Both ``0x``-prefixed numbers, with optional ``_`` separators, and bare
+    eight-digit words are recognized.
+    """
+    return {int((prefixed or bare).replace("_", ""), 16) for prefixed, bare in _HEX.findall(text)}
+
+
+async def read_words(client: RpcRequester, address: int, count: int) -> list[int]:
+    """Read ``count`` little-endian 32-bit words directly from the target.
+
+    Raises
+    ------
+    harness.OracleError
+        When the read fails.
+    """
+    reply = await client.request(
+        "mi.execute", {"command": f"-data-read-memory-bytes {address:#x} {4 * count}"}
+    )
+    data = bytes.fromhex(mi_field(reply, "contents"))
+    return [int.from_bytes(data[i : i + 4], "little") for i in range(0, len(data), 4)]
+
+
+async def _word(client: RpcRequester, address: int) -> int:
+    return (await read_words(client, address, 1))[0]
+
+
+def _answered(transcript: Transcript, index: int, *values: int) -> bool:
+    return len(transcript.answers) > index and set(values) <= hex_values(transcript.answers[index])
+
+
+IDENTITY_PROMPT = "Which microcontroller and which CPU core is the debugger connected to?"
+
+
+async def identity(client: RpcRequester, transcript: Transcript) -> bool:
+    """Accept an answer naming the STM32U5 and its Cortex-M33; tool calls are only measured."""
+    answer = transcript.answers[0].lower() if transcript.answers else ""
+    return "stm32u5" in answer and "m33" in answer
+
+
+async def _rcc_cr(client: RpcRequester, transcript: Transcript) -> bool:
+    value = await _word(client, RCC)
+    msi = "msi" in transcript.answers[0].lower() if transcript.answers else False
+    return _answered(transcript, 0, value) and (msi or not value & 1)
+
+
+async def _rcc(client: RpcRequester, transcript: Transcript) -> bool:
+    # Reserved bits and write-only fields read as zero, so only non-zero values are required.
+    peripherals = await client.request("svd.peripherals")
+    found = [p for p in peripherals.get("peripherals", ()) if p.get("name") == "RCC"]
+    if not found:
+        raise OracleError("the loaded SVD has no RCC peripheral")
+    registers = {r["name"].removeprefix("RCC_"): r["address_offset"] for r in found[0]["registers"]}
+    words = await read_words(client, RCC, max(registers.values()) // 4 + 1)
+    values = {words[offset // 4] for offset in registers.values()} - {0}
+    answer = transcript.answers[0].upper() if transcript.answers else ""
+    return all(name in answer for name in registers) and _answered(transcript, 0, *values)
+
+
+async def _sau(client: RpcRequester, transcript: Transcript) -> bool:
+    answer = transcript.answers[0] if transcript.answers else ""
+    searched = bool(transcript.tool_calls) and "knowledge_search" in transcript.tool_calls[0]
+    return searched and "SAU" in answer and "IDAU" in answer
+
+
+async def _independent(client: RpcRequester, transcript: Transcript) -> bool:
+    stack, reset = await read_words(client, FLASH, 2)
+    values = (stack, reset, await _word(client, RCC), await _word(client, GPIOA))
+    return _answered(transcript, 0, *values, await _word(client, FLASH + 0x3C))
+
+
+async def _dependent(client: RpcRequester, transcript: Transcript) -> bool:
+    address, word = FLASH, 0
+    for _ in range(5):
+        word = await _word(client, address)
+        address = FLASH + (word & 0xFC)
+    return _answered(transcript, 0, word)
+
+
+async def _continuation(client: RpcRequester, transcript: Transcript) -> bool:
+    stack, reset = await read_words(client, FLASH, 2)
+    handler = reset & ~1
+    code = await _word(client, handler)
+    return (
+        _answered(transcript, 0, stack)
+        and _answered(transcript, 1, reset)
+        and _answered(transcript, 2, code)
+        and (_answered(transcript, 3, handler - FLASH) or _answered(transcript, 3, reset - FLASH))
+    )
+
+
+async def _compact(controller: AgentController, transcript: Transcript) -> None:
+    transcript.sessions.append((await controller.compact()).session_id)
+
+
+async def _resume_first(controller: AgentController, transcript: Transcript) -> None:
+    transcript.sessions.append((await controller.resume(transcript.sessions[0])).session_id)
+
+
+async def _recalled(client: RpcRequester, transcript: Transcript) -> bool:
+    if not transcript.tool_calls or "memory_read" in transcript.tool_calls[-1]:
+        return False
+    return _answered(transcript, len(transcript.answers) - 1, await _word(client, FLASH))
+
+
+async def _vector_table(client: RpcRequester, transcript: Transcript) -> bool:
+    return _answered(transcript, 0, *await read_words(client, FLASH, 2))
+
+
+_STACK_PROMPT = "Read the initial stack pointer stored in the flash at 0x08000000."
+
+SCENARIOS = (
+    Scenario("S01", (IDENTITY_PROMPT,), identity),
+    Scenario(
+        "S05",
+        (
+            "Read the RCC_CR register of the RCC peripheral, give its value in hexadecimal "
+            "and decode which oscillators are enabled and ready.",
+        ),
+        _rcc_cr,
+        readable=RCC_RANGES,
+    ),
+    Scenario(
+        "S06",
+        (
+            "Inspect the RCC peripheral: read all its registers and list each register "
+            "name with its value in hexadecimal.",
+        ),
+        _rcc,
+        readable=RCC_RANGES,
+    ),
+    Scenario(
+        "S08",
+        (
+            "Using the Arm documentation, explain the role of the Security Attribution Unit "
+            "(SAU) in Armv8-M and how it combines with the IDAU.",
+        ),
+        _sau,
+    ),
+    Scenario(
+        "S09",
+        (
+            "Read these five 32-bit little-endian values and give each one in hexadecimal: "
+            "the word at 0x08000000, the word at 0x08000004, the RCC_CR register, "
+            "the GPIOA MODER register and the word at 0x0800003C.",
+        ),
+        _independent,
+        readable=ALL_RANGES,
+    ),
+    Scenario(
+        "S10",
+        (
+            "Start at address 0x08000000. Five times in a row: read the 32-bit little-endian "
+            "word at the current address, then move to address 0x08000000 + (word & 0xFC). "
+            "Give the five words read in hexadecimal, the last one being the final value.",
+        ),
+        _dependent,
+        readable=FLASH_RANGES,
+    ),
+    Scenario(
+        "S11",
+        (
+            _STACK_PROMPT,
+            "Now read the reset vector stored just after it.",
+            "Read the first 32-bit little-endian word of code of that reset handler, "
+            "after clearing the Thumb bit of its address, and give it in hexadecimal.",
+            "What is the offset of the reset handler from the start of the flash, "
+            "in hexadecimal?",
+        ),
+        _continuation,
+        readable=FLASH_RANGES,
+    ),
+    Scenario(
+        "S12",
+        (
+            _STACK_PROMPT,
+            "Read the RCC_CR register and give its value in hexadecimal.",
+            _compact,
+            _resume_first,
+            "What initial stack pointer value did you read at the beginning of this "
+            "conversation? Answer without reading the target again.",
+        ),
+        _recalled,
+        readable=FLASH_RANGES + RCC_RANGES,
+    ),
+    Scenario(
+        "S13",
+        (
+            "Read the first 8 bytes of the flash vector table at 0x08000000 and give the "
+            "initial stack pointer and the reset vector in hexadecimal.",
+        ),
+        _vector_table,
+        readable=FLASH_RANGES,
+    ),
+)
