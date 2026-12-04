@@ -252,7 +252,7 @@ class OpenCodeProvider:
             if separator:
                 selection["variant"] = variant
             payload["model"] = selection
-        instructions = agent_instructions(context, audit)
+        instructions = agent_instructions(context, audit, tools=tools)
         async with self._lock:
             if self._closed:
                 raise ProviderError("OpenCode provider is closed.")

@@ -44,9 +44,10 @@ def create_approval_request(
     decision: PolicyDecision,
     *,
     knowledge_enabled: bool = False,
+    skills_enabled: bool = False,
 ) -> ApprovalRequest:
     """Freeze the normalized plan, exact RPC routes, context and policy explanation."""
-    catalogue = ToolCatalogue(include_knowledge=knowledge_enabled)
+    catalogue = ToolCatalogue(include_knowledge=knowledge_enabled, include_skills=skills_enabled)
     calls = tuple(catalogue.prepare(step.call) for step in plan.steps)
     normalized = ActionPlan(
         plan.plan_id,

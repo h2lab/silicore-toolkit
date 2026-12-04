@@ -33,6 +33,7 @@ from .contracts import (
     ToolResult,
 )
 from .knowledge import KnowledgeClient, KnowledgeError
+from .skills import SkillBrowser, SkillError
 from .tools import PreparedCall, ToolCatalogue
 from .sources import SourceBrowser, SourceError
 
@@ -267,6 +268,7 @@ class ToolGateway:
         sources: SourceBrowser | None = None,
         sources_current: Callable[[], bool] | None = None,
         knowledge: KnowledgeClient | None = None,
+        skills: SkillBrowser | None = None,
         metrics: MetricsRecorder | None = None,
     ) -> None:
         """Bind transport, policy and an optional auditor UI with a finite deadline.
@@ -288,7 +290,10 @@ class ToolGateway:
         self._sources = sources
         self._sources_current = sources_current
         self._knowledge = knowledge
-        self._catalogue = ToolCatalogue(include_knowledge=knowledge is not None)
+        self._skills = skills
+        self._catalogue = ToolCatalogue(
+            include_knowledge=knowledge is not None, include_skills=skills is not None
+        )
         self._lock = asyncio.Lock()
         self._metrics = MetricsRecorder() if metrics is None else metrics
 
@@ -386,6 +391,42 @@ class ToolGateway:
                         "tool": call.name,
                         "method": call.method,
                     }
+                    if call.method.startswith("local.skill."):
+                        if self._skills is None:
+                            raise GatewayError("skill access is unavailable", tuple(results))
+                        try:
+                            with trace.span("gateway.call", kind="skill", **labels):
+                                skill_result = await asyncio.wait_for(
+                                    asyncio.to_thread(
+                                        self._skills.execute,
+                                        call.name,
+                                        json.loads(call.params_json),
+                                    ),
+                                    timeout=call.timeout,
+                                )
+                        except TimeoutError:
+                            results.append(
+                                ToolResult(
+                                    call.call_id,
+                                    json.dumps({"error": "skill access timed out"}),
+                                    is_error=True,
+                                )
+                            )
+                            break
+                        except SkillError as error:
+                            results.append(
+                                ToolResult(
+                                    call.call_id,
+                                    json.dumps({"error": str(error)}, ensure_ascii=True),
+                                    is_error=True,
+                                )
+                            )
+                            break
+                        result = trace.result(step, call.call_id, skill_result, command=False)
+                        results.append(result)
+                        if result.is_error:
+                            break
+                        continue
                     if call.method.startswith("knowledge."):
                         if self._knowledge is None:
                             raise GatewayError(
@@ -554,7 +595,11 @@ class ToolGateway:
         if self._approver is None:
             raise GatewayError("no auditor approver configured", decision=decision)
         request = create_approval_request(
-            plan, context, decision, knowledge_enabled=self._knowledge is not None
+            plan,
+            context,
+            decision,
+            knowledge_enabled=self._knowledge is not None,
+            skills_enabled=self._skills is not None,
         )
         deadline = asyncio.get_running_loop().time() + self._approval_timeout
         try:

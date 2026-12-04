@@ -15,6 +15,7 @@ from .llm.controller import AgentSettings
 from .llm.confidentiality import Redactor
 from .llm.knowledge import KnowledgeClient, KnowledgeError, read_knowledge_token
 from .llm.registry import ProviderRegistry, default_registry
+from .llm.skills import SkillError, bundled_skills_directory
 from .metrics import JsonlMetricsRecorder, MetricsError, MetricsRecorder
 
 
@@ -70,6 +71,17 @@ def _parser(registry: ProviderRegistry) -> argparse.ArgumentParser:
         help="pyGdbKnowledge API base URL; enables local knowledge tools",
     )
     agent.add_argument(
+        "--llm-skills",
+        action="store_true",
+        help="Enable bounded skill tools and disclose requested skills to the configured provider",
+    )
+    agent.add_argument(
+        "--llm-skills-dir",
+        type=Path,
+        metavar="DIR",
+        help="Use skills from DIR instead of the bundled directory; requires --llm-skills",
+    )
+    agent.add_argument(
         "--knowledge-rd-token",
         type=Path,
         metavar="FILE",
@@ -100,6 +112,8 @@ def agent_settings(
         parser.error("--openai-allow-project-sources requires --llm openai")
     if arguments.knowledge_rd_token is not None and arguments.knowledge_url is None:
         parser.error("--knowledge-rd-token requires --knowledge-url")
+    if arguments.llm_skills_dir is not None and not arguments.llm_skills:
+        parser.error("--llm-skills-dir requires --llm-skills")
     if arguments.llm is None:
         if (
             arguments.llm_store is not None
@@ -109,6 +123,7 @@ def agent_settings(
             or arguments.knowledge_url is not None
             or arguments.knowledge_rd_token is not None
             or arguments.metrics is not None
+            or arguments.llm_skills
         ):
             parser.error(
                 "agent options, including --knowledge-url, --knowledge-rd-token and --metrics, "
@@ -120,6 +135,9 @@ def agent_settings(
     try:
         redactor = Redactor.with_patterns(arguments.llm_redact)
         provider = registry.create(arguments.llm, arguments, environ)
+        skills_directory = None
+        if arguments.llm_skills:
+            skills_directory = arguments.llm_skills_dir or bundled_skills_directory()
         knowledge = None
         if arguments.knowledge_url is not None:
             token = (
@@ -130,7 +148,7 @@ def agent_settings(
             knowledge = KnowledgeClient(arguments.knowledge_url, token)
     except ValueError as error:
         parser.error(str(error))
-    except KnowledgeError as error:
+    except (KnowledgeError, SkillError) as error:
         parser.error(str(error))
     store = arguments.llm_store.expanduser() if arguments.llm_store is not None else None
     metrics = MetricsRecorder()
@@ -149,6 +167,7 @@ def agent_settings(
             copilot_allow_project_sources=copilot_sources,
             openai_allow_project_sources=openai_sources,
             knowledge=knowledge,
+            skills_directory=skills_directory,
             metrics=metrics,
         )
     except ValueError as error:

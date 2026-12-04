@@ -82,6 +82,10 @@ dev = [
 [tool.setuptools.package-data]
 silicore_dashboard = ["schemas/audit-report-v1.schema.json"]
 
+[tool.setuptools.data-files]
+"share/silicore-toolkit/skills/arm-cortex-m" = ["skills/arm-cortex-m/SKILL.md"]
+"share/silicore-toolkit/skills/arm-cortex-m/references" = ["skills/arm-cortex-m/references/*.md"]
+
 [tool.black]
 line-length = 100
 diff = true

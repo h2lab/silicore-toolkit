@@ -6,12 +6,16 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable
 import json
+from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
 from silicore_dashboard.llm.contracts import ToolDefinition, ToolResult
+from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
+from silicore_dashboard.llm.controller import AgentController, AgentSettings
 from silicore_dashboard.llm.openai_compat import OpenAiConfig, OpenAiProvider
 from silicore_dashboard.llm.provider import (
     AuthenticationState,
@@ -28,6 +32,8 @@ from silicore_dashboard.llm.provider import (
     UserPrompt,
 )
 from test_llm_contracts import _context
+from silicore_dashboard.rpc import JsonRpcClient
+from rpc_fakes import FakeRpcServer
 
 _SECRET = "do-not-disclose-prompt-or-server-body"
 _TOOLS = (
@@ -251,6 +257,40 @@ def test_streamed_turns_replay_the_history_with_snapshot_and_tools() -> None:
         assert "target-1:snapshot-1" in body["messages"][0]["content"]
         assert body["messages"][2]["content"] == "first"
         await provider.close()
+
+    asyncio.run(exercise())
+
+
+def test_openai_skill_call_uses_the_shared_gateway() -> None:
+    async def exercise() -> None:
+        script = _Script(
+            _sse(_fragment(0, "c1", "skill_list", "{}"), _finish("tool_calls")),
+            _text_turn("Done."),
+        )
+        backend = _provider(script)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            raise AssertionError("skill listing must not request target approval")
+
+        async with FakeRpcServer({"target.context": asdict(_context())}) as target:
+            client = JsonRpcClient(target.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(backend, skills_directory=Path(__file__).resolve().parents[1] / "skills"),
+                client,
+                approver=approve,
+                sink=lambda event: None,
+            )
+            try:
+                assert (await controller.submit("List skills")).reason == "completed"
+                assert any(t["function"]["name"] == "skill_list" for t in script.bodies[0]["tools"])
+                assert any(
+                    "arm-cortex-m" in (m.get("content") or "")
+                    for m in script.bodies[1]["messages"]
+                )
+            finally:
+                await controller.close()
+                await client.close()
 
     asyncio.run(exercise())
 

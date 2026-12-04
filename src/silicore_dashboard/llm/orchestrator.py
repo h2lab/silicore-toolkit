@@ -241,6 +241,7 @@ class AgentOrchestrator:
         context_client: RpcRequester | None = None,
         redactor: Redactor | None = None,
         knowledge_enabled: bool = False,
+        skills_enabled: bool = False,
         metrics: MetricsRecorder | None = None,
     ) -> None:
         """Bind one provider conversation to its gateway, target snapshot and sinks.
@@ -259,7 +260,9 @@ class AgentOrchestrator:
         self._context_client = context_client
         self._redactor = redactor
         self._metrics = MetricsRecorder() if metrics is None else metrics
-        self._catalogue = ToolCatalogue(include_knowledge=knowledge_enabled)
+        self._catalogue = ToolCatalogue(
+            include_knowledge=knowledge_enabled, include_skills=skills_enabled
+        )
         self._task: asyncio.Task[Any] | None = None
         self._cancel_requested = False
         self._unanswered: tuple[str, ...] = ()

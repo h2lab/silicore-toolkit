@@ -234,6 +234,7 @@ class Transcript:
 
     answers: list[str] = field(default_factory=list)
     tool_calls: list[list[str]] = field(default_factory=list)
+    tool_arguments: list[list[JsonObject]] = field(default_factory=list)
     outcomes: list[RunOutcome] = field(default_factory=list)
     sessions: list[str] = field(default_factory=list)
     decisions: list[ApprovalDecision] = field(default_factory=list)
@@ -335,6 +336,7 @@ class Bench:
         *,
         set_prefix: Callable[[str], None],
         knowledge: KnowledgeClient | None = None,
+        skills_directory: Path | None = None,
         readable: Sequence[AddressRange] = (),
         setup: Sequence[str] = DEFAULT_SETUP,
         prepare: Sequence[str] = DEFAULT_PREPARE,
@@ -356,6 +358,8 @@ class Bench:
             Sets the text that starts the system message of the next sessions.
         knowledge : KnowledgeClient or None
             Enables knowledge tools, as ``--knowledge-url`` does.
+        skills_directory : Path or None
+            Enables skills from this local directory for any provider.
         readable : Sequence[AddressRange]
             Ranges whose memory reads every scenario may perform.
         setup : Sequence[str]
@@ -374,6 +378,7 @@ class Bench:
         self._metrics = metrics
         self._set_prefix = set_prefix
         self._knowledge = knowledge
+        self._skills_directory = skills_directory
         self._readable = tuple(readable)
         self._setup = tuple(setup)
         self._prepare = tuple(prepare)
@@ -457,12 +462,17 @@ class Bench:
         transcript.decisions = approver.decisions
         texts: list[str] = []
         tools: list[str] = []
+        arguments: list[JsonObject] = []
 
         def sink(event: AgentEvent) -> None:
             if isinstance(event, AgentText):
                 texts.append(event.text)
             elif isinstance(event, AgentPlan):
                 tools.extend(step.call.name for step in event.plan.steps)
+                arguments.extend(
+                    {"name": step.call.name, "arguments": dict(step.call.arguments)}
+                    for step in event.plan.steps
+                )
 
         def opened(session: OpenedSession) -> None:
             transcript.sessions.append(session.session_id)
@@ -474,6 +484,7 @@ class Bench:
             recollection_chars=scenario.recollection_chars,
             openai_allow_project_sources=scenario.project_sources,
             knowledge=self._knowledge,
+            skills_directory=self._skills_directory,
             metrics=self._metrics,
         )
         controller = AgentController(
@@ -494,10 +505,12 @@ class Bench:
                     if isinstance(step, str):
                         texts.clear()
                         tools.clear()
+                        arguments.clear()
                         outcome = await controller.submit(step, on_session=opened)
                         transcript.outcomes.append(outcome)
                         transcript.answers.append("".join(texts))
                         transcript.tool_calls.append(list(tools))
+                        transcript.tool_arguments.append(list(arguments))
                     else:
                         await step(controller, transcript)
                 completed = all(outcome.reason == "completed" for outcome in transcript.outcomes)
@@ -587,6 +600,7 @@ def write_transcripts(directory: Path, results: Sequence[RunResult]) -> None:
             "sessions": result.transcript.sessions,
             "answers": result.transcript.answers,
             "tool_calls": result.transcript.tool_calls,
+            "tool_arguments": result.transcript.tool_arguments,
             "outcomes": [outcome.reason for outcome in result.transcript.outcomes],
             "decisions": [
                 {"approved": d.approved, "reason": d.reason, "tool": d.tool}
@@ -608,6 +622,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--openai-key-env", metavar="NAME", help="Variable holding the API key")
     parser.add_argument("--knowledge-url", help="pyGdbKnowledge API base URL")
     parser.add_argument("--knowledge-rd-token", type=Path, metavar="FILE")
+    parser.add_argument(
+        "--skills-dir", type=Path, metavar="DIR", help="Enable skills from this local directory"
+    )
     parser.add_argument(
         "--scenarios",
         type=Path,
@@ -691,6 +708,7 @@ async def _campaign(arguments: argparse.Namespace, scenarios: list[Scenario]) ->
             metrics,
             set_prefix=set_prefix,
             knowledge=knowledge,
+            skills_directory=arguments.skills_dir,
             readable=arguments.readable,
             setup=DEFAULT_SETUP if arguments.setup is None else arguments.setup,
             prepare=DEFAULT_PREPARE if arguments.prepare is None else arguments.prepare,
@@ -702,6 +720,7 @@ async def _campaign(arguments: argparse.Namespace, scenarios: list[Scenario]) ->
             temperature=arguments.temperature,
             sampling_seed=arguments.sampling_seed,
             nonce_chars=len(NONCE_FORMAT.format(uuid4().hex)),
+            skills_enabled=arguments.skills_dir is not None,
         )
         print(f"seed {seed}")
         started = time.monotonic()

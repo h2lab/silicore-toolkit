@@ -1,0 +1,20 @@
+C'ai ajouté un répertoire de skills à la racine.
+Ce répertoire contient déjà un skill "arm-cortex-m", et pourra en contenir d'autres.
+
+Dans l'architecture actuelle, le catalogue des outils est centralisé dans silicore_dashboard.llm.tools.ToolCatalogue, tandis que l'orchestrateur gère les échanges avec le modèle.
+
+Voici des exemples pour permettre au LLM de connaitre les skills
+
+skill_list	Liste les skills disponibles
+skill_load	Charge les instructions d'un skill
+skill_reference	Charge une référence technique précise
+
+Le but est de permettre au LLM d'être efficae pour:
+- associer du code source et du code binaire
+- lire du code binaire sur cible, et pouvoir décrire ce qu'il fait. Par exemple, retrouver une séquence d'initialization d'un driver USART, ou la configuration des PLL
+- pouvoir, avec l'aide du RAG (via knowledge) de déduire le type de configuration d'un périphérique en s'appuyant sur la section associé au périphérique de la datasheet du SoC
+
+Comme pour l'optimisation, il faut faire en sorte de ne jamais noyer le LLM avec trop d'informations.
+
+Tu va donc proposer un travail permettant d'intégrer dans le dashboard des commandes efficaces pour le LLM lui permettant de gérer ces scénarios.
+Une fois fait, tu relancera le banchmark en intégrant le support du skill arm-cortex-m afin d'analyser le gain

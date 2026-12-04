@@ -6,6 +6,7 @@
 import asyncio
 from dataclasses import asdict
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -135,6 +136,37 @@ def test_session_uses_restricted_v2_generation_and_local_history() -> None:
         await session.close()
         await backend.close()
         assert sum(r.method == "DELETE" for r in server.requests) == 1
+
+    asyncio.run(run())
+
+
+def test_opencode_skill_call_uses_the_shared_gateway() -> None:
+    async def run() -> None:
+        proposal = json.dumps(
+            {"type": "tool_calls", "calls": [{"id": "c1", "name": "skill_list", "arguments": {}}]}
+        )
+        service = Server(proposal, answer("Done."))
+        backend = provider(service)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            raise AssertionError("skill listing must not request target approval")
+
+        async with FakeRpcServer({"target.context": asdict(_context())}) as target:
+            client = JsonRpcClient(target.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(backend, skills_directory=Path(__file__).resolve().parents[1] / "skills"),
+                client,
+                approver=approve,
+                sink=lambda event: None,
+            )
+            try:
+                assert (await controller.submit("List skills")).reason == "completed"
+                assert '"skill_list"' in service.prompts[0]
+                assert "arm-cortex-m" in service.prompts[1]
+            finally:
+                await controller.close()
+                await client.close()
 
     asyncio.run(run())
 

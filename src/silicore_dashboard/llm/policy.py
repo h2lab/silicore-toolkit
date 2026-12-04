@@ -30,6 +30,9 @@ _METADATA_TOOLS = frozenset(
         "knowledge_get_document",
         "knowledge_get_section",
         "workspace_list",
+        "skill_list",
+        "skill_load",
+        "skill_reference",
     }
 )
 _OPAQUE_TOOLS = frozenset({"toolkit_command", "gdb_command", "ocd_command", "mi_command"})
@@ -86,9 +89,12 @@ class ProtectionPolicy:
         denied_tools: Iterable[str] = (),
         denied_memory: Iterable[MemoryRegion] = (),
         knowledge_enabled: bool = False,
+        skills_enabled: bool = False,
     ) -> None:
         """Bind optional tool prohibitions and half-open protected address ranges."""
-        self._catalogue = ToolCatalogue(include_knowledge=knowledge_enabled)
+        self._catalogue = ToolCatalogue(
+            include_knowledge=knowledge_enabled, include_skills=skills_enabled
+        )
         known = {
             definition.name for definition in self._catalogue.definitions(include_sources=True)
         }

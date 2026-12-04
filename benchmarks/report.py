@@ -385,8 +385,10 @@ def compare(
 ) -> list[Row]:
     """Compare the successful runs of each group with the reference group ``key(group)``.
 
-    A ratio is significant when its interval excludes 1. Groups without a
-    reference and metrics without values on both sides are left out.
+    A ratio is significant when its interval excludes 1. Intervals and
+    significance are unavailable when either sample has fewer than two
+    observations. Groups without a reference and metrics without values on
+    both sides are left out.
     """
     rng = random.Random(seed)
     baseline = groups(_succeeded(reference))
@@ -397,10 +399,15 @@ def compare(
             continue
         for metric in metrics:
             base, current = values(base_runs, metric), values(runs, metric)
-            result = ratio_of_medians(base, current, resamples=resamples, rng=rng)
-            if result is None:
+            if not base or not current or statistics.median(base) == 0:
                 continue
-            ratio, low, high = result
+            ratio = statistics.median(current) / statistics.median(base)
+            interval = (
+                ratio_of_medians(base, current, resamples=resamples, rng=rng)
+                if len(base) >= 2 and len(current) >= 2
+                else None
+            )
+            low, high = (interval[1], interval[2]) if interval is not None else (None, None)
             entry: dict[str, Value] = {
                 "scenario": group.scenario,
                 "condition": group.condition,
@@ -411,7 +418,9 @@ def compare(
                 "ratio": ratio,
                 "ci_low": low,
                 "ci_high": high,
-                "significant": not low <= 1 <= high,
+                "significant": (
+                    not low <= 1 <= high if low is not None and high is not None else None
+                ),
                 "n_reference": len(base),
                 "n": len(current),
             }
@@ -433,12 +442,17 @@ def _comparison_table(rows: list[Row], title: str) -> list[str]:
     ]
     for row in rows:
         metric = row["metric"]
+        interval = (
+            f"[{float(row['ci_low']):.2f}, {float(row['ci_high']):.2f}]"
+            if row["ci_low"] and row["ci_high"]
+            else "n/a"
+        )
+        significant = {"true": "yes", "false": "no"}.get(row["significant"], "n/a")
         lines.append(
             f"| {row['scenario']} | {row['condition']} | {row['reference']} | {metric} "
             f"| {_format(metric, float(row['reference_median']))} "
             f"| {_format(metric, float(row['median']))} | {float(row['ratio']):.2f} "
-            f"| [{float(row['ci_low']):.2f}, {float(row['ci_high']):.2f}] "
-            f"| {'yes' if row['significant'] == 'true' else 'no'} |"
+            f"| {interval} | {significant} |"
         )
     return lines + [""]
 
