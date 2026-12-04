@@ -12,6 +12,11 @@
 | 0xE0000000–0xE00FFFFF | PPB | Strongly-ordered, XN, privileged | SCB, NVIC, SysTick, MPU, debug |
 | 0xE0100000–0xFFFFFFFF | Vendor/system | Device, XN | Vendor-specific |
 
+Sources: [Arm Cortex-M4 Generic User Guide, §2.2](https://developer.arm.com/documentation/dui0553/latest)
+and [Arm Cortex-M33 processor memory map](https://developer.arm.com/documentation/100235/0100/The-Cortex-M33-Processor/Memory-model/Processor-memory-map).
+These regions describe the default map, not proof that memory or a device is
+present at a particular address. MPU configuration can change the attributes.
+
 - XN (eXecute Never) regions fault on instruction fetch regardless of MPU.
 - Memory types: **Normal** (reorderable, cacheable), **Device** (no
   reordering between accesses to the same device, no speculative reads),

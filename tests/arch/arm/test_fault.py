@@ -146,6 +146,40 @@ def test_collector_returns_ordered_generic_report_and_delegates_symbols() -> Non
     assert symbols.calls == [0x08000021, 0x08000201, 0x08000101, 0x08000101, 0x08000201]
 
 
+@pytest.mark.parametrize(
+    ("address", "region"),
+    (
+        (0x7FFFFFFF, "External RAM"),
+        (0x80000000, "External RAM"),
+        (0x9FFFFFFF, "External RAM"),
+        (0xA0000000, "External Device"),
+        (0xDFFFFFFF, "External Device"),
+        (0xE0000000, "PPB (SCB / NVIC / Core)"),
+    ),
+)
+def test_fault_address_uses_cortex_m_memory_region_boundaries(address: int, region: str) -> None:
+    """Classify a valid fault address using the architectural memory map."""
+    memory = _scb_memory()
+    memory.values[0xE000ED38] = address
+
+    report = CortexMFaultCollector().collect(
+        memory,
+        _target(),  # type: ignore[arg-type]
+        _access({}, Symbols()),
+    )
+
+    scb = next(
+        table
+        for table in report.tables
+        if table.title == "SCB (System Control Block) Status Registers"
+    )
+    assert next(row.values for row in scb.rows if row.values[0] == "BFAR") == (
+        "BFAR",
+        f"0x{address:08X}",
+        f"[VALID] Region: {region}",
+    )
+
+
 def test_extended_frame_selects_psp_and_offsets_core_registers_after_fpu_state() -> None:
     """EXC_RETURN bit 4 selects an extended frame with core state after FP words."""
     memory = Memory({0x20002000 + 4 * index: index for index in range(26)})
