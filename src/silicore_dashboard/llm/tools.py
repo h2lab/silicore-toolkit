@@ -205,6 +205,72 @@ _COMPOSITE_TOOLS = (
             ),
         ),
     ),
+    _Tool(
+        "inspect_peripheral",
+        "Inspect bounded SVD metadata and optionally read selected registers.",
+        "local.composite.peripheral",
+        parameters=(
+            _Parameter("peripheral", "string", "Exact peripheral name.", max_length=128),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Exact register names.",
+                False,
+                max_length=128,
+                max_items=16,
+            ),
+            _Parameter(
+                "include_values", "boolean", "Read selected registers.", False, default=False
+            ),
+            _Parameter("include_fields", "boolean", "Include SVD fields.", False, default=True),
+        ),
+    ),
+    _Tool(
+        "svd_inspect",
+        "Read bounded SVD metadata without target memory access.",
+        "svd.inspect",
+        parameters=(
+            _Parameter("peripheral", "string", "Exact peripheral name.", max_length=128),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Exact register names.",
+                False,
+                max_length=128,
+                max_items=16,
+            ),
+            _Parameter("include_fields", "boolean", "Include SVD fields.", False, default=True),
+        ),
+    ),
+    _Tool(
+        "svd_read_register",
+        "Read one register after verifying its prepared SVD metadata.",
+        "svd.read_register",
+        (ActionEffect.READ_MEMORY,),
+        (
+            _Parameter("peripheral", "string", "Exact peripheral name.", max_length=128),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Prepared register selection.",
+                max_length=128,
+                max_items=16,
+            ),
+            _Parameter("include_fields", "boolean", "Include SVD fields."),
+            _Parameter(
+                "fingerprint", "string", "Prepared SVD metadata fingerprint.", max_length=64
+            ),
+            _Parameter("register", "string", "Register to read.", max_length=128),
+            _Parameter(
+                "register_access",
+                "string",
+                "SVD access metadata; unknown does not imply a safe read.",
+                choices=("unknown", "read-only", "read-write", "read-writeOnce"),
+            ),
+            _Parameter("address", "address", "Exact register address.", maximum=2**64 - 1),
+            _Parameter("length", "integer", "Register size in bytes.", minimum=1, maximum=8),
+        ),
+    ),
 )
 _TOOLS = (
     _Tool("target_context", "Read the versioned target context without probing.", "target.context"),
@@ -628,7 +694,9 @@ class ToolCatalogue:
         if tool is None:
             raise ToolValidationError(f"unknown tool: {call.name}")
         arguments = tool.arguments(call.arguments)
-        if tool.name == "memory_read" and isinstance(arguments["address"], str):
+        if tool.name in ("memory_read", "svd_read_register") and isinstance(
+            arguments["address"], str
+        ):
             arguments["address"] = int(arguments["address"], 16)
         params = dict(arguments)
         if tool.name in ("read", "glob", "grep"):
@@ -645,6 +713,35 @@ class ToolCatalogue:
             params = _workspace_params(tool.name, arguments)
         elif tool.name == "svd_peripherals":
             params.pop("peripheral", None)
+        elif tool.name in ("inspect_peripheral", "svd_inspect", "svd_read_register"):
+            registers = arguments.get("registers")
+            if registers == []:
+                raise ToolValidationError("register selection must not be empty")
+            if isinstance(registers, list):
+                names = [name.casefold() for name in registers if isinstance(name, str)]
+                if len(names) != len(set(names)):
+                    raise ToolValidationError("register selection contains duplicate names")
+            if (
+                tool.name == "inspect_peripheral"
+                and arguments["include_values"]
+                and registers is None
+            ):
+                raise ToolValidationError("register names are required for value reads")
+            if tool.name == "svd_inspect":
+                params.setdefault("registers", None)
+            if tool.name == "svd_read_register":
+                params.pop("register_access")
+                fingerprint = arguments["fingerprint"]
+                address, length = arguments["address"], arguments["length"]
+                if (
+                    not isinstance(fingerprint, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
+                    or not isinstance(address, int)
+                    or not isinstance(length, int)
+                    or length not in (1, 2, 4, 8)
+                    or address + length > 2**64
+                ):
+                    raise ToolValidationError("invalid prepared SVD register read")
         elif tool.name == "memory_read":
             address, length = arguments["address"], arguments["length"]
             if not isinstance(address, int) or not isinstance(length, int):

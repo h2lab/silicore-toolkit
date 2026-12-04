@@ -16,6 +16,7 @@ _OPERATIONS = {
     },
     "target_inspect": {
         "peripheral": "svd_peripherals",
+        "peripheral_inspect": "inspect_peripheral",
         "register_names": "register_names",
         "register_values": "register_values",
         "core": "inspect_core",
@@ -76,9 +77,35 @@ def compact_catalogue(definitions: tuple[ToolDefinition, ...]) -> tuple[ToolDefi
             "target_inspect",
             "Inspect SVD peripheral metadata or GDB register names or values. "
             "Use core for the selected core and optional register names and values. "
-            "Register values require approval. SVD metadata does not read peripheral memory.",
+            "Use peripheral_inspect for bounded SVD details and explicitly selected register "
+            "values. Value reads require approval and can have side effects. "
+            "SVD metadata does not read peripheral memory.",
             {
                 "peripheral": parameter("svd_peripherals", "peripheral"),
+                "registers": {
+                    "type": "array",
+                    "description": "Exact register names; required for peripheral value reads.",
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": r"\S",
+                        "not": {"pattern": r"[\u0000-\u001f\u007f]"},
+                    },
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "uniqueItems": True,
+                },
+                "include_values": {
+                    "type": "boolean",
+                    "description": "Read only the selected peripheral registers; requires approval.",
+                    "default": False,
+                },
+                "include_fields": {
+                    "type": "boolean",
+                    "description": "Include SVD bit fields for peripheral inspection.",
+                    "default": True,
+                },
                 "include_register_names": {
                     "type": "boolean",
                     "description": "Include register names for core; defaults to true.",
@@ -102,9 +129,28 @@ def compact_catalogue(definitions: tuple[ToolDefinition, ...]) -> tuple[ToolDefi
     }
     groups["target_inspect"].input_schema["allOf"] = [
         {
-            "if": {"properties": {"operation": {"const": "peripheral"}}},
+            "if": {"properties": {"operation": {"enum": ["peripheral", "peripheral_inspect"]}}},
             "then": {"required": ["peripheral"]},
             "else": {"not": {"required": ["peripheral"]}},
+        },
+        {
+            "if": {"properties": {"operation": {"const": "peripheral_inspect"}}},
+            "then": {
+                "if": {
+                    "properties": {"include_values": {"const": True}},
+                    "required": ["include_values"],
+                },
+                "then": {"required": ["registers"]},
+            },
+            "else": {
+                "not": {
+                    "anyOf": [
+                        {"required": ["registers"]},
+                        {"required": ["include_values"]},
+                        {"required": ["include_fields"]},
+                    ]
+                }
+            },
         },
         {
             "if": {"properties": {"operation": {"const": "core"}}},
@@ -151,10 +197,12 @@ def expand_call(call: ToolCall) -> ToolCall:
     if not isinstance(operation, str) or operation not in operations:
         raise ValueError(f"invalid operation for {call.name}")
     allowed = {"operation", "timeout"}
-    if call.name == "target_inspect" and operation == "peripheral":
+    if call.name == "target_inspect" and operation in ("peripheral", "peripheral_inspect"):
         if "peripheral" not in arguments:
             raise ValueError("target_inspect peripheral operation requires a peripheral name or *")
         allowed.add("peripheral")
+        if operation == "peripheral_inspect":
+            allowed.update(("registers", "include_values", "include_fields"))
     if call.name == "target_inspect" and operation == "core":
         allowed.update(("include_register_names", "include_register_values"))
     if call.name == "target_command":

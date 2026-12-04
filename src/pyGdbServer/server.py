@@ -373,6 +373,9 @@ class PyGdbServer:
             return await self.target_context(_timeout(params)), False
         if method == "svd.peripherals":
             return await self.svd_peripherals(), False
+        if method in ("svd.inspect", "svd.read_register"):
+            arguments = _svd_agent_arguments(method, params)
+            return await self.svd_agent(method, arguments, _timeout(params)), False
         if method == "toolkit.commands":
             return await self.toolkit_commands(), False
         if method == "toolkit.help":
@@ -593,6 +596,21 @@ class PyGdbServer:
             raise RuntimeError("GDB did not return structured SVD metadata")
         return {"loaded": data["device"] is not None, **data}
 
+    async def svd_agent(
+        self, method: str, arguments: dict[str, Any], timeout: float
+    ) -> dict[str, Any]:
+        """Run a bounded SVD inspection or checked register read in GDB."""
+        function = "inspect_request" if method == "svd.inspect" else "read_request"
+        marker = "PYGDBSERVER_SVD_AGENT_JSON:"
+        command = (
+            f"python import json; from pyGdbToolkit.svd_agent import {function}; "
+            f"print('{marker}' + json.dumps({function}(**{arguments!r})))"
+        )
+        data = await self._python_json(marker, command, timeout)
+        if not isinstance(data, dict):
+            raise RuntimeError("GDB did not return structured SVD inspection data")
+        return data
+
     async def toolkit_commands(self) -> dict[str, Any]:
         """Return the name and summary of every pyGdbToolkit command loaded in GDB."""
         commands = await self._toolkit_command_helps()
@@ -670,6 +688,56 @@ class PyGdbServer:
             await process.stop()
         if self.ocd is not None:
             await self.ocd.stop()
+
+
+def _svd_agent_arguments(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    arguments = {key: value for key, value in params.items() if key != "timeout"}
+    expected = {"peripheral", "registers", "include_fields"}
+    if method == "svd.read_register":
+        expected |= {"fingerprint", "register", "address", "length"}
+    if set(arguments) != expected:
+        raise ValueError(f"invalid parameters for {method}")
+
+    def valid_name(value: object) -> bool:
+        return (
+            isinstance(value, str)
+            and bool(value.strip())
+            and len(value) <= 128
+            and all(32 <= ord(character) != 127 for character in value)
+        )
+
+    registers = arguments["registers"]
+    if (
+        not valid_name(arguments["peripheral"])
+        or not isinstance(arguments["include_fields"], bool)
+        or (
+            registers is not None
+            and (
+                not isinstance(registers, list)
+                or not 1 <= len(registers) <= 16
+                or not all(valid_name(name) for name in registers)
+            )
+        )
+    ):
+        raise ValueError("invalid SVD inspection arguments")
+    if method == "svd.read_register":
+        fingerprint = arguments["fingerprint"]
+        address = arguments["address"]
+        length = arguments["length"]
+        if (
+            registers is None
+            or not valid_name(arguments["register"])
+            or not isinstance(fingerprint, str)
+            or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
+            or isinstance(address, bool)
+            or not isinstance(address, int)
+            or not 0 <= address < 2**64
+            or isinstance(length, bool)
+            or not isinstance(length, int)
+            or length not in (1, 2, 4, 8)
+        ):
+            raise ValueError("invalid SVD register read arguments")
+    return arguments
 
 
 def _timeout(params: dict[str, Any]) -> float:

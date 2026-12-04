@@ -38,18 +38,20 @@ def bound_disclosed_core_result(result: ToolResult, limit: int) -> ToolResult:
 
 
 @dataclass(frozen=True)
-class _Group:
+class CompositeGroup:
+    """Relate a model-facing call to its expanded operations."""
+
     parent: str
     children: tuple[ToolCall, ...]
 
 
 @dataclass(frozen=True)
-class CorePlan:
+class CompositePlan:
     """Expanded plan and the correlation needed to reconstruct model-facing results."""
 
     original: ActionPlan
     expanded: ActionPlan
-    groups: tuple[_Group, ...]
+    groups: tuple[CompositeGroup, ...]
 
     def parent_id(self, call_id: str | None) -> str | None:
         """Map an in-flight internal call back to the model's call ID."""
@@ -107,7 +109,7 @@ class CorePlan:
         return tuple(output)
 
 
-def expand_core_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> CorePlan | None:
+def expand_core_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> CompositePlan | None:
     """Validate all calls and expand core inspection before policy and approval."""
     if not any(
         step.call.name == "inspect_core"
@@ -122,7 +124,7 @@ def expand_core_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> CorePlan | N
     calls = tuple(catalogue.prepare(step.call) for step in plan.steps)
     used = {step.call.call_id for step in plan.steps}
     expanded: list[PlannedAction] = []
-    groups: list[_Group] = []
+    groups: list[CompositeGroup] = []
     for step, prepared in zip(plan.steps, calls):
         if prepared.name != "inspect_core":
             expanded.append(step)
@@ -142,8 +144,8 @@ def expand_core_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> CorePlan | N
             child = ToolCall(child_id, name, {"timeout": arguments["timeout"]})
             children.append(child)
             expanded.append(PlannedAction(child, step.purpose))
-        groups.append(_Group(step.call.call_id, tuple(children)))
-    return CorePlan(
+        groups.append(CompositeGroup(step.call.call_id, tuple(children)))
+    return CompositePlan(
         plan,
         ActionPlan(plan.plan_id, plan.target_context_id, plan.rationale, tuple(expanded)),
         tuple(groups),

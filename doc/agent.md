@@ -162,6 +162,15 @@ selected-core metadata with register names, and reads register values only when
 explicitly requested and approved. The agent never receives the RPC connection,
 the approval decision or the local store.
 
+Peripheral inspection can retrieve bounded SVD register and field metadata.
+Reading values requires a list of register names and approval of the resolved
+addresses and sizes; no peripheral is read in its entirety automatically.
+Metadata is obtained before the final policy assessment, without a hardware
+read. The approval reports missing SVD access information as unknown, and the
+server verifies the selected SVD metadata immediately before each read. Reads
+can have side effects, and the reported little- and big-endian interpretations
+do not establish the target byte order.
+
 ## Loading and inspecting the project context
 
 Use the **command prompt**, not the agent prompt, for these client commands:

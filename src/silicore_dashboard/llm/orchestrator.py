@@ -630,27 +630,27 @@ class AgentOrchestrator:
             self._notify_redactions(sum(count for _, count in masked))
             results = tuple(result for result, _ in masked)
         project_ids = {call.call_id for call in calls if call.name == "project_details"}
-        core_ids = {
+        composite_ids = {
             call.call_id
             for call in calls
-            if call.name == "inspect_core"
+            if call.name in ("inspect_core", "inspect_peripheral")
             or (
                 call.name == "target_inspect"
                 and isinstance(call.arguments, dict)
-                and call.arguments.get("operation") == "core"
+                and call.arguments.get("operation") in ("core", "peripheral_inspect")
             )
         }
         bounded: list[ToolResult] = []
         for result in results:
             disclosed = bound_disclosed_details(result) if result.call_id in project_ids else result
-            if result.call_id in core_ids:
+            if result.call_id in composite_ids:
                 disclosed = bound_disclosed_core_result(disclosed, MAX_RESULT_BYTES)
             if disclosed != result:
                 message = (
                     "Project metadata exceeded the disclosure limit after masking; "
                     "the provider received a shorter page or an error."
                     if result.call_id in project_ids
-                    else "Core inspection exceeded the disclosure limit after masking; "
+                    else "Composite inspection exceeded the disclosure limit after masking; "
                     "the provider received a shortened result or an error."
                 )
                 self._sink(AgentNotice(message, True))

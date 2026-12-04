@@ -24,6 +24,7 @@ _METADATA_TOOLS = frozenset(
         "target_cores",
         "target_core",
         "svd_peripherals",
+        "svd_inspect",
         "toolkit_commands",
         "toolkit_help",
         "register_names",
@@ -176,6 +177,15 @@ class ProtectionPolicy:
             return PolicyDecision(
                 PolicyOutcome.DENY, ("tool is prohibited by local configuration",)
             )
+        if (
+            call.name == "svd_inspect"
+            and "svd_peripherals" in self._denied_tools
+            or call.name == "svd_read_register"
+            and "memory_read" in self._denied_tools
+        ):
+            return PolicyDecision(
+                PolicyOutcome.DENY, ("underlying tool is prohibited by local configuration",)
+            )
         if call.name in _SOURCE_TOOLS:
             return PolicyDecision(
                 PolicyOutcome.ALLOW,
@@ -197,7 +207,7 @@ class ProtectionPolicy:
                     "command text and model safety claims cannot establish safe effects",
                 ),
             )
-        if call.name == "memory_read":
+        if call.name in ("memory_read", "svd_read_register"):
             return self._memory_read(call, context)
         if call.name == "register_values":
             return PolicyDecision(
@@ -261,6 +271,11 @@ class ProtectionPolicy:
             "memory reads may clear status bits or consume FIFO data; RAM/ROM/flash labels "
             "and access protections are not evidence of side-effect-free access",
         ]
+        if call.name == "svd_read_register":
+            reasons.append(
+                f"SVD register access: {arguments['register_access']}; "
+                "missing access information and readable attributes do not prove a read is safe"
+            )
         memory_map = context.memory_map
         if memory_map.unavailable_reason is not None:
             reasons.append(f"memory map unavailable: {memory_map.unavailable_reason}")

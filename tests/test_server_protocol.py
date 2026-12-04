@@ -1072,6 +1072,52 @@ def test_svd_peripherals_returns_structured_device_metadata(tmp_path: Path) -> N
     assert result["peripherals"][0]["name"] == "GPIOA"
 
 
+def test_svd_agent_rpc_validates_arguments_and_escapes_gdb_input(tmp_path: Path) -> None:
+    """Only validated data is embedded in the fixed GDB-side agent functions."""
+    server, _ = _server(tmp_path)
+
+    class AgentMiSession(FakeMiSession):
+        async def console(self, command: str, timeout: float = 30.0) -> MiResult:
+            self.calls.append(("console", command, timeout))
+            return MiResult("done", "done", ('PYGDBSERVER_SVD_AGENT_JSON:{"device":"Test"}',))
+
+    agent = AgentMiSession()
+    server.mi = agent  # type: ignore[assignment]
+
+    async def exercise() -> None:
+        params = {
+            "peripheral": "GPIO'A",
+            "registers": ["CR"],
+            "include_fields": True,
+            "timeout": 12,
+        }
+        result, _ = await server._dispatch("svd.inspect", params)
+        assert result == {"device": "Test"}
+        assert agent.calls[0][2] == 12
+        assert "inspect_request" in agent.calls[0][1]
+        assert repr(params["peripheral"]) in agent.calls[0][1]
+        with pytest.raises(ValueError):
+            await server._dispatch("svd.inspect", {**params, "unexpected": True})
+        with pytest.raises(ValueError):
+            await server._dispatch("svd.read_register", {**params, "address": 0})
+        assert len(agent.calls) == 1
+        read_params = {
+            **params,
+            "fingerprint": "a" * 64,
+            "register": "CR",
+            "address": 0x48000004,
+            "length": 4,
+        }
+        result, _ = await server._dispatch("svd.read_register", read_params)
+        assert result == {"device": "Test"}
+        assert "read_request" in agent.calls[1][1]
+        with pytest.raises(ValueError):
+            await server._dispatch("svd.read_register", {**read_params, "fingerprint": "invalid"})
+        assert len(agent.calls) == 2
+
+    asyncio.run(exercise())
+
+
 def test_core_rpc_returns_structured_metadata(tmp_path: Path) -> None:
     """CLI and dedicated RPC select through the same GDB-side runtime."""
     core = {
