@@ -168,8 +168,8 @@ addresses and sizes; no peripheral is read in its entirety automatically.
 Metadata is obtained before the final policy assessment, without a hardware
 read. The approval reports missing SVD access information as unknown, and the
 server verifies the selected SVD metadata immediately before each read. Reads
-can have side effects, and the reported little- and big-endian interpretations
-do not establish the target byte order.
+can have side effects. The reported little- and big-endian interpretations
+include hexadecimal register values, but do not establish the target byte order.
 
 Fault inspection likewise requires explicit memory ranges and register names.
 The approval shows every target read before execution; the decoder can only

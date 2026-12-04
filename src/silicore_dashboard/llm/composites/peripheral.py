@@ -12,6 +12,8 @@ from ..contracts import ActionPlan, JsonObject, PlannedAction, ToolCall
 from ..tools import ToolCatalogue, ToolValidationError
 from .core import CompositeGroup, CompositePlan
 
+_MAX_BIT_SUMMARY_BYTES = 4096
+
 
 def prepare_metadata_plan(
     plan: ActionPlan, catalogue: ToolCatalogue
@@ -201,7 +203,17 @@ def validate_metadata(data: object, args: JsonObject) -> list[JsonObject]:
         for field in entry["fields"]:
             if (
                 not isinstance(field, dict)
-                or set(field) != {"name", "description", "bit_offset", "bit_width", "access"}
+                or not {"name", "description", "bit_offset", "bit_width", "access"} <= set(field)
+                or set(field)
+                - {
+                    "name",
+                    "description",
+                    "bit_offset",
+                    "bit_width",
+                    "access",
+                    "enumerated_values",
+                    "enumerated_values_unavailable_reason",
+                }
                 or not isinstance(field.get("name"), str)
                 or not isinstance(field.get("description"), str)
                 or not isinstance(field.get("bit_offset"), int)
@@ -215,6 +227,30 @@ def validate_metadata(data: object, args: JsonObject) -> list[JsonObject]:
                 and not isinstance(field.get("access"), str)
             ):
                 raise ToolValidationError("malformed SVD field metadata")
+            values = field.get("enumerated_values")
+            reason = field.get("enumerated_values_unavailable_reason")
+            if "enumerated_values_unavailable_reason" in field and (
+                not isinstance(reason, str) or not reason or "enumerated_values" in field
+            ):
+                raise ToolValidationError("malformed SVD enumeration metadata")
+            if "enumerated_values" in field:
+                if not isinstance(values, list) or not 1 <= len(values) <= 64:
+                    raise ToolValidationError("malformed SVD enumeration metadata")
+                seen: set[int] = set()
+                for value in values:
+                    if (
+                        not isinstance(value, dict)
+                        or set(value) != {"name", "description", "value"}
+                        or not isinstance(value.get("name"), str)
+                        or not isinstance(value.get("description"), str)
+                        or not isinstance(value.get("value"), int)
+                        or isinstance(value.get("value"), bool)
+                        or value["value"] < 0
+                        or value["value"].bit_length() > field["bit_width"]
+                        or value["value"] in seen
+                    ):
+                        raise ToolValidationError("malformed SVD enumeration metadata")
+                    seen.add(value["value"])
         entries.append(entry)
     names = [str(entry["name"]).casefold() for entry in entries]
     requested = args.get("registers")
@@ -225,17 +261,21 @@ def validate_metadata(data: object, args: JsonObject) -> list[JsonObject]:
     return entries
 
 
-def validate_read_response(response: object, call: ToolCall, metadata: object) -> None:
-    """Reject malformed register values and inconsistent field decoding."""
+def validate_read_response(response: object, call: ToolCall, metadata: object) -> dict[str, object]:
+    """Validate the read and add hexadecimal addresses and values."""
     if not isinstance(response, dict) or not isinstance(metadata, dict):
         raise ValueError("malformed SVD register response")
     if isinstance(response.get("error"), str):
         raise ValueError(response["error"])
     address, length = call.arguments["address"], call.arguments["length"]
+    base = metadata.get("base_address")
     raw = response.get("bytes")
     if (
         not isinstance(address, int)
         or not isinstance(length, int)
+        or not isinstance(base, int)
+        or isinstance(base, bool)
+        or base < 0
         or isinstance(response.get("address"), bool)
         or isinstance(response.get("length"), bool)
         or response.get("address") != address
@@ -284,3 +324,41 @@ def validate_read_response(response: object, call: ToolCall, metadata: object) -
         or actual != expected
     ):
         raise ValueError("inconsistent SVD field values")
+    enriched_fields: list[dict[str, object]] = []
+    for field, value in zip(fields, expected):
+        enriched: dict[str, object] = dict(value)
+        enumerations = field.get("enumerated_values")
+        if isinstance(enumerations, list):
+            for order in ("little_endian", "big_endian"):
+                enriched[f"{order}_enumeration"] = next(
+                    (
+                        {"name": item["name"], "description": item["description"]}
+                        for item in enumerations
+                        if item["value"] == value[order]
+                    ),
+                    None,
+                )
+        enriched_fields.append(enriched)
+    bit_fields: dict[str, object]
+    if metadata.get("fields_included") is not True:
+        bit_fields = {"unavailable_reason": "SVD field metadata was not requested"}
+    else:
+        single_bits = [value for field, value in zip(fields, expected) if field["bit_width"] == 1]
+        bit_fields = {
+            order: {
+                "set": [field["name"] for field in single_bits if field[order] == 1],
+                "clear": [field["name"] for field in single_bits if field[order] == 0],
+            }
+            for order in ("little_endian", "big_endian")
+        }
+        if len(json.dumps(bit_fields, ensure_ascii=True)) > _MAX_BIT_SUMMARY_BYTES:
+            bit_fields = {"unavailable_reason": "single-bit field summary exceeds the size limit"}
+    return {
+        **response,
+        "fields": enriched_fields,
+        "address_hex": f"{address:#x}",
+        "peripheral_base_address_hex": f"{base:#x}",
+        "little_endian_hex": f"0x{little:0{length * 2}x}",
+        "big_endian_hex": f"0x{big:0{length * 2}x}",
+        "single_bit_fields": bit_fields,
+    }

@@ -6,12 +6,30 @@
 import hashlib
 import json
 
-from .svd import SvdDevice, SvdRegister
+from .svd import SvdDevice, SvdField, SvdRegister
 from .target_memory import TargetMemory, TargetMemoryReader, TargetReadError
 
 MAX_REGISTERS = 16
 MAX_FIELDS = 64
 MAX_METADATA_BYTES = 48 * 1024
+
+
+def _describe_field(field: SvdField) -> dict[str, object]:
+    result: dict[str, object] = {
+        "name": field.name,
+        "description": field.description,
+        "bit_offset": field.bit_offset,
+        "bit_width": field.bit_width,
+        "access": field.access,
+    }
+    if field.enumerated_values_unavailable_reason is not None:
+        result["enumerated_values_unavailable_reason"] = field.enumerated_values_unavailable_reason
+    elif field.enumerated_values:
+        result["enumerated_values"] = [
+            {"name": item.name, "description": item.description, "value": item.value}
+            for item in field.enumerated_values
+        ]
+    return result
 
 
 def inspect_peripheral(
@@ -57,18 +75,7 @@ def inspect_peripheral(
             "size": register.size,
             "access": register.access,
             "fields": (
-                [
-                    {
-                        "name": field.name,
-                        "description": field.description,
-                        "bit_offset": field.bit_offset,
-                        "bit_width": field.bit_width,
-                        "access": field.access,
-                    }
-                    for field in register.fields
-                ]
-                if include_fields
-                else []
+                [_describe_field(field) for field in register.fields] if include_fields else []
             ),
         }
 

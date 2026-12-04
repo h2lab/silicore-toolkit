@@ -166,8 +166,9 @@ def decide(payload: Mapping[str, Any], readable: Sequence[AddressRange]) -> Appr
     """Apply the benchmark approval rules to a frozen approval payload.
 
     A plan is approved only when every step only observes, or is a
-    ``memory_read`` inside one of the ``readable`` ranges. Effects come from
-    the tool catalogue in the normalized plan, never from the model.
+    ``memory_read`` or prepared ``svd_read_register`` inside one of the
+    ``readable`` ranges. Effects come from the tool catalogue in the
+    normalized plan, never from the model.
 
     Parameters
     ----------
@@ -188,11 +189,14 @@ def decide(payload: Mapping[str, Any], readable: Sequence[AddressRange]) -> Appr
         kinds = {str(effect) for effect in step["effects"]}
         if kinds <= {_OBSERVE}:
             continue
-        if kinds == {_READ_MEMORY} and name == "memory_read":
+        if kinds == {_READ_MEMORY} and name in ("memory_read", "svd_read_register"):
             address, length = call["arguments"].get("address"), call["arguments"].get("length")
             if (
                 isinstance(address, int)
+                and not isinstance(address, bool)
                 and isinstance(length, int)
+                and not isinstance(length, bool)
+                and length > 0
                 and any(span.covers(address, length) for span in readable)
             ):
                 continue

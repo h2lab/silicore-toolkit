@@ -4,10 +4,12 @@
 """Bounded SVD metadata and checked target register reads."""
 
 from dataclasses import replace
+import xml.etree.ElementTree as ET
 
 import pytest
 
-from pyGdbToolkit.svd import SvdDevice, SvdField, SvdPeripheral, SvdRegister
+from pyGdbToolkit.svd import SvdDevice, SvdEnumeratedValue, SvdField, SvdPeripheral, SvdRegister
+from pyGdbToolkit.svd import _parse_field
 from pyGdbToolkit.svd_agent import inspect_peripheral, read_register
 
 
@@ -31,6 +33,96 @@ class _Memory:
 
     def read_uint32(self, address: int) -> int:
         raise AssertionError("unexpected integer read")
+
+
+def test_read_enumerations_parse_cmsis_numbers_and_ignore_write_values() -> None:
+    field = _parse_field(ET.fromstring("""
+        <field><name>MODE</name><bitOffset>0</bitOffset><bitWidth>2</bitWidth>
+          <enumeratedValues><usage>write</usage>
+            <enumeratedValue><name>WRITE</name><value>1</value></enumeratedValue>
+          </enumeratedValues>
+          <enumeratedValues><usage>read</usage>
+            <enumeratedValue><name>INPUT</name><value>0</value></enumeratedValue>
+            <enumeratedValue><name>OUTPUT</name><value>0x1</value></enumeratedValue>
+            <enumeratedValue><name>ALT</name><value>0b10</value></enumeratedValue>
+            <enumeratedValue><name>ANALOG</name><description>Analog</description>
+              <value>#11</value></enumeratedValue>
+          </enumeratedValues>
+        </field>
+    """))
+    assert field.enumerated_values == (
+        SvdEnumeratedValue("INPUT", "", 0),
+        SvdEnumeratedValue("OUTPUT", "", 1),
+        SvdEnumeratedValue("ALT", "", 2),
+        SvdEnumeratedValue("ANALOG", "Analog", 3),
+    )
+    assert field.enumerated_values_unavailable_reason is None
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        '<enumeratedValues derivedFrom="other"/>',
+        "<enumeratedValues><usage>write</usage></enumeratedValues>",
+        "<enumeratedValues><enumeratedValue><value>#1x</value></enumeratedValue></enumeratedValues>",
+        "<enumeratedValues><enumeratedValue><isDefault>true</isDefault></enumeratedValue></enumeratedValues>",
+        "<enumeratedValues><enumeratedValue><value>4</value></enumeratedValue></enumeratedValues>",
+        "<enumeratedValues><enumeratedValue><value>1</value></enumeratedValue>"
+        "<enumeratedValue><value>1</value></enumeratedValue></enumeratedValues>",
+    ],
+)
+def test_unsupported_enumerations_are_explicit(definition: str) -> None:
+    field = _parse_field(
+        ET.fromstring(f"<field><name>MODE</name><bitWidth>2</bitWidth>{definition}</field>")
+    )
+    assert field.enumerated_values == ()
+    assert field.enumerated_values_unavailable_reason
+
+
+def test_derived_field_does_not_invent_inherited_enumerations() -> None:
+    field = _parse_field(
+        ET.fromstring('<field derivedFrom="MODE0"><name>MODE1</name><bitWidth>2</bitWidth></field>')
+    )
+    assert field.enumerated_values == ()
+    assert field.enumerated_values_unavailable_reason
+
+
+def test_write_only_field_does_not_offer_read_interpretation() -> None:
+    field = _parse_field(
+        ET.fromstring(
+            "<field><name>MODE</name><bitWidth>2</bitWidth><access>write-only</access>"
+            "<enumeratedValues><enumeratedValue><value>1</value></enumeratedValue>"
+            "</enumeratedValues></field>"
+        )
+    )
+    assert field.enumerated_values == ()
+    assert field.enumerated_values_unavailable_reason == "field is not readable"
+
+
+def test_enumerations_are_included_in_fingerprint_before_read() -> None:
+    device = _device()
+    peripheral = device.peripherals[0]
+    register = peripheral.registers[0]
+    field = replace(
+        register.fields[0], enumerated_values=(SvdEnumeratedValue("OUTPUT", "Output", 2),)
+    )
+    changed = replace(
+        device,
+        peripherals=(replace(peripheral, registers=(replace(register, fields=(field,)),)),),
+    )
+    metadata = inspect_peripheral(changed, "GPIOA", ["CR"], True)
+    assert metadata["registers"][0]["fields"][0]["enumerated_values"] == [  # type: ignore[index]
+        {"name": "OUTPUT", "description": "Output", "value": 2}
+    ]
+    assert (
+        metadata["fingerprint"] != inspect_peripheral(device, "GPIOA", ["CR"], True)["fingerprint"]
+    )
+    memory = _Memory()
+    fingerprint = metadata["fingerprint"]
+    assert isinstance(fingerprint, str)
+    with pytest.raises(ValueError, match="changed"):
+        read_register(device, memory, "GPIOA", ["CR"], True, fingerprint, "CR", 0x48000004, 4)
+    assert memory.calls == []
 
 
 def test_svd_selection_is_bounded_and_rejects_missing_or_ambiguous_names() -> None:

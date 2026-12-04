@@ -386,7 +386,11 @@ class AgentOrchestrator:
             turn = await self._stream_turn(message, usage)
             if turn.reason == "completed":
                 if final_turn:
+                    if not turn.text.strip():
+                        return "budget_exhausted", "tool budget exhausted; no final answer"
                     return "budget_exhausted", "tool budget exhausted; answered without tools"
+                if not turn.text.strip():
+                    return "provider_error", "provider supplied no final answer"
                 return "completed", "request completed"
             if final_turn:
                 return "budget_exhausted", "provider kept proposing tools after budget exhaustion"

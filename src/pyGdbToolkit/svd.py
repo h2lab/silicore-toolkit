@@ -81,6 +81,15 @@ class SvdParseError(SvdError):
 
 
 @dataclass(frozen=True)
+class SvdEnumeratedValue:
+    """An exact readable SVD field value and its description."""
+
+    name: str
+    description: str
+    value: int
+
+
+@dataclass(frozen=True)
 class SvdField:
     """Description of a register bit-field."""
 
@@ -90,6 +99,8 @@ class SvdField:
     bit_width: int
     access: str | None = None
     reset_value: int | None = None
+    enumerated_values: tuple[SvdEnumeratedValue, ...] = ()
+    enumerated_values_unavailable_reason: str | None = None
 
     @property
     def bit_mask(self) -> int:
@@ -780,6 +791,61 @@ def _parse_bit_range(field_elem: ET.Element) -> tuple[int, int]:
     return 0, 1
 
 
+def _parse_read_enumerations(
+    field_elem: ET.Element, bit_width: int
+) -> tuple[tuple[SvdEnumeratedValue, ...], str | None]:
+    """Parse unambiguous exact read values; report unsupported definitions."""
+    groups = field_elem.findall("enumeratedValues")
+    if field_elem.get("derivedFrom") is not None:
+        return (), "derived field enumerations are not resolved"
+    if not groups:
+        return (), None
+    if (field_elem.findtext("access") or "").strip() in ("write-only", "writeOnce"):
+        return (), "field is not readable"
+    if any(
+        (group.findtext("usage") or "read-write").strip() not in ("read", "write", "read-write")
+        for group in groups
+    ):
+        return (), "invalid enumeration usage"
+    readable = [
+        group
+        for group in groups
+        if (group.findtext("usage") or "read-write").strip() in ("read", "read-write")
+    ]
+    if not readable:
+        return (), "enumerations are only defined for writes"
+    if len(readable) != 1 or readable[0].get("derivedFrom") is not None:
+        return (), "ambiguous or derived read enumerations are not resolved"
+    entries = readable[0].findall("enumeratedValue")
+    if not entries or len(entries) > 64 or not 1 <= bit_width <= 64:
+        return (), "invalid or oversized read enumerations"
+    values: list[SvdEnumeratedValue] = []
+    for entry in entries:
+        text = (entry.findtext("value") or "").strip()
+        if entry.find("isDefault") is not None or len(text) > 128:
+            return (), "default or oversized enumeration values are not supported"
+        if re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|0[bB][01]+|#[01]+|[0-9]+)", text) is None:
+            return (), "enumeration value is invalid or uses a pattern"
+        value = (
+            int(text[1:], 2)
+            if text.startswith("#")
+            else int(
+                text,
+                16 if text.lower().startswith("0x") else 2 if text.lower().startswith("0b") else 10,
+            )
+        )
+        if value >= 1 << bit_width or any(item.value == value for item in values):
+            return (), "enumeration values are out of range or ambiguous"
+        values.append(
+            SvdEnumeratedValue(
+                (entry.findtext("name") or "").strip(),
+                (entry.findtext("description") or "").strip(),
+                value,
+            )
+        )
+    return tuple(values), None
+
+
 def _parse_field(field_elem: ET.Element) -> SvdField:
     """Parse a single <field> XML element.
 
@@ -799,6 +865,7 @@ def _parse_field(field_elem: ET.Element) -> SvdField:
     reset_text = field_elem.findtext("resetValue")
     reset_val = _parse_int(reset_text) if reset_text is not None else None
     bit_offset, bit_width = _parse_bit_range(field_elem)
+    enumerated_values, unavailable_reason = _parse_read_enumerations(field_elem, bit_width)
 
     return SvdField(
         name=name,
@@ -807,6 +874,8 @@ def _parse_field(field_elem: ET.Element) -> SvdField:
         bit_width=bit_width,
         access=access.strip() if access else None,
         reset_value=reset_val,
+        enumerated_values=enumerated_values,
+        enumerated_values_unavailable_reason=unavailable_reason,
     )
 
 
