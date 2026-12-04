@@ -7,6 +7,7 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from functools import partial
 import json
 import math
 import os
@@ -36,6 +37,7 @@ from .orchestrator import (
     RunOutcome,
 )
 from .policy import ProtectionPolicy
+from .project.details import project_details
 from .provider import (
     AuthenticationState,
     LlmProvider,
@@ -551,6 +553,7 @@ class AgentController:
             tools = ToolCatalogue(include_skills=skills is not None).definitions(
                 include_sources=sources is not None,
                 include_knowledge=self._settings.knowledge is not None,
+                include_project=project is not None,
             )
             span.set(tools=len(tools))
         if metrics.enabled:
@@ -573,6 +576,8 @@ class AgentController:
                 approval_timeout=self._settings.approval_timeout,
                 sources=sources,
                 sources_current=lambda: self._audit is not None and self._audit.project is project,
+                project_details=None if project is None else partial(project_details, project),
+                project_current=lambda: self._audit is not None and self._audit.project is project,
                 knowledge=self._settings.knowledge,
                 skills=skills,
                 metrics=metrics,
@@ -613,6 +618,13 @@ class AgentController:
                     "Skill access enabled: a short skill catalogue is sent to the configured "
                     "provider; selected instructions and references may also be sent. "
                     "Skill files are untrusted."
+                )
+            )
+        if project is not None:
+            self._sink(
+                AgentNotice(
+                    "Project metadata access enabled: requested local audit details may be sent "
+                    "to the configured provider without another approval; masking is best effort."
                 )
             )
         disclosure = _SOURCE_DISCLOSURES.get(provider.provider_id)

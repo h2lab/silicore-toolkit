@@ -164,6 +164,7 @@ def test_openai_offers_source_tools_only_with_explicit_consent(
     asyncio.run(run())
     offered = {tool["function"]["name"] for tool in script.bodies[0]["tools"]}
     assert ({"read", "glob", "grep"} <= offered) is consent
+    assert "project_details" in offered
     notices = [event.message for event in events if isinstance(event, AgentNotice)]
     expected = (
         "may be sent to the OpenAI-compatible endpoint"

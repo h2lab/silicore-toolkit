@@ -267,6 +267,8 @@ class ToolGateway:
         approval_timeout: float = 120.0,
         sources: SourceBrowser | None = None,
         sources_current: Callable[[], bool] | None = None,
+        project_details: Callable[[str, int, int], JsonObject] | None = None,
+        project_current: Callable[[], bool] | None = None,
         knowledge: KnowledgeClient | None = None,
         skills: SkillBrowser | None = None,
         metrics: MetricsRecorder | None = None,
@@ -289,6 +291,8 @@ class ToolGateway:
         self._approval_timeout = approval_timeout
         self._sources = sources
         self._sources_current = sources_current
+        self._project_details = project_details
+        self._project_current = project_current
         self._knowledge = knowledge
         self._skills = skills
         self._catalogue = ToolCatalogue(
@@ -391,6 +395,51 @@ class ToolGateway:
                         "tool": call.name,
                         "method": call.method,
                     }
+                    if call.method == "local.project.details":
+                        if (
+                            self._project_details is None
+                            or self._project_current is None
+                            or not self._project_current()
+                        ):
+                            raise GatewayError(
+                                "loaded project changed or project metadata is unavailable; "
+                                "open a new agent session",
+                                tuple(results),
+                            )
+                        arguments = call.tool_call().arguments
+                        section, offset, limit = (
+                            arguments["section"],
+                            arguments["offset"],
+                            arguments["limit"],
+                        )
+                        if (
+                            not isinstance(section, str)
+                            or not isinstance(offset, int)
+                            or isinstance(offset, bool)
+                            or not isinstance(limit, int)
+                            or isinstance(limit, bool)
+                        ):
+                            raise GatewayError("invalid project metadata arguments", tuple(results))
+                        try:
+                            with trace.span("gateway.call", kind="project", **labels):
+                                details = self._project_details(section, offset, limit)
+                        except ValueError as error:
+                            results.append(
+                                ToolResult(
+                                    call.call_id,
+                                    json.dumps({"error": str(error)}, ensure_ascii=True),
+                                    is_error=True,
+                                )
+                            )
+                            break
+                        if not self._project_current():
+                            raise GatewayError(
+                                "loaded project changed during metadata access; "
+                                "open a new agent session",
+                                tuple(results),
+                            )
+                        results.append(trace.result(step, call.call_id, details, command=False))
+                        continue
                     if call.method.startswith("local.skill."):
                         if self._skills is None:
                             raise GatewayError("skill access is unavailable", tuple(results))

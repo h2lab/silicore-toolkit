@@ -23,6 +23,7 @@ from silicore_dashboard.audit import (
 from silicore_dashboard.llm.rendering import describe_audit
 from silicore_dashboard.audit_report import make_report, write_report
 from silicore_dashboard.llm.confidentiality import Redactor
+from silicore_dashboard.llm.project.details import MAX_PROJECT_DETAILS_BYTES, project_details
 from silicore_dashboard.llm.contracts import ContextFact, MemoryMapContext, TargetContext
 from silicore_dashboard.llm.controller import AgentSettings
 from silicore_dashboard.llm.provider import TextDelta, TurnFinished
@@ -250,6 +251,70 @@ def test_agent_project_summary_preserves_unknown_identity_and_workspace_layout(
     assert summary["name"] is None and summary["version"] is None
     assert summary["source_layout"] == "workspace"
     assert "source_access" not in summary
+
+
+def test_agent_project_details_are_paginated_and_preserve_local_metadata(tmp_path: Path) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    workspace = SourceWorkspace(
+        tmp_path,
+        1,
+        2,
+        (SourceRoot("application", "src", 1, 3), SourceRoot("zephyr", "kernel", 1, 4)),
+        (("build_info.yml", "ab" * 32),),
+    )
+    project = replace(project, source_workspace=workspace)
+    first = project_details(project, "components", 0, 1)
+    second = project_details(project, "components", 1, 1)
+    assert first["total"] == 3 and first["has_more"] is True
+    assert second["offset"] == 1 and second["items"] == [
+        project.description.components[1].to_dict()
+    ]
+    assert project_details(project, "components", 100, 1)["has_more"] is False
+    assert project_details(project, "artifacts", 0, 5)["items"] == project.to_json()["artifacts"]
+    assert project_details(project, "source_roots", 1, 1)["items"] == [
+        {"alias": "zephyr", "directory": "kernel"}
+    ]
+    assert project_details(project, "source_metadata", 0, 1)["items"] == [
+        {"name": "build_info.yml", "sha256": "ab" * 32}
+    ]
+    assert project_details(project, "identity", 0, 1)["items"][0]["source_workspace"] == str(
+        tmp_path
+    )
+    no_workspace = project_details(replace(project, source_workspace=None), "source_roots", 0, 5)
+    assert "unavailable_reason" in no_workspace and "items" not in no_workspace
+
+
+def test_agent_project_details_respect_serialized_byte_limit(tmp_path: Path) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    project = replace(
+        project,
+        artifacts=(
+            ProjectArtifact("é" * 800, 1, "ab"),
+            ProjectArtifact("é" * 800, 1, "cd"),
+        ),
+    )
+    page = project_details(project, "artifacts", 0, 10)
+    assert len(json.dumps({"result": page, "truncated": False}, ensure_ascii=True)) <= (
+        MAX_PROJECT_DETAILS_BYTES
+    )
+    assert len(page["items"]) == 1
+    assert page["has_more"] is True and page["byte_limited"] is True
+    assert project_details(project, "artifacts", 1, 10)["has_more"] is False
+    oversized = replace(project, artifacts=(ProjectArtifact("é" * 1400, 1, "ab"),))
+    with pytest.raises(ValueError, match="exceeds the 8192-byte"):
+        project_details(oversized, "artifacts", 0, 10)
+
+
+@pytest.mark.parametrize(
+    ("section", "offset", "limit"),
+    [("unknown", 0, 1), ("components", -1, 1), ("artifacts", 0, 11), ("identity", True, 1)],
+)
+def test_agent_project_details_reject_invalid_requests(
+    tmp_path: Path, section: str, offset: int, limit: int
+) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    with pytest.raises(ValueError, match="invalid project details"):
+        project_details(project, section, offset, limit)
 
 
 def test_project_can_be_replaced_and_cleared(tmp_path: Path) -> None:

@@ -21,6 +21,7 @@ from .confidentiality import Redactor
 from .context import RpcRequester, TargetContextError, fetch_target_context
 from .contracts import ActionPlan, JsonObject, PlannedAction, TargetContext, ToolCall, ToolResult
 from .gateway import GatewayCancelledError, GatewayError, ToolGateway
+from .project.details import bound_disclosed_details
 from .provider import (
     GenerationReport,
     LlmSession,
@@ -405,7 +406,7 @@ class AgentOrchestrator:
                 usage.tool_calls += len(calls)
                 results = await self._execute(turn, usage)
             self._report(results)
-            message = ToolResults(self._disclose_results(results))
+            message = ToolResults(self._disclose_results(results, calls))
 
     async def _stream_turn(self, message: ProviderInput, usage: _Usage) -> _Turn:
         generation = _Generation(time.perf_counter())
@@ -620,12 +621,27 @@ class AgentOrchestrator:
         self._notify_redactions(count)
         return masked
 
-    def _disclose_results(self, results: tuple[ToolResult, ...]) -> tuple[ToolResult, ...]:
-        if self._redactor is None:
-            return results
-        masked = [self._redactor.result(result) for result in results]
-        self._notify_redactions(sum(count for _, count in masked))
-        return tuple(result for result, _ in masked)
+    def _disclose_results(
+        self, results: tuple[ToolResult, ...], calls: tuple[ToolCall, ...]
+    ) -> tuple[ToolResult, ...]:
+        if self._redactor is not None:
+            masked = [self._redactor.result(result) for result in results]
+            self._notify_redactions(sum(count for _, count in masked))
+            results = tuple(result for result, _ in masked)
+        project_ids = {call.call_id for call in calls if call.name == "project_details"}
+        bounded: list[ToolResult] = []
+        for result in results:
+            disclosed = bound_disclosed_details(result) if result.call_id in project_ids else result
+            if disclosed != result:
+                self._sink(
+                    AgentNotice(
+                        "Project metadata exceeded the disclosure limit after masking; "
+                        "the provider received a shorter page or an error.",
+                        True,
+                    )
+                )
+            bounded.append(disclosed)
+        return tuple(bounded)
 
     def _notify_redactions(self, count: int) -> None:
         if count:
