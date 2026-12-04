@@ -9,12 +9,14 @@ import re
 
 import yaml
 
-from ..contracts import JsonObject
+from ..contracts import JsonObject, JsonValue
 from ..sources import SourceBrowser, SourceError
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _REFERENCE = re.compile(r"references/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\.md")
 _MAX_MANIFEST_BYTES = 16 * 1024
+_SUMMARY_SKILLS = 3
+_SUMMARY_DESCRIPTION_CHARS = 200
 
 
 class SkillError(ValueError):
@@ -91,6 +93,32 @@ class SkillBrowser:
         if not isinstance(description, str) or not description.strip() or len(description) > 768:
             raise SkillError("skill description must contain 1-768 characters")
         return {"name": skill, "description": " ".join(description.split())}
+
+    def summary(self) -> JsonObject:
+        """Return a short initial catalogue; full metadata remains available through skill_list."""
+        listing = self.execute("skill_list", {"offset": 0, "limit": _SUMMARY_SKILLS})
+        items = listing["skills"]
+        if not isinstance(items, list):
+            raise SkillError("invalid skill directory listing")
+        summaries: list[JsonValue] = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise SkillError("invalid skill metadata")
+            name, description = item.get("name"), item.get("description")
+            if not isinstance(name, str) or not isinstance(description, str):
+                raise SkillError("invalid skill metadata")
+            summaries.append(
+                {
+                    "name": name,
+                    "description": description[:_SUMMARY_DESCRIPTION_CHARS].rstrip(),
+                    "description_truncated": len(description) > _SUMMARY_DESCRIPTION_CHARS,
+                }
+            )
+        return {
+            "skills": summaries,
+            "has_more": listing["has_more"],
+            "scan_truncated": listing["scan_truncated"],
+        }
 
     def execute(self, name: str, arguments: JsonObject) -> JsonObject:
         """Return bounded skill metadata or a paginated UTF-8 file."""

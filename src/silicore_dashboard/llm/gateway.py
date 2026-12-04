@@ -10,7 +10,6 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
-import re
 from tempfile import mkdtemp
 import time
 
@@ -32,17 +31,15 @@ from .contracts import (
     TargetPolicy,
     ToolResult,
 )
+from .disassembly import DisassemblyError, disassemble_thumb
 from .knowledge import KnowledgeClient, KnowledgeError
+from .memory import MemoryResultError, memory_bytes
 from .skills import SkillBrowser, SkillError
 from .tools import PreparedCall, ToolCatalogue
 from .sources import SourceBrowser, SourceError
 
 MAX_RESULT_BYTES = 64 * 1024
 _TRUNCATED = '"truncated": true}'
-_MEMORY_BLOCK = re.compile(
-    r'begin="(0x[0-9a-fA-F]+)",offset="(0x[0-9a-fA-F]+)",'
-    r'end="(0x[0-9a-fA-F]+)",contents="([0-9a-fA-F]*)"'
-)
 
 
 class GatewayError(RuntimeError):
@@ -84,7 +81,11 @@ def _failure(call_id: str, message: str) -> ToolResult:
 
 
 def _result(
-    call_id: str, response: object, command_result: bool, words: JsonObject | None = None
+    call_id: str,
+    response: object,
+    command_result: bool,
+    words: JsonObject | None = None,
+    disassembly: JsonObject | None = None,
 ) -> ToolResult:
     if not isinstance(response, dict):
         return _failure(call_id, "RPC result must be an object; target outcome is unknown")
@@ -102,6 +103,8 @@ def _result(
     envelope: dict[str, object] = {"result": response, "truncated": False}
     if words is not None:
         envelope["words_32"] = words
+    if disassembly is not None:
+        envelope["disassembly"] = disassembly
     content = json.dumps(envelope, ensure_ascii=True)
     if len(content) > MAX_RESULT_BYTES:
         content = json.dumps(
@@ -118,36 +121,14 @@ def _result(
 def _memory_words(response: object, call: PreparedCall) -> JsonObject | None:
     if not isinstance(response, dict) or response.get("class") != "done":
         return None
-    record = response.get("record")
-    prefix = "done,memory=[{"
-    if (
-        not isinstance(record, str)
-        or len(record) > MAX_RESULT_BYTES
-        or not record.startswith(prefix)
-        or not record.endswith("}]")
-    ):
-        return {"unavailable_reason": "unrecognized memory result"}
     arguments = call.tool_call().arguments
     address, length = arguments["address"], arguments["length"]
     if not isinstance(address, int) or not isinstance(length, int):
         raise ValueError("validated memory read lacks integer address or length")
-    data = bytearray()
-    for block in record[len(prefix) : -2].split("},{"):
-        match = _MEMORY_BLOCK.fullmatch(block)
-        if match is None or len(match[4]) % 2:
-            return {"unavailable_reason": "unrecognized memory result"}
-        start, offset, end = (int(match[index], 16) for index in (1, 2, 3))
-        chunk = bytes.fromhex(match[4])
-        if (
-            start != address + len(data)
-            or offset != len(data)
-            or end != start + len(chunk)
-            or len(data) + len(chunk) > length
-        ):
-            return {"unavailable_reason": "memory result does not cover the requested range"}
-        data.extend(chunk)
-    if len(data) != length:
-        return {"unavailable_reason": "memory result does not cover the requested range"}
+    try:
+        data = memory_bytes(response, address, length)
+    except MemoryResultError as error:
+        return {"unavailable_reason": str(error)}
     complete = len(data) // 4 * 4
     chunks = [data[index : index + 4] for index in range(0, complete, 4)]
     return {
@@ -231,7 +212,26 @@ class _Trace:
     ) -> ToolResult:
         with self.span("gateway.result", step=step) as span:
             words = _memory_words(response, memory_call) if memory_call is not None else None
-            result = _result(call_id, response, command, words)
+            decoded = None
+            if memory_call is not None:
+                arguments = memory_call.tool_call().arguments
+                if (
+                    arguments.get("instruction_set") == "thumb"
+                    and isinstance(response, dict)
+                    and response.get("class") == "done"
+                ):
+                    address, length = arguments["address"], arguments["length"]
+                    if not isinstance(address, int) or not isinstance(length, int):
+                        raise ValueError("validated memory read lacks integer address or length")
+                    try:
+                        data = memory_bytes(response, address, length)
+                        decoded = disassemble_thumb({"bytes": data.hex(), "address": address})
+                    except (MemoryResultError, DisassemblyError) as error:
+                        result = _failure(call_id, f"code disassembly failed: {error}")
+                        span.set(result_bytes=len(result.content), truncated=False, is_error=True)
+                        return result
+                    words = None
+            result = _result(call_id, response, command, words, decoded)
             span.set(
                 result_bytes=len(result.content),
                 truncated=result.content.endswith(_TRUNCATED),

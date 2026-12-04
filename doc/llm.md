@@ -100,6 +100,12 @@ containing YAML front matter (`name` and `description`) and an optional
 `arm-cortex-m`; add packaging entries for additional bundled skills. Custom
 directories may contain further skills without changing the dashboard.
 
+When enabled, the initial audit data includes up to three skill names and
+shortened descriptions (at most 200 characters each). Truncation and additional
+skills are indicated explicitly; this metadata is untrusted and may be sent to
+the provider. It is masked with the other audit data. The agent can load a
+relevant skill directly or use `skill_list` for the complete catalogue.
+
 `skill_list` returns names and descriptions in pages of at most 10.
 `skill_load` reads the selected manifest and index, and `skill_reference` reads
 one selected reference. File reads support line pagination and a bounded text
@@ -348,8 +354,9 @@ reported as an error. Without the argument, the existing full-result behavior
 and size limit are unchanged; an exceptionally large filtered result can still
 be truncated.
 
-`memory_read` accepts a JSON integer or hexadecimal string address (for example
-`"0x08000000"`, with 1-16 hexadecimal digits) and an integer length. It
+The `memory_read` schema advertises a hexadecimal string address (for example
+`"0x08000000"`, with 1-16 hexadecimal digits) and an integer length. For
+compatibility, local validation still accepts JSON integer addresses. It
 normalizes the address to an integer before policy checks and approval, rejects
 booleans and floats, and limits each read to 1-4096 bytes without overflowing
 the 64-bit address domain. For a successfully decoded, complete GDB/MI memory
@@ -360,7 +367,30 @@ determine the target's byte order. If the record cannot be decoded or does not
 cover the requested range, `words_32.unavailable_reason` explains why; the raw
 result remains available. The added word arrays increase the size of large
 results and may contribute to the gateway result size limit. This limit is not
-permission to read MMIO. All tools have an
+permission to read MMIO.
+
+With the optional `silicore-toolkit[disassembly]` extra installed, `memory_read`
+also advertises `instruction_set: "thumb"` for explicitly identified Arm
+M-class code. This limits the read to 128 bytes at a halfword-aligned 32-bit
+address. After the same policy and approval checks as any memory read, the
+gateway disassembles the returned bytes locally and includes the instruction
+addresses, bytes, little-endian halfwords, mnemonics and operands in
+`disassembly`. Incomplete or
+unrecognized trailing bytes are explicitly reported; the decoder does not
+validate instruction availability on a specific core. No additional target
+read is performed, and data reads are not disassembled. The decoded output
+and raw memory result are disclosed to the provider.
+
+The manual `capture-thumb ADDRESS BYTES` dashboard command performs a bounded
+read as an explicit auditor action, not through the agent policy or its
+approval workflow; like other manual debugger commands, it can have target
+side effects. Captures remain in the dashboard until the
+auditor selects one and chooses **Send dump to agent**, which disassembles it
+locally and sends the result as a potentially stale snapshot. Captures may
+contain sensitive firmware; selecting and sending one discloses it to the
+configured provider. At most ten captures are retained in memory.
+
+All tools have an
 optional `timeout` in seconds (0.001-300, default 30); the client waits five
 additional seconds for the response. The parameter is forwarded to existing
 RPC methods; methods without server-side timeout support still use their

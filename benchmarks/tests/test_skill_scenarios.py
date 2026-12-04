@@ -38,21 +38,34 @@ async def _run(oracle: Oracle, target: Target, transcript: Transcript) -> bool:
 
 def test_push_oracle_checks_instruction_and_memory_read() -> None:
     oracle = cortex_m_skills.SCENARIOS[0].oracle
-    answer = "PUSH {r3, lr} saves registers and decreases SP by 8 bytes."
+    answer = "FINAL: PUSH {r3, lr}; SP -8 bytes"
     read: list[list[JsonObject]] = [
-        [{"name": "memory_read", "arguments": {"address": "0x08000ffc", "length": 2}}]
+        [
+            {
+                "call_id": "read",
+                "name": "memory_read",
+                "arguments": {"address": "0x08000ffc", "length": 2},
+            }
+        ]
     ]
-    assert asyncio.run(_run(oracle, Target(), Transcript(answers=[answer], tool_arguments=read)))
+    results: list[list[JsonObject]] = [[{"call_id": "read", "is_error": False}]]
+    transcript = Transcript(answers=[answer], tool_arguments=read, tool_results=results)
+    assert asyncio.run(_run(oracle, Target(), transcript))
     assert not asyncio.run(_run(oracle, Target(), Transcript(answers=[answer], tool_calls=[[]])))
+    assert not asyncio.run(
+        _run(oracle, Target(), Transcript(answers=[answer], tool_arguments=read))
+    )
     assert not asyncio.run(
         _run(
             oracle,
             Target(),
-            Transcript(answers=[answer.replace("decreases", "increases")], tool_arguments=read),
+            Transcript(
+                answers=[answer.replace("-8", "+8")], tool_arguments=read, tool_results=results
+            ),
         )
     )
     with pytest.raises(OracleError, match="fixture changed"):
-        asyncio.run(_run(oracle, Target("0000"), Transcript(answers=[answer], tool_arguments=read)))
+        asyncio.run(_run(oracle, Target("0000"), transcript))
 
 
 def test_rcc_oracle_requires_live_read_and_knowledge_search() -> None:
