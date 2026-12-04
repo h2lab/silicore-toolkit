@@ -34,6 +34,31 @@ def test_fault_decode_reports_missing_observations_without_live_access() -> None
     assert all(item["address"] != 0x20000000 for item in report["missing_memory"])
 
 
+def test_fault_capture_preserves_bfar_and_escalation_uncertainty() -> None:
+    report = decode_fault(
+        [
+            _word(0xE000ED00, 0x410FC240),
+            _word(0xE000ED24, 1 << 17),
+            _word(0xE000ED28, 1 << 9),
+            _word(0xE000ED2C, 1 << 30),
+            _word(0xE000ED38, 0xDEADBEEF),
+        ],
+        {},
+        None,
+        False,
+        True,
+    )
+    assert report["available"] is True
+    table = next(table for table in report["tables"] if table["title"].startswith("SCB "))
+    rows = {row["values"][0]: row["values"] for row in table["rows"]}
+    assert rows["BFAR"][2] == "[INVALID] BFARVALID is clear"
+    assert "BFAR valid" not in rows["CFSR"][2]
+    assert "BusFault" in rows["SHCSR"][2]
+    causes = "\n".join(report["panels"][0]["lines"])
+    assert "handler state at the time are not established" in causes
+    assert "sticky" in causes
+
+
 def test_stack_decode_cannot_read_outside_capture() -> None:
     capture = [_word(0xE000ED00, 0x410FC240)]
     registers = {"lr": 0xFFFFFFFD, "ipsr": 3, "psp": 0x20000000}

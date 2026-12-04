@@ -73,10 +73,17 @@ The command queries the following SCB register addresses:
 
 ### Decoded Fault Types
 - **UsageFault (UFSR)**: `UNDEFINSTR`, `INVSTATE`, `INVPC`, `NOCP`, `STKOF`, `UNALIGNED`, `DIVBYZERO`.
-- **BusFault (BFSR)**: `IBUSERR`, `PRECISERR`, `IMPRECISERR`, `UNSTKERR`, `STKERR`, `LSPERR` + valid address in `BFAR`.
-- **MemManage (MMFSR)**: `IACCVIOL`, `DACCVIOL`, `MUNSTKERR`, `MSTKERR`, `MLSPERR` + valid address in `MMFAR`.
+- **BusFault (BFSR)**: `IBUSERR`, `PRECISERR`, `IMPRECISERR`, `UNSTKERR`, `STKERR`, `LSPERR`; `BFAR` is a valid fault address only when `BFARVALID` is set.
+- **MemManage (MMFSR)**: `IACCVIOL`, `DACCVIOL`, `MUNSTKERR`, `MSTKERR`, `MLSPERR`; `MMFAR` is a valid fault address only when `MMARVALID` is set.
 - **HardFault (HFSR)**: Forced escalation (`FORCED`), vector table read error (`VECTTBL`).
 - **SecureFault (SFSR)**: Security violations on ARMv8-M/TrustZone (`INVEP`, `INVIS`, `AUVIOL`, `INVTRAN`, etc.) + valid address in `SFAR`.
+
+When CFSR is unavailable, the validity of BFAR and MMFAR is unknown. A
+`FORCED` escalation does not by itself identify the triggering fault or prove
+why its handler could not run. CFSR status bits are sticky and can reflect
+earlier faults; handler enable bits describe the state observed at collection.
+Architectural memory-region labels do not establish that an address is mapped
+on the target or identify the cause of the access failure.
 
 ---
 
