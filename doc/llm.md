@@ -148,8 +148,16 @@ RPC. Collection is split in three layers:
    `target` configuration metadata, and derives `context_id` from the content.
 3. `silicore_dashboard.llm.context.fetch_target_context()` requests the snapshot and
    `parse_target_context()` decodes it strictly into `TargetContext`. A missing
-   field, a contradictory fact, an invalid region, or a schema version other
-   than 1 raises `TargetContextError`; unknown extra keys are ignored.
+   required field, a contradictory fact, an invalid region, or a schema version
+   other than 1 raises `TargetContextError`; unknown extra keys are ignored.
+   Older servers without `cpuid` produce an explicitly unavailable fact.
+
+When a Cortex-M architecture probe has already captured CPUID, the snapshot
+includes its hexadecimal value and source. It is unavailable if the GDB access
+context cannot be verified or has changed since the probe. This is a cached
+identity observation, not a new read, a unique device identifier, or evidence
+that fault-status registers were captured. The same disclosure masking applies
+as for other target facts.
 
 Memory regions keep their optional `name` and `protection` metadata.
 
@@ -395,7 +403,14 @@ and 32 unique register names are accepted. `include_stack` defaults to false;
 when true it requires exactly one stack range and explicit register names.
 `include_decoded_info` defaults to true. The model must provide the relevant
 identification and fault-status ranges; the gateway does not infer extra
-addresses or read a stack automatically.
+addresses or read a stack automatically. Alternatively, explicitly set
+`use_cached_cpuid` to true to reuse the current context's CPUID from the
+architecture probe. It defaults to false and does not perform a new read.
+The option requires an available, context-bound CPUID and auditor approval;
+the approval displays its value and source. The server verifies the cached
+probe again during decoding, rejects conflicts with any captured CPUID bytes,
+and identifies the reused value in the result. An older server that does not
+support this option fails explicitly.
 
 Before any capture, the gateway validates and assesses the complete plan.
 Approval identifies the exact named register read, each memory range, and the
@@ -407,6 +422,16 @@ it uses little-endian words without detecting target byte order. Register and
 MMIO reads may have effects even when a later operation fails. Results retain
 the original call ID, partial operations and the same disclosure limits as
 the other composites.
+
+For the register capture, `register_values_hex` provides hexadecimal strings
+for available values alongside the unchanged numeric RPC values. Negative
+values retain their sign; the display does not infer a register width.
+Unavailable registers remain in the original response with their reason and
+are omitted from `register_values_hex`. Composite `complete` indicates that
+the operations finished, not that a diagnosis is available or complete. Check
+the decoder's `available`, `unavailable_reason`, `missing_memory` and
+`missing_registers` fields; missing observations are not zero or evidence
+that a fault flag is clear.
 
 When `--knowledge-url` is configured, three read-only tools call pyGdbKnowledge
 over HTTP instead of pyGdbServer RPC. They are not advertised otherwise; the

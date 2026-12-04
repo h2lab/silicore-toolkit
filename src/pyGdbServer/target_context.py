@@ -128,6 +128,11 @@ def build_target_context(
         "debug_transport": debug_transport(config),
         "ocd": ocd_identity(config),
         "core": gdb_fact("core", "debug-server"),
+        "cpuid": (
+            gdb_fact("cpuid", "architecture-probe")
+            if "cpuid" in raw
+            else _unavailable("architecture-probe", gdb_failure or "GDB did not report CPUID")
+        ),
         "memory_map": _memory_map(raw.get("memory_map"), reason),
         "svd_file": gdb_fact("svd_file", "svd"),
     }

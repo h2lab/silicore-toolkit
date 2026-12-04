@@ -131,6 +131,16 @@ class CortexMTargetDescription(ArmTargetDescription):
     core: CortexMCoreDescription | None
 
     @property
+    def identification_registers(self) -> tuple[tuple[str, int], ...]:
+        """Expose the CPUID already read by the architecture probe."""
+        return (("CPUID", self.raw_cpuid),)
+
+    @property
+    def identification_memory(self) -> tuple[tuple[str, int, bytes], ...]:
+        """Expose the address and bytes associated with the cached CPUID."""
+        return (("CPUID", CPUID_ADDRESS, self.raw_cpuid.to_bytes(4, "little")),)
+
+    @property
     def rnp_revision(self) -> str:
         """Return the standard Arm rNp revision notation."""
         return f"r{self.variant}p{self.patch}"

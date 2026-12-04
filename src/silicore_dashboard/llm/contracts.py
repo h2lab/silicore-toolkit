@@ -84,6 +84,7 @@ class TargetContext:
     memory_map: MemoryMapContext
     svd_file: ContextFact
     schema_version: Literal[1] = 1
+    cpuid: ContextFact = ContextFact(None, "target.context", "server did not report CPUID")
 
     def __post_init__(self) -> None:
         """Require a snapshot identity and a supported schema version."""

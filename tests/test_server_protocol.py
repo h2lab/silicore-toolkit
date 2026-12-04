@@ -1148,6 +1148,10 @@ def test_diagnostic_capture_rpc_validates_before_dispatch(tmp_path: Path) -> Non
         assert result == {"ok": True}
         assert "decode_fault_request" in agent.calls[-1][1]
         assert repr(params) in agent.calls[-1][1]
+        result, _ = await server._dispatch(
+            "diagnostics.decode_fault", {**params, "cached_cpuid": 0x410FC240}
+        )
+        assert result == {"ok": True}
         for invalid in (
             {**params, "memory": [{"address": 0, "bytes": "0g"}]},
             {
@@ -1159,11 +1163,15 @@ def test_diagnostic_capture_rpc_validates_before_dispatch(tmp_path: Path) -> Non
             },
             {**params, "registers": {"lr": True}},
             {**params, "include_stack": 1},
+            {**params, "cached_cpuid": True},
+            {**params, "cached_cpuid": -1},
+            {**params, "cached_cpuid": 2**32},
+            {**params, "cached_cpuid": None},
             {**params, "extra": True},
         ):
             with pytest.raises(ValueError):
                 await server._dispatch("diagnostics.decode_fault", invalid)
-        assert len(agent.calls) == 2
+        assert len(agent.calls) == 3
 
     asyncio.run(exercise())
 

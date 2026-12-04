@@ -44,7 +44,7 @@ _UFSR_BITS: dict[int, tuple[str, str]] = {
 }
 _BFSR_BITS: dict[int, tuple[str, str]] = {
     0: ("IBUSERR", "Bus error on instruction fetch"),
-    1: ("PRECISERR", "Precise bus error on data access (BFAR valid)"),
+    1: ("PRECISERR", "Precise bus error on data access"),
     2: ("IMPRECISERR", "Imprecise bus error (asynchronous write buffer)"),
     3: ("UNSTKERR", "Bus error on exception return unstacking"),
     4: ("STKERR", "Bus error on exception entry stacking"),
@@ -61,7 +61,7 @@ _MMFSR_BITS: dict[int, tuple[str, str]] = {
 }
 _HFSR_BITS: dict[int, tuple[str, str]] = {
     1: ("VECTTBL", "Vector table read error"),
-    30: ("FORCED", "Fault escalated to HardFault (source handler disabled/masked)"),
+    30: ("FORCED", "Configurable fault escalated to HardFault"),
     31: ("DEBUGEVT", "Debug event / breakpoint"),
 }
 _DFSR_BITS: dict[int, tuple[str, str]] = {
@@ -461,14 +461,21 @@ class CortexMFaultCollector:
                     )
                 )
         mmfar, bfar = get("MMFAR"), get("BFAR")
+
+        def address_detail(address: int, mask: int, flag: str) -> str:
+            if cfsr is None:
+                return f"[UNKNOWN] CFSR unavailable; {flag} not observed"
+            if not cfsr & mask:
+                return f"[INVALID] {flag} is clear"
+            return f"[VALID] Region: {_memory_region(address)}"
+
         if mmfar is not None:
             rows.append(
                 DiagnosticTableRow(
                     (
                         "MMFAR",
                         f"0x{mmfar:08X}",
-                        f"{'[VALID]' if cfsr is not None and cfsr & 0x80 else '[INVALID]'} "
-                        f"Region: {_memory_region(mmfar)}",
+                        address_detail(mmfar, 1 << 7, "MMARVALID"),
                     )
                 )
             )
@@ -478,8 +485,7 @@ class CortexMFaultCollector:
                     (
                         "BFAR",
                         f"0x{bfar:08X}",
-                        f"{'[VALID]' if cfsr is not None and cfsr & (1 << 15) else '[INVALID]'} "
-                        f"Region: {_memory_region(bfar)}",
+                        address_detail(bfar, 1 << 15, "BFARVALID"),
                     )
                 )
             )
@@ -501,11 +507,7 @@ class CortexMFaultCollector:
                         "SHCSR",
                         f"0x{shcsr:08X}",
                         "Enabled configurable handlers: "
-                        + (
-                            ", ".join(enabled)
-                            if enabled
-                            else "None (direct escalation to HardFault)"
-                        ),
+                        + (", ".join(enabled) if enabled else "None"),
                     )
                 )
             )
@@ -556,33 +558,33 @@ class CortexMFaultCollector:
         if get("CFSR") is None or get("HFSR") is None:
             lines.append("Fault diagnosis incomplete: CFSR or HFSR is unavailable.")
         if hfsr & (1 << 30):
-            source = (
-                "BusFault"
-                if bfsr
-                else "MemManage Fault" if mmfsr else "An UsageFault" if ufsr else None
-            )
             lines.append(
-                "• HardFault escalation: "
-                + (
-                    f"A {source} was forced to HardFault (source handler disabled in SHCSR)."
-                    if source is not None
-                    else "Forced HardFault without configurable cause bits (handler masked by PRIMASK/FAULTMASK)."
-                )
+                "• HardFault escalation: HFSR.FORCED is set; a configurable fault escalated. "
+                "The cause and handler state at the time are not established."
             )
+            observed = [
+                name
+                for value, table, name in (
+                    (mmfsr & 0x7F, _MMFSR_BITS, "MemManage"),
+                    (bfsr & 0x7F, _BFSR_BITS, "BusFault"),
+                    (ufsr, _UFSR_BITS, "UsageFault"),
+                )
+                if any(value & (1 << bit) for bit in table)
+            ]
+            if observed:
+                lines.append(
+                    "• CFSR fault status flags observed: "
+                    + ", ".join(observed)
+                    + ". These flags are sticky and do not establish which fault escalated."
+                )
         if bfsr & (1 << 1):
             if bfsr & (1 << 7) and bfar is not None:
-                if bfar < 0x1000:
-                    lines.append(
-                        f"• NULL pointer dereference: Invalid memory access at 0x{bfar:08X} ({_memory_region(bfar)})."
-                    )
-                elif 0x40000000 <= bfar < 0x60000000:
-                    lines.append(
-                        f"• Peripheral bus error (0x{bfar:08X}): Verify that the peripheral clock (RCC/PCLK) is enabled before any access."
-                    )
-                else:
-                    lines.append(
-                        f"• Precise BusFault at 0x{bfar:08X}: Invalid memory access in {_memory_region(bfar)} region."
-                    )
+                lines.append(
+                    f"• PRECISERR and BFARVALID are set; BFAR=0x{bfar:08X} "
+                    f"(architectural region: {_memory_region(bfar)}). "
+                    "The target mapping and cause are not established; sticky status flags "
+                    "do not prove which fault produced this address."
+                )
         elif bfsr & (1 << 2):
             lines.append(
                 "• Imprecise (asynchronous) BusFault: Caused by a write buffer. The stacked PC is downstream of the actual faulting access. To locate the exact access, temporarily disable write buffering (e.g. ACTLR.DISDEFWBUF)."

@@ -21,7 +21,7 @@ from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_work
 
 from .approval import AuditorApprover, create_approval_request
 from .composites.core import CompositePlan, expand_composite_plan
-from .composites.fault import decode_arguments, register_values
+from .composites.fault import cached_cpuid, decode_arguments, register_values
 from .composites.peripheral import (
     expand_peripheral_plan,
     prepare_metadata_plan,
@@ -99,6 +99,7 @@ def _result(
     command_result: bool,
     words: JsonObject | None = None,
     disassembly: JsonObject | None = None,
+    register_values_hex: dict[str, str] | None = None,
 ) -> ToolResult:
     if not isinstance(response, dict):
         return _failure(call_id, "RPC result must be an object; target outcome is unknown")
@@ -118,6 +119,8 @@ def _result(
         envelope["words_32"] = words
     if disassembly is not None:
         envelope["disassembly"] = disassembly
+    if register_values_hex is not None:
+        envelope["register_values_hex"] = register_values_hex
     content = json.dumps(envelope, ensure_ascii=True)
     if len(content) > MAX_RESULT_BYTES:
         content = json.dumps(
@@ -255,6 +258,7 @@ class _Trace:
         *,
         command: bool,
         memory_call: PreparedCall | None = None,
+        register_capture: dict[str, int] | None = None,
     ) -> ToolResult:
         with self.span("gateway.result", step=step) as span:
             words = _memory_words(response, memory_call) if memory_call is not None else None
@@ -277,7 +281,15 @@ class _Trace:
                         span.set(result_bytes=len(result.content), truncated=False, is_error=True)
                         return result
                     words = None
-            result = _result(call_id, response, command, words, decoded)
+            register_values_hex = (
+                {
+                    name: f"{'-' if value < 0 else ''}0x{abs(value):08x}"
+                    for name, value in register_capture.items()
+                }
+                if register_capture is not None
+                else None
+            )
+            result = _result(call_id, response, command, words, decoded, register_values_hex)
             span.set(
                 result_bytes=len(result.content),
                 truncated=result.content.endswith(_TRUNCATED),
@@ -626,6 +638,12 @@ class ToolGateway:
         with trace.span("gateway.validate", steps=len(plan.steps)):
             prepared = _prepare_plan(plan, self._catalogue)
         calls = prepared.calls
+        for call in calls:
+            if call.name == "fault_decode" and call.tool_call().arguments["use_cached_cpuid"]:
+                try:
+                    cached_cpuid(context)
+                except ValueError as error:
+                    raise GatewayError(str(error)) from error
         if any(
             call.name == "svd_read_register" and call.call_id not in prepared_reads
             for call in calls
@@ -921,9 +939,12 @@ class ToolGateway:
                             )
                         )
                         break
+                    register_capture: dict[str, int] | None = None
                     try:
                         if call.name == "diagnostic_registers":
-                            register_values(response, call.tool_call().arguments["names"])
+                            register_capture = register_values(
+                                response, call.tool_call().arguments["names"]
+                            )
                         elif call.name == "memory_read" and call.call_id in fault_calls:
                             memory_args = call.tool_call().arguments
                             address, length = memory_args["address"], memory_args["length"]
@@ -933,6 +954,14 @@ class ToolGateway:
                         elif call.name == "fault_decode":
                             if not isinstance(response, dict) or "error" in response:
                                 raise ValueError(f"fault decoder failed: {response}")
+                            if call.tool_call().arguments["use_cached_cpuid"] and response.get(
+                                "reused_identification"
+                            ) != {
+                                "name": "CPUID",
+                                "value": f"0x{cached_cpuid(context):08X}",
+                                "source": "architecture-probe",
+                            }:
+                                raise ValueError("fault decoder did not confirm cached CPUID reuse")
                             if (
                                 not isinstance(response.get("available"), bool)
                                 or not isinstance(response.get("missing_memory"), list)
@@ -983,6 +1012,7 @@ class ToolGateway:
                         response,
                         command=call.method in ("command.execute", "mi.execute"),
                         memory_call=call if call.name == "memory_read" else None,
+                        register_capture=register_capture,
                     )
                     results.append(result)
                     pending_call_id = None

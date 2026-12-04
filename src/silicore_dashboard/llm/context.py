@@ -130,6 +130,11 @@ def parse_target_context(payload: object) -> TargetContext:
             debug_transport=_fact(data.get("debug_transport"), "debug_transport"),
             ocd=_fact(data.get("ocd"), "ocd"),
             core=_fact(data.get("core"), "core"),
+            cpuid=(
+                _fact(data["cpuid"], "cpuid")
+                if "cpuid" in data
+                else ContextFact(None, "target.context", "server did not report CPUID")
+            ),
             memory_map=_memory_map(data.get("memory_map")),
             svd_file=_fact(data.get("svd_file"), "svd_file"),
         )

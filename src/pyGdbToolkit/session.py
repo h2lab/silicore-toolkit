@@ -34,6 +34,7 @@ from .arch import (
 from .target_memory import TargetMemoryReader, TargetReadError, WritableTargetMemory
 from .arch.memmap import MemoryRegion, TargetFingerprint
 from .memmap import MemoryMapReport
+from .memmap_runtime import gdb_memory_context
 
 
 class SessionSlice(ABC):
@@ -108,6 +109,8 @@ class ToolkitSession:
         self._trace_capabilities: TraceCapabilities | None = None
         self._memory: WritableTargetMemory | None = None
         self._probe: ProbeResult | None = None
+        self._probe_context: dict[str, Any] | None = None
+        self._probe_context_reason = "target has not been probed"
         self._slices: dict[type[SessionSlice], SessionSlice] = {}
         self._commands: dict[str, CommandHelp] = {}
         self._discovery: MemoryMapReport | None = None
@@ -189,8 +192,56 @@ class ToolkitSession:
             The detected target description or an explicit unavailable result.
         """
         if self._probe is None:
-            self._probe = self._architecture_registry.probe(self.memory)
+            try:
+                before = gdb_memory_context()
+            except (gdb.error, AttributeError, RuntimeError) as error:
+                before = None
+                self._probe_context_reason = f"probe context unavailable: {error}"
+            reader = self.memory
+            if before is not None:
+                try:
+                    same_inferior = (
+                        isinstance(reader, TargetMemoryReader)
+                        and reader.inferior == gdb.selected_inferior()
+                    )
+                except (gdb.error, AttributeError, RuntimeError) as error:
+                    same_inferior = False
+                    self._probe_context_reason = f"probe memory context unavailable: {error}"
+                else:
+                    if not same_inferior:
+                        self._probe_context_reason = (
+                            "probe reader is not bound to selected inferior"
+                        )
+                if not same_inferior:
+                    before = None
+            self._probe = self._architecture_registry.probe(reader)
+            if before is not None:
+                try:
+                    after = gdb_memory_context()
+                except (gdb.error, AttributeError, RuntimeError) as error:
+                    self._probe_context_reason = f"probe context unavailable: {error}"
+                else:
+                    if before == after:
+                        self._probe_context = before
+                    else:
+                        self._probe_context_reason = "target context changed during probe"
         return self._probe
+
+    def context_bound_probe(self) -> tuple[ProbeResult | None, str | None]:
+        """Return the cached probe only when its GDB access context is unchanged."""
+        if self._probe is None or self._probe_context is None:
+            return None, self._probe_context_reason
+        try:
+            current = gdb_memory_context()
+        except (gdb.error, AttributeError, RuntimeError) as error:
+            self._probe_context = None
+            self._probe_context_reason = f"probe context unavailable: {error}"
+            return None, self._probe_context_reason
+        if current != self._probe_context:
+            self._probe_context = None
+            self._probe_context_reason = "target context changed since the architecture probe"
+            return None, self._probe_context_reason
+        return self._probe, None
 
     @property
     def cached_probe(self) -> ProbeResult | None:
@@ -334,6 +385,8 @@ class ToolkitSession:
         """Drop the cached target access and identity without clearing command state."""
         self._memory = None
         self._probe = None
+        self._probe_context = None
+        self._probe_context_reason = "target identification was invalidated; run 'lscpu'"
         self._trace_capabilities = None
         self._discovery = None
         self._discovery_context = None

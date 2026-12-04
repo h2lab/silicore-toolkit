@@ -644,6 +644,7 @@ the server configuration.
   "mcu":{"value":"Raspberry Pi RP2350","source":"toolkit-discovery","unavailable_reason":null},
   "revision":{"value":null,"source":"architecture-probe","unavailable_reason":"target not identified yet; run 'lscpu'"},
   "architecture":{"value":"armv8-m.main","source":"gdb","unavailable_reason":null},
+  "cpuid":{"value":null,"source":"architecture-probe","unavailable_reason":"target has not been probed"},
   "debug_transport":{"value":"SWD","source":"configuration","unavailable_reason":null},
   "ocd":{"value":"openocd (openocd)","source":"configuration","unavailable_reason":null},
   "core":{"value":"rp2350.cm0 (id 0)","source":"debug-server","unavailable_reason":null},
@@ -660,6 +661,7 @@ Every fact has a `source`; an unknown fact has a `null` value and an
 | `mcu` | Hardware-confirmed `memmap discover` fingerprint, then `target.mcu`, then the loaded SVD device name. |
 | `revision` | Cached architecture probe (`unknown` is not reported), then `target.revision`. |
 | `architecture` | Cached architecture probe, then the GDB inferior architecture. |
+| `cpuid` | Cortex-M CPUID from the cached architecture probe, only when its GDB access context is unchanged; otherwise unavailable. No additional target read is performed. |
 | `debug_transport` | `target.debug-transport`, then an explicit J-Link `-if` or OpenOCD `transport select` argument. pyOCD transports are not inferred. |
 | `ocd` | `ocd-identifier` (or inferred backend) and executable name. |
 | `core` | Selected core from the debug server, then the probed core name. |
@@ -712,7 +714,12 @@ target memory, registers or symbols. Supply `memory`, an array of at most 16
 non-overlapping objects with integer `address` and lowercase hexadecimal
 `bytes` (at most 4096 bytes total); `registers`, an object mapping names to
 integer values; `architecture`, a string or `null`; and boolean
-`include_stack` and `include_decoded_info`. Missing inputs are reported in
+`include_stack` and `include_decoded_info`. Optionally, `cached_cpuid` is an
+unsigned 32-bit integer requesting reuse of the matching CPUID from the
+current context-bound architecture probe. It does not read the target; a
+missing, stale or mismatched probe, or captured bytes conflicting with CPUID,
+produces an error. When used, `reused_identification` records its value and
+source separately from the captured observations. Missing inputs are reported in
 `missing_memory` and `missing_registers`. The decoder interprets captured
 words as little-endian; it does not detect the target byte order. Errors are
 returned in an `error` field. Both methods accept an optional `timeout`.

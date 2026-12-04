@@ -729,13 +729,14 @@ def _diagnostic_capture_arguments(method: str, params: dict[str, Any]) -> dict[s
         ):
             raise ValueError("invalid diagnostic register selection")
     else:
-        if set(arguments) != {
+        required = {
             "memory",
             "registers",
             "architecture",
             "include_stack",
             "include_decoded_info",
-        }:
+        }
+        if set(arguments) not in (required, required | {"cached_cpuid"}):
             raise ValueError("invalid diagnostic capture parameters")
         memory, registers = arguments["memory"], arguments["registers"]
         architecture = arguments["architecture"]
@@ -756,6 +757,12 @@ def _diagnostic_capture_arguments(method: str, params: dict[str, Any]) -> dict[s
             and (not isinstance(architecture, str) or len(architecture) > 128)
             or not isinstance(arguments["include_stack"], bool)
             or not isinstance(arguments["include_decoded_info"], bool)
+            or "cached_cpuid" in arguments
+            and (
+                isinstance(arguments["cached_cpuid"], bool)
+                or not isinstance(arguments["cached_cpuid"], int)
+                or not 0 <= arguments["cached_cpuid"] < 2**32
+            )
         ):
             raise ValueError("invalid diagnostic capture")
         total = 0

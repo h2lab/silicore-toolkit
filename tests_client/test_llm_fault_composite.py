@@ -5,6 +5,7 @@
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import replace
 import json
 from typing import Any
 
@@ -18,6 +19,7 @@ from silicore_dashboard.llm.approval import (
 )
 from silicore_dashboard.llm.contracts import (
     ActionPlan,
+    ContextFact,
     MemoryRegion,
     PolicyDecision,
     PolicyOutcome,
@@ -29,7 +31,7 @@ from silicore_dashboard.llm.policy import ProtectionPolicy
 from silicore_dashboard.llm.provider import ToolResults
 from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
 from silicore_dashboard.rpc import RpcError
-from test_llm_gateway import RecordingRequester, _context, _plan
+from test_llm_gateway import RecordingRequester, _context, _plan, _snapshot
 from test_llm_orchestrator import FakeSession, Harness, _answer, _tools
 
 
@@ -47,12 +49,18 @@ class FaultRequester(RecordingRequester):
         super().__init__()
         self.bad_memory = False
         self.bad_registers = False
+        self.pc = 16
+        self.decode_available = True
+        self.context = _context()
+        self.expected_memory: list[dict[str, Any]] = [{"address": 0xE000ED00, "bytes": "40c20f41"}]
+        self.confirm_cached_cpuid = True
 
     async def request(
         self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
     ) -> Any:
         if method == "target.context":
-            return await super().request(method, params, timeout)
+            self.requests.append((method, dict(params or {}), timeout))
+            return _snapshot(self.context)
         self.requests.append((method, dict(params or {}), timeout))
         if method == "diagnostics.registers":
             return {
@@ -60,7 +68,7 @@ class FaultRequester(RecordingRequester):
                     [{"name": "other", "value": 1, "unavailable_reason": None}]
                     if self.bad_registers
                     else [
-                        {"name": "pc", "value": 16, "unavailable_reason": None},
+                        {"name": "pc", "value": self.pc, "unavailable_reason": None},
                         {"name": "lr", "value": None, "unavailable_reason": "unavailable"},
                     ]
                 )
@@ -75,15 +83,22 @@ class FaultRequester(RecordingRequester):
             return {"class": "done", "record": record, "output": []}
         if method == "diagnostics.decode_fault":
             assert params is not None
-            assert params["memory"] == [{"address": 0xE000ED00, "bytes": "40c20f41"}]
-            assert params["registers"] == {"pc": 16}
-            return {
-                "available": True,
-                "unavailable_reason": None,
+            assert params["memory"] == self.expected_memory
+            assert params["registers"] == {"pc": self.pc}
+            result = {
+                "available": self.decode_available,
+                "unavailable_reason": None if self.decode_available else "CPUID unavailable",
                 "missing_memory": [],
                 "missing_registers": [["lr"]],
                 "input_byte_order": "little",
             }
+            if "cached_cpuid" in params and self.confirm_cached_cpuid:
+                result["reused_identification"] = {
+                    "name": "CPUID",
+                    "value": f"0x{params['cached_cpuid']:08X}",
+                    "source": "architecture-probe",
+                }
+            return result
         raise AssertionError(f"unexpected method: {method}")
 
 
@@ -117,6 +132,130 @@ def test_complete_plan_is_approved_before_any_capture() -> None:
             "fault_decode",
         ]
         assert operations[-1]["observation"]["result"]["missing_registers"] == [["lr"]]
+        decoder = next(
+            params
+            for method, params, _ in requester.requests
+            if method == "diagnostics.decode_fault"
+        )
+        assert "cached_cpuid" not in decoder
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_cached_cpuid_requires_approval_and_never_adds_a_read(approved: bool) -> None:
+    async def run() -> None:
+        requester = FaultRequester()
+        requester.context = replace(
+            _context(), cpuid=ContextFact("0x410FC240", "architecture-probe")
+        )
+        requester.expected_memory = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            assert all(method == "target.context" for method, _, _ in requester.requests)
+            payload = json.loads(request.payload_json)
+            assert payload["rpc_calls"][-1]["params"]["cached_cpuid_from_context"] == {
+                "value": "0x410FC240",
+                "source": "architecture-probe",
+                "unavailable_reason": None,
+            }
+            return request.respond(approved=approved)
+
+        gateway = ToolGateway(requester, ProtectionPolicy(), approver=approve)
+        plan = _plan(_fault(ranges=[], use_cached_cpuid=True))
+        if not approved:
+            with pytest.raises(GatewayError):
+                await gateway.execute(plan, requester.context)
+            assert all(method == "target.context" for method, _, _ in requester.requests)
+            return
+        (result,) = await gateway.execute(plan, requester.context)
+        assert not result.is_error
+        operations = json.loads(result.content)["result"]["operations"]
+        assert [operation["tool"] for operation in operations] == [
+            "diagnostic_registers",
+            "fault_decode",
+        ]
+        decoder = next(
+            params
+            for method, params, _ in requester.requests
+            if method == "diagnostics.decode_fault"
+        )
+        assert decoder["cached_cpuid"] == 0x410FC240
+        assert not any(method == "mi.execute" for method, _, _ in requester.requests)
+        assert (
+            operations[-1]["observation"]["result"]["reused_identification"]["source"]
+            == "architecture-probe"
+        )
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["missing", "stale", "old-server"])
+def test_cached_cpuid_fails_closed(reason: str) -> None:
+    async def run() -> None:
+        requester = FaultRequester()
+        context = replace(_context(), cpuid=ContextFact("0x410FC240", "architecture-probe"))
+        requester.context = context
+        requester.expected_memory = []
+        if reason == "missing":
+            context = _context()
+            requester.context = context
+        if reason == "old-server":
+            requester.confirm_cached_cpuid = False
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            if reason == "stale":
+                requester.context = replace(
+                    context, cpuid=ContextFact(None, "architecture-probe", "changed")
+                )
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(requester, ProtectionPolicy(), approver=approve)
+        plan = _plan(_fault(ranges=[], use_cached_cpuid=True))
+        if reason in ("missing", "stale"):
+            with pytest.raises(GatewayError):
+                await gateway.execute(plan, context)
+            assert all(method == "target.context" for method, _, _ in requester.requests)
+        else:
+            (result,) = await gateway.execute(plan, context)
+            assert result.is_error
+            assert "did not confirm cached CPUID" in result.content
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("value", "hex_value"),
+    (
+        (0, "0x00000000"),
+        (0x08001234, "0x08001234"),
+        (-1, "-0x00000001"),
+        (0x100000000, "0x100000000"),
+        (2**64 - 1, "0xffffffffffffffff"),
+    ),
+)
+def test_fault_registers_include_hex_without_changing_decoder_input(
+    value: int, hex_value: str
+) -> None:
+    async def run() -> None:
+        requester = FaultRequester()
+        requester.pc = value
+        requester.decode_available = False
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        (result,) = await ToolGateway(requester, ProtectionPolicy(), approver=approve).execute(
+            _plan(_fault()), _context()
+        )
+        document = json.loads(result.content)["result"]
+        assert document["complete"] is True
+        registers = document["operations"][0]["observation"]
+        assert registers["register_values_hex"] == {"pc": hex_value}
+        assert registers["result"]["registers"][1]["unavailable_reason"] == "unavailable"
+        decode = document["operations"][-1]["observation"]["result"]
+        assert decode["available"] is False
+        assert decode["unavailable_reason"] == "CPUID unavailable"
 
     asyncio.run(run())
 

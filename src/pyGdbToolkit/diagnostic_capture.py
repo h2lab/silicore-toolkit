@@ -10,6 +10,7 @@ from typing import Any
 import gdb
 
 from .arch import DEFAULT_DIAGNOSTIC_RUNTIME, DiagnosticRuntimeAccess, DiagnosticServiceName
+from .session import SESSION
 from .target_memory import TargetReadError
 
 MAX_CAPTURE_BYTES = 4096
@@ -91,6 +92,15 @@ class CapturedMemory:
             raise TargetReadError(address, size, "range was not captured")
         return bytes(self._bytes[position] for position in range(address, address + size))
 
+    def add_cached_identification(self, address: int, data: bytes) -> None:
+        """Add cached identity bytes, rejecting disagreement with captured bytes."""
+        for index, value in enumerate(data):
+            position = address + index
+            if position in self._bytes and self._bytes[position] != value:
+                raise ValueError("captured CPUID conflicts with cached architecture probe")
+        for index, value in enumerate(data):
+            self._bytes[address + index] = value
+
     def read_uint16(self, address: int) -> int:
         """Decode a captured little-endian 16-bit value."""
         return int.from_bytes(self.read_bytes(address, 2), "little")
@@ -137,8 +147,9 @@ def decode_fault(
     architecture: str | None,
     include_stack: bool,
     include_decoded_info: bool,
+    cached_cpuid: int | None = None,
 ) -> dict[str, Any]:
-    """Run the registered fault service using captured observations exclusively.
+    """Run the fault service from captured observations and optional cached CPUID.
 
     Raises
     ------
@@ -154,6 +165,30 @@ def decode_fault(
         raise ValueError("invalid fault-decoding options")
     reader = CapturedMemory(memory, architecture)
     register_reader = CapturedRegisters(registers)
+    if cached_cpuid is not None:
+        if (
+            isinstance(cached_cpuid, bool)
+            or not isinstance(cached_cpuid, int)
+            or not (0 <= cached_cpuid < 2**32)
+        ):
+            raise ValueError("invalid cached CPUID")
+        probe, reason = SESSION.context_bound_probe()
+        target = probe.target if probe is not None else None
+        if target is None:
+            raise ValueError(f"cached CPUID unavailable: {reason or 'target not identified'}")
+        identities = [
+            (address, data)
+            for name, address, data in target.identification_memory
+            if name == "CPUID"
+        ]
+        if (
+            len(identities) != 1
+            or len(identities[0][1]) != 4
+            or int.from_bytes(identities[0][1], "little") != cached_cpuid
+            or ("CPUID", cached_cpuid) not in target.identification_registers
+        ):
+            raise ValueError("cached CPUID changed or is unavailable for the current target")
+        reader.add_cached_identification(*identities[0])
     result = DEFAULT_DIAGNOSTIC_RUNTIME.diagnose(
         reader,
         DiagnosticServiceName.FAULT_ANALYSIS,
@@ -166,6 +201,12 @@ def decode_fault(
         "missing_registers": register_reader.missing,
         "input_byte_order": "little",
     }
+    if cached_cpuid is not None:
+        output["reused_identification"] = {
+            "name": "CPUID",
+            "value": f"0x{cached_cpuid:08X}",
+            "source": "architecture-probe",
+        }
     if result.report is not None:
         target = result.report.target
         output["target"] = {
@@ -188,9 +229,12 @@ def decode_fault_request(
     architecture: str | None,
     include_stack: bool,
     include_decoded_info: bool,
+    cached_cpuid: int | None = None,
 ) -> dict[str, Any]:
     """Return a structured fault report or an explicit invalid-capture error."""
     try:
-        return decode_fault(memory, registers, architecture, include_stack, include_decoded_info)
+        return decode_fault(
+            memory, registers, architecture, include_stack, include_decoded_info, cached_cpuid
+        )
     except ValueError as error:
         return {"error": str(error)}

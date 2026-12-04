@@ -5,6 +5,7 @@
 
 from uuid import NAMESPACE_OID, uuid5
 import json
+import re
 
 from ..contracts import ActionPlan, JsonObject, JsonValue, TargetContext, ToolCall, ToolResult
 from ..memory import memory_bytes
@@ -55,12 +56,27 @@ def fault_children(plan: ActionPlan, call: PreparedCall, used: set[str]) -> tupl
         "memory_sources": memory_sources,
         "include_stack": arguments["include_stack"],
         "include_decoded_info": arguments["include_decoded_info"],
+        "use_cached_cpuid": arguments["use_cached_cpuid"],
         "timeout": arguments["timeout"],
     }
     if source is not None:
         decode["register_source"] = source
     add("fault_decode", "decode", decode)
     return tuple(children)
+
+
+def cached_cpuid(context: TargetContext) -> int:
+    """Validate the context's explicitly reusable architecture-probe observation."""
+    fact = context.cpuid
+    if (
+        fact.value is None
+        or fact.source != "architecture-probe"
+        or re.fullmatch(r"0[xX][0-9a-fA-F]{1,8}", fact.value) is None
+    ):
+        raise ValueError(
+            f"cached CPUID unavailable or invalid: {fact.unavailable_reason or fact.source}"
+        )
+    return int(fact.value, 16)
 
 
 def register_values(response: object, names: object) -> dict[str, int]:
@@ -139,10 +155,13 @@ def decode_arguments(
                 by_id[source].tool_call().arguments["names"],
             )
         )
-    return {
+    params: JsonObject = {
         "memory": memory,
         "registers": registers,
         "architecture": context.architecture.value,
         "include_stack": arguments["include_stack"],
         "include_decoded_info": arguments["include_decoded_info"],
     }
+    if arguments["use_cached_cpuid"]:
+        params["cached_cpuid"] = cached_cpuid(context)
+    return params

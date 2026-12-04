@@ -253,14 +253,19 @@ _COMPOSITE_TOOLS = (
     ),
     _Tool(
         "inspect_fault",
-        "Decode a fault using only explicitly selected memory ranges and CPU registers.",
+        "Decode a fault using explicitly selected memory ranges and CPU registers, and "
+        "optionally the explicitly requested cached CPUID. "
+        "A completed capture does not guarantee an available or complete diagnosis. "
+        "Check available, unavailable_reason, missing_memory and missing_registers; "
+        "do not infer missing values or fault flags.",
         "local.composite.fault",
         parameters=(
             _Parameter(
                 "ranges",
                 "fault_ranges",
-                "Exact, non-overlapping memory ranges; include architecture identification and "
-                "the relevant fault status. Never scan or infer extra ranges.",
+                "Exact, non-overlapping memory ranges; include relevant fault status and, "
+                "unless reusing cached CPUID, architecture identification. Never scan or "
+                "infer extra ranges.",
             ),
             _Parameter(
                 "registers",
@@ -275,6 +280,14 @@ _COMPOSITE_TOOLS = (
             ),
             _Parameter(
                 "include_decoded_info", "boolean", "Include diagnostic panels.", False, default=True
+            ),
+            _Parameter(
+                "use_cached_cpuid",
+                "boolean",
+                "Explicitly reuse the current context's previously observed CPUID, without "
+                "reading it again. Its source and value are shown for approval.",
+                False,
+                default=False,
             ),
         ),
     ),
@@ -306,6 +319,9 @@ _COMPOSITE_TOOLS = (
             ),
             _Parameter("include_stack", "boolean", "Decode captured stack."),
             _Parameter("include_decoded_info", "boolean", "Include diagnostic panels."),
+            _Parameter(
+                "use_cached_cpuid", "boolean", "Reuse approved cached CPUID.", False, default=False
+            ),
         ),
     ),
     _Tool(

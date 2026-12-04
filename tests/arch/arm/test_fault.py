@@ -139,9 +139,15 @@ def test_collector_returns_ordered_generic_report_and_delegates_symbols() -> Non
         "<-- Faulting instruction: symbol_08000101",
     )
     assert report.panels[0].title == "Diagnostics & Probable Causes"
-    assert report.panels[0].lines[:2] == (
-        "• HardFault escalation: A BusFault was forced to HardFault (source handler disabled in SHCSR).",
-        "• NULL pointer dereference: Invalid memory access at 0x00000000 (NULL-pointer / Vector Table).",
+    assert report.panels[0].lines[:3] == (
+        "• HardFault escalation: HFSR.FORCED is set; a configurable fault escalated. "
+        "The cause and handler state at the time are not established.",
+        "• CFSR fault status flags observed: BusFault. "
+        "These flags are sticky and do not establish which fault escalated.",
+        "• PRECISERR and BFARVALID are set; BFAR=0x00000000 "
+        "(architectural region: NULL-pointer / Vector Table). "
+        "The target mapping and cause are not established; sticky status flags "
+        "do not prove which fault produced this address.",
     )
     assert symbols.calls == [0x08000021, 0x08000201, 0x08000101, 0x08000101, 0x08000201]
 
@@ -178,6 +184,97 @@ def test_fault_address_uses_cortex_m_memory_region_boundaries(address: int, regi
         f"0x{address:08X}",
         f"[VALID] Region: {region}",
     )
+
+
+@pytest.mark.parametrize(
+    ("cfsr", "status"),
+    (
+        (None, "[UNKNOWN]"),
+        (1 << 9, "[INVALID]"),
+        ((1 << 9) | (1 << 15), "[VALID]"),
+    ),
+)
+def test_bfar_validity_depends_on_bfarvalid_not_preciserr(cfsr: int | None, status: str) -> None:
+    """A precise fault alone does not establish that the current BFAR value is valid."""
+    memory = Memory({0xE000ED38: 0x20001000})
+    if cfsr is not None:
+        memory.values[0xE000ED28] = cfsr
+    report = CortexMFaultCollector().collect(
+        memory,
+        _target(),  # type: ignore[arg-type]
+        _access({}, Symbols()),
+    )
+    scb = next(table for table in report.tables if table.title.startswith("SCB "))
+    bfar = next(row.values for row in scb.rows if row.values[0] == "BFAR")
+    assert bfar[1] == "0x20001000"
+    assert bfar[2].startswith(status)
+    if status != "[VALID]":
+        assert "Region:" not in bfar[2]
+    if cfsr is not None:
+        cfsr_row = next(row.values for row in scb.rows if row.values[0] == "CFSR")
+        preciserr = next(line for line in cfsr_row[2].splitlines() if line.startswith("PRECISERR"))
+        assert "BFAR valid" not in preciserr
+
+
+@pytest.mark.parametrize("cfsr", [None, 0, (1 << 9) | (1 << 15), (1 << 15)])
+@pytest.mark.parametrize("shcsr", [None, 0, 1 << 17])
+def test_hardfault_escalation_does_not_infer_handler_state_or_cause(
+    cfsr: int | None, shcsr: int | None
+) -> None:
+    """FORCED and sticky status flags do not prove handler state at the time of fault."""
+    memory = Memory({0xE000ED2C: 1 << 30})
+    if cfsr is not None:
+        memory.values[0xE000ED28] = cfsr
+    if shcsr is not None:
+        memory.values[0xE000ED24] = shcsr
+    report = CortexMFaultCollector().collect(
+        memory,
+        _target(),  # type: ignore[arg-type]
+        _access({}, Symbols()),
+    )
+    panel = next(panel for panel in report.panels if panel.title == "Diagnostics & Probable Causes")
+    output = "\n".join(panel.lines)
+    assert "HFSR.FORCED" in output
+    assert "not established" in output
+    assert "handler disabled" not in output
+    assert "handler masked" not in output
+    assert "A BusFault was forced" not in output
+    if cfsr == (1 << 9) | (1 << 15):
+        assert "BusFault" in output
+        assert "sticky" in output
+    if cfsr == 1 << 15:
+        assert "BusFault status flags" not in output
+
+
+@pytest.mark.parametrize(
+    ("cfsr", "status"), [(None, "[UNKNOWN]"), (0, "[INVALID]"), (128, "[VALID]")]
+)
+def test_mmfar_validity_requires_observed_mmarvalid(cfsr: int | None, status: str) -> None:
+    """Unobserved and clear MMARVALID are distinct from a valid fault address."""
+    memory = Memory({0xE000ED34: 0x20001000})
+    if cfsr is not None:
+        memory.values[0xE000ED28] = cfsr
+    report = CortexMFaultCollector().collect(
+        memory,
+        _target(),  # type: ignore[arg-type]
+        _access({}, Symbols()),
+    )
+    scb = next(table for table in report.tables if table.title.startswith("SCB "))
+    detail = next(row.values[2] for row in scb.rows if row.values[0] == "MMFAR")
+    assert detail.startswith(status)
+    assert ("Region:" in detail) == (status == "[VALID]")
+
+
+def test_escalation_reports_all_observed_cfsr_fault_types_without_attribution() -> None:
+    """Multiple sticky fault types are observations, not proof of the escalation source."""
+    report = CortexMFaultCollector().collect(
+        Memory({0xE000ED28: (1 << 1) | (1 << 9) | (1 << 16), 0xE000ED2C: 1 << 30}),
+        _target(),  # type: ignore[arg-type]
+        _access({}, Symbols()),
+    )
+    output = "\n".join(report.panels[0].lines)
+    assert "MemManage, BusFault, UsageFault" in output
+    assert "do not establish which fault escalated" in output
 
 
 def test_extended_frame_selects_psp_and_offsets_core_registers_after_fpu_state() -> None:

@@ -15,6 +15,7 @@ from silicore_dashboard.llm.context import (
     parse_target_context,
 )
 from silicore_dashboard.llm.contracts import ContextFact, MemoryRegion
+from silicore_dashboard.llm.instructions import agent_instructions
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
 
@@ -94,6 +95,15 @@ def test_unavailable_memory_map_is_decoded() -> None:
     assert memory_map.unavailable_reason == "run memmap"
 
 
+def test_cpuid_is_disclosed_and_older_server_is_explicitly_unavailable() -> None:
+    """A known CPUID reaches the agent, but old servers remain compatible."""
+    context = parse_target_context({**SNAPSHOT, "cpuid": _fact("0x410FC240", "architecture-probe")})
+    assert context.cpuid == ContextFact("0x410FC240", "architecture-probe")
+    assert '"cpuid": {"value": "0x410FC240"' in agent_instructions(context)
+    older = parse_target_context(SNAPSHOT)
+    assert older.cpuid == ContextFact(None, "target.context", "server did not report CPUID")
+
+
 @pytest.mark.parametrize(
     "payload,message",
     [
@@ -107,6 +117,7 @@ def test_unavailable_memory_map_is_decoded() -> None:
         (_mutated(("ocd", "source"), ""), "ocd"),
         (_mutated(("ocd", "value"), 7), "ocd.value"),
         (_mutated(("core", "unavailable_reason"), "contradiction"), "core"),
+        ({**SNAPSHOT, "cpuid": {"value": "0x410FC240"}}, "cpuid"),
         (_mutated(("memory_map",), None), "memory_map must be an object"),
         (_mutated(("memory_map", "regions"), {}), "regions must be an array"),
         (_mutated(("memory_map", "regions", 0, "start"), True), "start"),
