@@ -592,6 +592,31 @@ def test_mutation_after_validation_does_not_change_dispatch() -> None:
     )
 
 
+@pytest.mark.parametrize("approved", [False, True])
+def test_hex_memory_address_is_normalized_before_approval_and_dispatch(approved: bool) -> None:
+    requester = RecordingRequester()
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        payload = json.loads(request.payload_json)
+        assert payload["plan"]["steps"][0]["call"]["arguments"]["address"] == 0x08000000
+        assert not any(method == "mi.execute" for method, _, _ in requester.requests)
+        return request.respond(approved=approved)
+
+    async def exercise() -> None:
+        gateway = ToolGateway(requester, ProtectionPolicy(), approver=approve)
+        plan = _plan(ToolCall("read", "memory_read", {"address": "0x08000000", "length": 4}))
+        if not approved:
+            with pytest.raises(GatewayError):
+                await gateway.execute(plan, _context())
+            assert not any(method == "mi.execute" for method, _, _ in requester.requests)
+            return
+        (result,) = await gateway.execute(plan, _context())
+        assert not result.is_error
+        assert requester.requests[-1][1]["command"] == "-data-read-memory-bytes 0x8000000 4"
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("block_on", ["target.context", "mi.execute"])
 def test_cancellation_releases_the_gateway_and_does_not_retry(block_on: str) -> None:
     """Cancellation remains an asyncio cancellation and identifies possibly in-flight work."""

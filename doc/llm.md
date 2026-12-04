@@ -323,9 +323,11 @@ reported as an error. Without the argument, the existing full-result behavior
 and size limit are unchanged; an exceptionally large filtered result can still
 be truncated.
 
-`memory_read` accepts a JSON integer address and length, rejects booleans and
-floats, and limits each read to 1-4096 bytes without overflowing the 64-bit
-address domain. This limit is not permission to read MMIO. All tools have an
+`memory_read` accepts a JSON integer or hexadecimal string address (for example
+`"0x08000000"`, with 1-16 hexadecimal digits) and an integer length. It
+normalizes the address to an integer before policy checks and approval, rejects
+booleans and floats, and limits each read to 1-4096 bytes without overflowing
+the 64-bit address domain. This limit is not permission to read MMIO. All tools have an
 optional `timeout` in seconds (0.001-300, default 30); the client waits five
 additional seconds for the response. The parameter is forwarded to existing
 RPC methods; methods without server-side timeout support still use their
