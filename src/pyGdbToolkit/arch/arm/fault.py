@@ -146,12 +146,10 @@ def _memory_region(address: int | None) -> str:
         return "SRAM"
     if address < 0x60000000:
         return "Peripherals (APB/AHB)"
-    if address < 0x80000000:
-        return "External RAM"
     if address < 0xA0000000:
-        return "External Device"
+        return "External RAM"
     if address < 0xE0000000:
-        return "System / Reserved"
+        return "External Device"
     if address < 0xE0100000:
         return "PPB (SCB / NVIC / Core)"
     return "Vendor / Reserved"
