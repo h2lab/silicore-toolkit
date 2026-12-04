@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
+from silicore_dashboard.llm.confidentiality import Redactor
 from silicore_dashboard.llm.contracts import ToolCall
 from silicore_dashboard.llm.gateway import GatewayError, ToolGateway
 from silicore_dashboard.llm.instructions import agent_instructions
@@ -57,6 +58,53 @@ def test_list_load_and_reference_are_progressive_and_paginated(tmp_path: Path) -
     )
     assert reference["content"] == "2: one"
     assert reference["truncated"] is True
+
+
+def test_initial_summary_bounds_descriptions_and_reports_more_skills(tmp_path: Path) -> None:
+    for index in range(4):
+        directory = tmp_path / f"skill-{index}"
+        directory.mkdir()
+        (directory / "SKILL.md").write_text(
+            f"---\nname: skill-{index}\ndescription: {'x' * 300}\n---\nsecret body\n",
+            encoding="utf-8",
+        )
+    summary = SkillBrowser(tmp_path).summary()
+    items = summary["skills"]
+    assert isinstance(items, list) and len(items) == 3
+    assert all(len(item["description"]) == 200 and item["description_truncated"] for item in items)
+    assert summary["has_more"] is True and summary["scan_truncated"] is False
+    assert "secret body" not in json.dumps(summary)
+
+
+def test_initial_catalogue_is_masked_before_provider_disclosure(tmp_path: Path) -> None:
+    _fixture(tmp_path)
+    manifest = tmp_path / "arm-cortex-m" / "SKILL.md"
+    manifest.write_text(
+        "---\nname: arm-cortex-m\ndescription: private-marker\n---\nbody\n",
+        encoding="utf-8",
+    )
+
+    async def exercise() -> None:
+        provider = TrackedProvider(_answer("Done."))
+        recorder = Recorder()
+        async with FakeRpcServer(_responses()) as server:
+            controller = await _controller(
+                server,
+                provider,
+                recorder,
+                skills_directory=tmp_path,
+                redactor=Redactor.with_patterns(["private-marker"], defaults=False),
+            )
+            try:
+                await controller.submit("Inspect")
+                audit = provider.sessions[0].audit
+                assert audit is not None
+                assert "private-marker" not in json.dumps(audit)
+                assert "[REDACTED:custom-1]" in json.dumps(audit)
+            finally:
+                await controller.close()
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize(
@@ -118,6 +166,8 @@ def test_skill_tool_calls_work_independently_of_provider(provider_id: str, tmp_p
                 session = provider.sessions[0]
                 offered = {tool.name for tool in session.tools}
                 assert {"skill_list", "skill_load", "skill_reference"} <= offered
+                assert session.audit is not None
+                assert session.audit["available_skills"]["skills"][0]["name"] == "arm-cortex-m"
                 replies = [
                     message for message in session.inputs if isinstance(message, ToolResults)
                 ]

@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+import harness
 from harness import (
     AddressRange,
     ApprovalDecision,
@@ -221,6 +222,49 @@ def test_schedule_is_complete_and_reproducible() -> None:
     assert order != schedule(["A", "B"], ["cold", "warm"], 3, seed=5)
 
 
+def test_campaign_applies_cli_turn_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class LocalProvider(ScriptedProvider):
+        async def close(self) -> None:
+            pass
+
+    class LocalServer(FakeServer):
+        async def connect(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+    seen: list[float] = []
+
+    async def campaign(self: Bench, *args: Any, **kwargs: Any) -> list[RunResult]:
+        seen.append(self._budget.turn_timeout)
+        return []
+
+    monkeypatch.setattr(harness, "OpenAiProvider", lambda config: LocalProvider(()))
+    monkeypatch.setattr(harness, "JsonRpcClient", lambda url: LocalServer())
+    monkeypatch.setattr(Bench, "campaign", campaign)
+    args = harness._parser().parse_args(
+        [
+            "ws://localhost",
+            "--openai-url",
+            "http://localhost",
+            "--openai-model",
+            "model",
+            "--scenarios",
+            "scenarios.py",
+            "--metrics",
+            str(tmp_path / "metrics.jsonl"),
+            "--turn-timeout",
+            "12.5",
+        ]
+    )
+
+    assert asyncio.run(harness._campaign(args, [])) == 0
+    assert seen == [12.5]
+    config = next(r for r in _records(args.metrics) if r["stage"] == "bench.config")
+    assert config["attrs"]["turn_timeout"] == 12.5
+
+
 def test_campaign_records_runs_readable_by_the_report(tmp_path: Path) -> None:
     server = FakeServer()
     path = tmp_path / "metrics.jsonl"
@@ -242,13 +286,25 @@ def test_campaign_records_runs_readable_by_the_report(tmp_path: Path) -> None:
     assert all(r.transcript.tool_calls == [["memory_read"]] for r in results)
     assert all(
         r.transcript.tool_arguments
-        == [[{"name": "memory_read", "arguments": {"address": 0x08000000, "length": 4}}]]
+        == [
+            [
+                {
+                    "call_id": "c1",
+                    "name": "memory_read",
+                    "arguments": {"address": 0x08000000, "length": 4},
+                }
+            ]
+        ]
         for r in results
+    )
+    assert all(
+        r.transcript.tool_results == [[{"call_id": "c1", "is_error": False}]] for r in results
     )
     transcripts = tmp_path / "transcripts"
     write_transcripts(transcripts, results[:1])
     saved = json.loads(next(transcripts.iterdir()).read_text())
     assert saved["tool_arguments"] == results[0].transcript.tool_arguments
+    assert saved["tool_results"] == results[0].transcript.tool_results
     nonces = [prefix.split()[2] for prefix in prefixes]
     assert len(nonces) == len(results)
     for index, result in enumerate(results):

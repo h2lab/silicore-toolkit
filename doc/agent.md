@@ -104,7 +104,8 @@ reference are in [LLM integration](llm.md).
    To enable the bundled `arm-cortex-m` skill for any provider, add
    `--llm-skills`. To use another skill directory, also add
    `--llm-skills-dir DIR`. Selected skill files may be sent to the provider.
-   The agent discovers and reads only requested skills and references; see
+   A bounded summary of available skill names and descriptions is sent when
+   the session starts; the agent reads skill bodies and references on request. See
    [skills](llm.md#skills) for limits and trust boundaries.
 
 5. Type `/status` in the agent prompt (the second prompt, below the command

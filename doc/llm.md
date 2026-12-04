@@ -100,6 +100,12 @@ containing YAML front matter (`name` and `description`) and an optional
 `arm-cortex-m`; add packaging entries for additional bundled skills. Custom
 directories may contain further skills without changing the dashboard.
 
+When enabled, the initial audit data includes up to three skill names and
+shortened descriptions (at most 200 characters each). Truncation and additional
+skills are indicated explicitly; this metadata is untrusted and may be sent to
+the provider. It is masked with the other audit data. The agent can load a
+relevant skill directly or use `skill_list` for the complete catalogue.
+
 `skill_list` returns names and descriptions in pages of at most 10.
 `skill_load` reads the selected manifest and index, and `skill_reference` reads
 one selected reference. File reads support line pagination and a bounded text
@@ -348,8 +354,9 @@ reported as an error. Without the argument, the existing full-result behavior
 and size limit are unchanged; an exceptionally large filtered result can still
 be truncated.
 
-`memory_read` accepts a JSON integer or hexadecimal string address (for example
-`"0x08000000"`, with 1-16 hexadecimal digits) and an integer length. It
+The `memory_read` schema advertises a hexadecimal string address (for example
+`"0x08000000"`, with 1-16 hexadecimal digits) and an integer length. For
+compatibility, local validation still accepts JSON integer addresses. It
 normalizes the address to an integer before policy checks and approval, rejects
 booleans and floats, and limits each read to 1-4096 bytes without overflowing
 the 64-bit address domain. For a successfully decoded, complete GDB/MI memory

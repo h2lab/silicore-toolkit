@@ -94,6 +94,11 @@ Use `--skills-dir skills` to enable the repository skills for the campaign.
 Without that option, skills are disabled. Keep all other scenario and sampling
 settings identical when comparing runs with and without skills.
 
+Use `--turn-timeout SECONDS` to bound each streamed model turn (default: 300
+seconds); a request involving multiple tool rounds can take longer. A timed-out
+request is not a successful run. `--openai-timeout` instead limits individual
+network operations.
+
 The harness drives the dashboard agent (`AgentController`) headlessly against
 a debug server and an OpenAI-compatible model server, and writes the metrics
 file read by the report tool. It prints the shuffle seed; rerunning with
@@ -170,6 +175,17 @@ the transcripts. Both scenarios can be run with or without `--skills-dir`.
 They do not require skill calls to pass; inspect tool calls separately to tell
 whether the model actually used a skill.
 
+`cortex_m_decode.py` defines D01 and D02, which supply fixed Thumb bytes in
+the prompt instead of requesting a target read. Their expected PUSH and BL
+decodings were cross-checked with LLVM `llvm-mc --disassemble
+--triple=thumbv8m.main-none-eabi`; D02's absolute target is the instruction
+address plus 4 plus LLVM's reported displacement. The oracles check a requested
+structured final line, not every statement in the response; inspect responses
+for contradictions.
+Compare identical prompts with and without `--skills-dir` and inspect the
+correlated tool result statuses separately. The standard harness still connects
+to the server and runs its configured setup and preparation commands.
+
 ### Runs
 
 Each run:
@@ -218,7 +234,10 @@ record (`model`, `temperature`, `sampling_seed`, `nonce_chars`), one
 `runs`, `warmup`) and the `bench.approval` and `bench.run` records.
 
 `--transcripts DIR` writes the answers, outcomes, approval decisions, tool
-calls and their proposed arguments as JSON files readable by the owner only.
+calls, their proposed arguments and result statuses as JSON files readable by
+the owner only. Calls and statuses are correlated by call ID; a successful
+result records that the gateway returned it, not necessarily that the model
+used its content.
 They can contain target data, source paths and model output; keep them out of
 version control.
 

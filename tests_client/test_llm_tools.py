@@ -293,8 +293,8 @@ def test_hex_memory_addresses_are_normalized_before_policy_and_rpc(
         ("0x08000000", True),
         ("0XfF", True),
         ("0xffffffffffffffff", True),
-        (0, True),
-        (2**64 - 1, True),
+        (0, False),
+        (2**64 - 1, False),
         ("0x0\n", False),
         ("0x0\r", False),
         ("0x", False),
@@ -304,7 +304,7 @@ def test_hex_memory_addresses_are_normalized_before_policy_and_rpc(
         (-1, False),
     ],
 )
-def test_memory_address_schema_accepts_only_supported_values(address: Any, valid: bool) -> None:
+def test_memory_address_schema_prefers_hexadecimal_strings(address: Any, valid: bool) -> None:
     definition = next(tool for tool in ToolCatalogue().definitions() if tool.name == "memory_read")
     validator = Draft202012Validator(definition.input_schema)
     assert validator.is_valid({"address": address, "length": 1}) is valid
@@ -320,8 +320,8 @@ def test_schema_describes_bounds_and_rejects_control_characters() -> None:
     assert schema["required"] == ["address", "length"]
     properties: Any = schema["properties"]
     assert properties["length"]["maximum"] == MAX_MEMORY_READ_BYTES
-    assert properties["address"]["anyOf"][0]["maximum"] == 2**64 - 1
-    assert re.fullmatch(properties["address"]["anyOf"][1]["pattern"], "0x08000000")
+    assert properties["address"]["type"] == "string"
+    assert re.fullmatch(properties["address"]["pattern"], "0x08000000")
     assert properties["timeout"]["minimum"] == 0.001
     assert properties["timeout"]["maximum"] == 300
     properties = schemas["gdb_command"]["properties"]

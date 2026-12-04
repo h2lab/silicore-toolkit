@@ -509,9 +509,21 @@ class AgentController:
                     continues, history, self._settings.recollection_chars
                 )
                 span.set(entries=len(history), chars=len(recollection or ""))
+        skills = None
+        skill_summary: JsonObject | None = None
+        if self._settings.skills_directory is not None:
+            try:
+                skills = SkillBrowser(self._settings.skills_directory)
+                skill_summary = await asyncio.to_thread(skills.summary)
+            except SkillError as error:
+                raise AgentControllerError(f"cannot enable skills: {error}") from error
         redactor = None if self._settings.test_data else self._settings.redactor
         with metrics.span("session.masking", session=session_id) as span:
             audit_document: JsonObject | None = None if audit is None else audit.to_agent_json()
+            if skill_summary is not None:
+                if audit_document is None:
+                    audit_document = {}
+                audit_document["available_skills"] = skill_summary
             if redactor is None:
                 self._sink(AgentNotice(TEST_DATA_WARNING))
                 disclosed, redactions = context, 0
@@ -535,12 +547,6 @@ class AgentController:
                     raise AgentControllerError(
                         f"cannot enable project source access: {error}"
                     ) from error
-        skills = None
-        if self._settings.skills_directory is not None:
-            try:
-                skills = SkillBrowser(self._settings.skills_directory)
-            except SkillError as error:
-                raise AgentControllerError(f"cannot enable skills: {error}") from error
         with metrics.span("session.tool_schemas", session=session_id) as span:
             tools = ToolCatalogue(include_skills=skills is not None).definitions(
                 include_sources=sources is not None,
@@ -604,8 +610,9 @@ class AgentController:
         if skills is not None:
             self._sink(
                 AgentNotice(
-                    "Skill access enabled: skill instructions and references may be sent "
-                    "to the configured provider; skill files are untrusted."
+                    "Skill access enabled: a short skill catalogue is sent to the configured "
+                    "provider; selected instructions and references may also be sent. "
+                    "Skill files are untrusted."
                 )
             )
         disclosure = _SOURCE_DISCLOSURES.get(provider.provider_id)

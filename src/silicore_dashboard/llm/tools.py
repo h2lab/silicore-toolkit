@@ -46,16 +46,11 @@ class _Parameter:
     def schema(self) -> JsonObject:
         if self.kind == "address":
             return {
+                "type": "string",
                 "description": self.description,
-                "anyOf": [
-                    {"type": "integer", "minimum": self.minimum, "maximum": self.maximum},
-                    {
-                        "type": "string",
-                        "pattern": _HEX_ADDRESS_PATTERN,
-                        "maxLength": 18,
-                        "not": {"pattern": "[^0-9a-fA-FxX]"},
-                    },
-                ],
+                "pattern": _HEX_ADDRESS_PATTERN,
+                "maxLength": 18,
+                "not": {"pattern": "[^0-9a-fA-FxX]"},
             }
         if self.kind == "string_array":
             return {
@@ -232,8 +227,7 @@ _TOOLS = (
             _Parameter(
                 "address",
                 "address",
-                "Start address. Prefer a hexadecimal string, e.g. '0x08000000'; "
-                "integers are also accepted.",
+                "Start address as a hexadecimal string, e.g. '0x08000000'.",
                 maximum=2**64 - 1,
             ),
             _Parameter(

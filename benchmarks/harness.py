@@ -54,6 +54,7 @@ from silicore_dashboard.llm.orchestrator import (
     AgentEvent,
     AgentPlan,
     AgentText,
+    AgentToolResults,
     RunOutcome,
 )
 from silicore_dashboard.llm.provider import LlmProvider, LlmSession, ProviderError, ProviderStatus
@@ -235,6 +236,7 @@ class Transcript:
     answers: list[str] = field(default_factory=list)
     tool_calls: list[list[str]] = field(default_factory=list)
     tool_arguments: list[list[JsonObject]] = field(default_factory=list)
+    tool_results: list[list[JsonObject]] = field(default_factory=list)
     outcomes: list[RunOutcome] = field(default_factory=list)
     sessions: list[str] = field(default_factory=list)
     decisions: list[ApprovalDecision] = field(default_factory=list)
@@ -463,6 +465,7 @@ class Bench:
         texts: list[str] = []
         tools: list[str] = []
         arguments: list[JsonObject] = []
+        results: list[JsonObject] = []
 
         def sink(event: AgentEvent) -> None:
             if isinstance(event, AgentText):
@@ -470,8 +473,17 @@ class Bench:
             elif isinstance(event, AgentPlan):
                 tools.extend(step.call.name for step in event.plan.steps)
                 arguments.extend(
-                    {"name": step.call.name, "arguments": dict(step.call.arguments)}
+                    {
+                        "call_id": step.call.call_id,
+                        "name": step.call.name,
+                        "arguments": dict(step.call.arguments),
+                    }
                     for step in event.plan.steps
+                )
+            elif isinstance(event, AgentToolResults):
+                results.extend(
+                    {"call_id": result.call_id, "is_error": result.is_error}
+                    for result in event.results
                 )
 
         def opened(session: OpenedSession) -> None:
@@ -506,11 +518,13 @@ class Bench:
                         texts.clear()
                         tools.clear()
                         arguments.clear()
+                        results.clear()
                         outcome = await controller.submit(step, on_session=opened)
                         transcript.outcomes.append(outcome)
                         transcript.answers.append("".join(texts))
                         transcript.tool_calls.append(list(tools))
                         transcript.tool_arguments.append(list(arguments))
+                        transcript.tool_results.append(list(results))
                     else:
                         await step(controller, transcript)
                 completed = all(outcome.reason == "completed" for outcome in transcript.outcomes)
@@ -601,6 +615,7 @@ def write_transcripts(directory: Path, results: Sequence[RunResult]) -> None:
             "answers": result.transcript.answers,
             "tool_calls": result.transcript.tool_calls,
             "tool_arguments": result.transcript.tool_arguments,
+            "tool_results": result.transcript.tool_results,
             "outcomes": [outcome.reason for outcome in result.transcript.outcomes],
             "decisions": [
                 {"approved": d.approved, "reason": d.reason, "tool": d.tool}
@@ -619,6 +634,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--openai-url", required=True, help="OpenAI-compatible base URL")
     parser.add_argument("--openai-model", required=True, help="Model served by the endpoint")
     parser.add_argument("--openai-timeout", type=float, default=600.0, metavar="SECONDS")
+    parser.add_argument(
+        "--turn-timeout",
+        type=float,
+        default=AgentBudget().turn_timeout,
+        metavar="SECONDS",
+        help="Maximum duration of each streamed model turn",
+    )
     parser.add_argument("--openai-key-env", metavar="NAME", help="Variable holding the API key")
     parser.add_argument("--knowledge-url", help="pyGdbKnowledge API base URL")
     parser.add_argument("--knowledge-rd-token", type=Path, metavar="FILE")
@@ -668,6 +690,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 async def _campaign(arguments: argparse.Namespace, scenarios: list[Scenario]) -> int:
+    budget = AgentBudget(turn_timeout=arguments.turn_timeout)
     key = None
     if arguments.openai_key_env is not None:
         key = os.environ.get(arguments.openai_key_env, "").strip() or None
@@ -710,6 +733,7 @@ async def _campaign(arguments: argparse.Namespace, scenarios: list[Scenario]) ->
             knowledge=knowledge,
             skills_directory=arguments.skills_dir,
             readable=arguments.readable,
+            budget=budget,
             setup=DEFAULT_SETUP if arguments.setup is None else arguments.setup,
             prepare=DEFAULT_PREPARE if arguments.prepare is None else arguments.prepare,
             progress=print,
@@ -721,6 +745,7 @@ async def _campaign(arguments: argparse.Namespace, scenarios: list[Scenario]) ->
             sampling_seed=arguments.sampling_seed,
             nonce_chars=len(NONCE_FORMAT.format(uuid4().hex)),
             skills_enabled=arguments.skills_dir is not None,
+            turn_timeout=budget.turn_timeout,
         )
         print(f"seed {seed}")
         started = time.monotonic()
