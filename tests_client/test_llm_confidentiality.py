@@ -117,6 +117,29 @@ def test_instructions_embed_the_audit_context_as_data_only_when_given() -> None:
     assert json.loads(payload) == {"schema_version": 1, "project": {"rtos": "caméléon"}}
 
 
+def test_instructions_preserve_audit_but_put_capture_time_last() -> None:
+    fact = ContextFact("test", "configuration")
+    context = TargetContext(
+        "ctx-1", fact, fact, fact, fact, fact, fact, MemoryMapContext((), "gdb"), fact
+    )
+    audit = {
+        "schema_version": 1,
+        "captured_at": "2026-01-01T00:00:00Z",
+        "project": {"name": "demo", "captured_at": "project timestamp"},
+        "execution": {"state": "halted"},
+    }
+    newer = {**audit, "captured_at": "2026-01-01T00:00:01Z"}
+
+    before = agent_instructions(context, audit)
+    after = agent_instructions(context, newer)
+    assert before.rsplit('"captured_at": ', 1)[0] == after.rsplit('"captured_at": ', 1)[0]
+    assert json.loads(before.rsplit("\n", 1)[1]) == audit
+    assert json.loads(after.rsplit("\n", 1)[1]) == newer
+    assert list(audit)[1] == "captured_at"
+    changed = {**audit, "execution": {"state": "running"}}
+    assert '"state": "running"' in agent_instructions(context, changed)
+
+
 def test_context_masks_descriptions_but_keeps_identity_and_addresses() -> None:
     leak = ContextFact("secret=boardkey", "file:pwd=x")
     missing = ContextFact(None, "probe", "auth_token=y")

@@ -127,6 +127,12 @@ Memory regions keep their optional `name` and `protection` metadata.
 
 `silicore_dashboard.audit` complements the policy-bound target snapshot with what an
 auditor, or an LLM backend assisting one, needs to know about the analysis.
+
+The audit capture time remains part of the fresh context sent to the model. It
+is serialized after the other audit fields to improve prompt-prefix reuse by
+providers that support it. Changes to target or audit data can still invalidate
+the prefix; caching and any latency improvement depend on the provider.
+
 `AuditContextManager` keeps the project loaded by the dashboard
 [`project` command](rtos.md#projects-on-a-remote-client), which only the
 client knows, and `refresh(client)` gathers the rest concurrently from
