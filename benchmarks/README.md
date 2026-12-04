@@ -153,10 +153,15 @@ python benchmarks/harness.py ws://silicore-farm:1235 ... \
 | `S06` | Inspect every `RCC` register. | The SVD register names and every non-zero value. |
 | `S08` | Explain SAU and IDAU from the documentation. | `knowledge_search` called; both terms answered. |
 | `S09` | Five independent reads (flash, `RCC_CR`, `GPIOA_MODER`). | Every value. |
-| `S10` | Five dependent reads, each address derived from the previous word. | The last value. |
+| `S10` | Five dependent reads, each address derived from the previous word. | Five successful reads at the expected addresses and all five values in order. |
 | `S11` | Four-turn continuation from the vector table. | The value of each turn. |
 | `S12` | Explicit compaction, then resume of the compacted session. | The recalled value, without `memory_read`. |
 | `S13` | First eight bytes of flash. | Initial stack pointer and reset vector. |
+
+These oracles are limited checks, not a verification of every claim in the
+answer. In particular, finding the requested values does not prove that they
+are associated with the right locations or that additional interpretations
+are correct. Review transcripts for contradictions and unsupported claims.
 
 The scenarios approve reads of the flash and of both `RCC` and `GPIOA`
 aliases; `S08` needs a knowledge service. Prompts give addresses in
@@ -218,8 +223,9 @@ Sampling is deterministic by default (`--temperature 0`, `--sampling-seed 0`).
 The harness approves a tool plan only when every step is read-only:
 
 * steps whose effects are all `observe`;
-* `memory_read` steps whose only other effect is `read_memory` and whose
-  address range lies inside a `--readable` or scenario range.
+* `memory_read` and prepared `svd_read_register` steps whose only effect is
+  `read_memory` and whose nonempty address range lies entirely inside a
+  `--readable` or scenario range.
 
 Any other plan, including opaque commands (`toolkit_command`,
 `gdb_command`) and every write, is denied with the denied effect as reason.

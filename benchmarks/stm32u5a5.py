@@ -20,7 +20,9 @@ import re
 
 from harness import AddressRange, OracleError, Scenario, Transcript, mi_field
 from silicore_dashboard.llm.context import RpcRequester
+from silicore_dashboard.llm.contracts import ToolCall
 from silicore_dashboard.llm.controller import AgentController
+from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
 
 FLASH = 0x08000000
 RCC = 0x46020C00
@@ -106,11 +108,43 @@ async def _independent(client: RpcRequester, transcript: Transcript) -> bool:
 
 
 async def _dependent(client: RpcRequester, transcript: Transcript) -> bool:
-    address, word = FLASH, 0
+    if not transcript.answers or not transcript.tool_arguments or not transcript.tool_results:
+        return False
+    succeeded = {
+        result.get("call_id")
+        for result in transcript.tool_results[0]
+        if result.get("is_error") is False and isinstance(result.get("call_id"), str)
+    }
+    catalogue = ToolCatalogue()
+    reads = []
+    for call in transcript.tool_arguments[0]:
+        call_id, arguments = call.get("call_id"), call.get("arguments")
+        if (
+            call.get("name") != "memory_read"
+            or not isinstance(call_id, str)
+            or call_id not in succeeded
+            or not isinstance(arguments, dict)
+        ):
+            continue
+        try:
+            prepared = catalogue.prepare(ToolCall(call_id, "memory_read", arguments)).tool_call()
+        except ToolValidationError:
+            continue
+        reads.append((prepared.arguments["address"], prepared.arguments["length"]))
+    remaining_reads = iter(reads)
+    address = FLASH
+    words = []
     for _ in range(5):
+        if not any(read == (address, 4) for read in remaining_reads):
+            return False
         word = await _word(client, address)
+        words.append(word)
         address = FLASH + (word & 0xFC)
-    return _answered(transcript, 0, word)
+    answer_values = (
+        int((prefixed or bare).replace("_", ""), 16)
+        for prefixed, bare in _HEX.findall(transcript.answers[0])
+    )
+    return all(any(value == word for value in answer_values) for word in words)
 
 
 async def _continuation(client: RpcRequester, transcript: Transcript) -> bool:

@@ -162,6 +162,41 @@ _READ = (ActionEffect.READ_MEMORY,)
             ApprovalDecision(False, "read_outside", "memory_read"),
         ),
         (
+            (("svd_read_register", {"address": 0x08000000, "length": 4}, _READ),),
+            ApprovalDecision(True, "allowed"),
+        ),
+        (
+            (("svd_read_register", {"address": 0x083FFFFC, "length": 4}, _READ),),
+            ApprovalDecision(True, "allowed"),
+        ),
+        (
+            (("svd_read_register", {"address": 0x083FFFFE, "length": 4}, _READ),),
+            ApprovalDecision(False, "read_outside", "svd_read_register"),
+        ),
+        (
+            (("svd_read_register", {"address": 0x40021000, "length": 4}, _READ),),
+            ApprovalDecision(False, "read_outside", "svd_read_register"),
+        ),
+        (
+            (("svd_read_register", {"address": 0x08000000, "length": 0}, _READ),),
+            ApprovalDecision(False, "read_outside", "svd_read_register"),
+        ),
+        (
+            (("memory_read", {"address": 0x08000000, "length": -1}, _READ),),
+            ApprovalDecision(False, "read_outside", "memory_read"),
+        ),
+        (
+            (("memory_read", {"address": 0x08000000, "length": True}, _READ),),
+            ApprovalDecision(False, "read_outside", "memory_read"),
+        ),
+        (
+            (
+                ("memory_read", {"address": 0x08000000, "length": 4}, _READ),
+                ("svd_read_register", {"address": 0x40021000, "length": 4}, _READ),
+            ),
+            ApprovalDecision(False, "read_outside", "svd_read_register"),
+        ),
+        (
             (("toolkit_command", {"command": "x"}, (ActionEffect.UNKNOWN,)),),
             ApprovalDecision(False, "unknown", "toolkit_command"),
         ),

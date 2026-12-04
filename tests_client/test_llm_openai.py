@@ -141,6 +141,36 @@ def test_openai_compact_catalogue_routes_grouped_calls() -> None:
     asyncio.run(exercise())
 
 
+def test_openai_empty_final_response_after_tool_results_is_not_success() -> None:
+    async def exercise() -> None:
+        script = _Script(
+            _sse(
+                _fragment(0, "call-1", "target_observe", json.dumps({"operation": "status"})),
+                _finish("tool_calls"),
+            ),
+            _sse(_finish("stop")),
+        )
+        backend = _provider(script)
+        responses = {"target.context": asdict(_context()), "target.status": {"state": "stopped"}}
+        async with FakeRpcServer(responses) as target:
+            client = JsonRpcClient(target.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(backend), client, approver=None, sink=lambda event: None
+            )
+            try:
+                outcome = await controller.submit("Inspect target status")
+                assert outcome.reason == "provider_error"
+                assert "no final answer" in outcome.message
+                assert target.methods.count("target.status") == 1
+                assert len(script.bodies) == 2
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize(
     "options",
     [

@@ -326,7 +326,9 @@ _COMPOSITE_TOOLS = (
     ),
     _Tool(
         "inspect_peripheral",
-        "Inspect bounded SVD metadata and optionally read selected registers.",
+        "Inspect bounded SVD metadata and optionally read selected registers. "
+        "Register results include hexadecimal values in both byte orders; "
+        "use the known byte order, never assume it.",
         "local.composite.peripheral",
         parameters=(
             _Parameter("peripheral", "string", "Exact peripheral name.", max_length=128),

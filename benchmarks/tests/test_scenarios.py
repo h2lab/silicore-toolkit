@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from harness import OracleError, Scenario, Transcript, load_scenarios
+from silicore_dashboard.llm.contracts import JsonObject
 import stm32u5a5
 from stm32u5a5 import FLASH, GPIOA, RCC, hex_values
 
@@ -72,7 +73,12 @@ _CASES = [
         [["memory_read"] * 5],
         (None, ["20001818, 0x08000FF9, 0x35, 0xABFFFFFF"]),
     ),
-    ("S10", ["final value 0x2000_1818"], [["memory_read"] * 5], (None, ["final value 0x0"])),
+    (
+        "S10",
+        ["0x20001818, 0x0, 0x20001818, 0x0, 0x20001818"],
+        [["memory_read"] * 5],
+        (None, ["final value 0x2000_1818"]),
+    ),
     (
         "S11",
         ["SP 0x20001818", "0x08000FF9", "0x4770BF00", "offset 0xFF8"],
@@ -95,6 +101,20 @@ async def _oracle(scenario: Scenario, target: Target, transcript: Transcript) ->
 
 def _judge(scenario: Scenario, answers: list[str], tool_calls: list[list[str]]) -> bool:
     transcript = Transcript(answers=answers, tool_calls=tool_calls)
+    if scenario.scenario_id == "S10":
+        transcript.tool_arguments = [
+            [
+                {
+                    "call_id": str(index),
+                    "name": "memory_read",
+                    "arguments": {"address": address, "length": 4},
+                }
+                for index, address in enumerate((FLASH, FLASH + 0x18, FLASH, FLASH + 0x18, FLASH))
+            ]
+        ]
+        transcript.tool_results = [
+            [{"call_id": str(index), "is_error": False} for index in range(5)]
+        ]
     return asyncio.run(_oracle(scenario, Target(), transcript))
 
 
@@ -118,6 +138,35 @@ def test_oracles_accept_correct_answers_and_reject_wrong_ones(
 
 def test_oracles_need_the_answer_of_every_prompt() -> None:
     assert not _judge(_SCENARIOS["S11"], ["SP 0x20001818"], [["memory_read"]])
+
+
+@pytest.mark.parametrize("defect", ["missing_read", "wrong_address", "failed_read", "missing_word"])
+def test_dependent_oracle_requires_each_read_and_each_word(defect: str) -> None:
+    addresses = (FLASH, FLASH + 0x18, FLASH, FLASH + 0x18, FLASH)
+    calls: list[JsonObject] = [
+        {
+            "call_id": str(index),
+            "name": "memory_read",
+            "arguments": {"address": address, "length": 4},
+        }
+        for index, address in enumerate(addresses)
+    ]
+    results: list[JsonObject] = [{"call_id": str(index), "is_error": False} for index in range(5)]
+    answer = "0x20001818, 0x0, 0x20001818, 0x0, 0x20001818"
+    if defect == "missing_read":
+        calls.pop()
+    elif defect == "wrong_address":
+        calls[1] = {
+            "call_id": "1",
+            "name": "memory_read",
+            "arguments": {"address": FLASH + 0x1C, "length": 4},
+        }
+    elif defect == "failed_read":
+        results[1]["is_error"] = True
+    else:
+        answer = "0x20001818"
+    transcript = Transcript(answers=[answer], tool_arguments=[calls], tool_results=[results])
+    assert not asyncio.run(_oracle(_SCENARIOS["S10"], Target(), transcript))
 
 
 def test_peripheral_oracle_requires_the_peripheral_in_the_svd() -> None:

@@ -20,6 +20,7 @@ from silicore_dashboard.llm.approval import (
 from silicore_dashboard.llm.contracts import ToolCall
 from silicore_dashboard.llm.contracts import PolicyOutcome
 from silicore_dashboard.llm.confidentiality import Redactor
+from silicore_dashboard.llm.composites.peripheral import validate_read_response
 from silicore_dashboard.llm.gateway import (
     GatewayCancelledError,
     GatewayError,
@@ -142,10 +143,198 @@ def test_peripheral_approval_contains_exact_reads_after_metadata_preparation() -
             "svd_inspect",
             "svd_read_register",
         ]
-        assert operations[1]["observation"]["result"]["fields"][0]["big_endian"] == 8
+        read = operations[1]["observation"]["result"]
+        assert read["address"] == 0x48000004
+        assert read["address_hex"] == "0x48000004"
+        assert read["peripheral_base_address_hex"] == "0x48000000"
+        assert read["little_endian"] == 0x78563412
+        assert read["big_endian"] == 0x12345678
+        assert read["little_endian_hex"] == "0x78563412"
+        assert read["big_endian_hex"] == "0x12345678"
+        assert read["fields"][0]["big_endian"] == 8
         assert len([r for r in requester.requests if r[0] == "svd.read_register"]) == 1
 
     asyncio.run(exercise())
+
+
+def test_peripheral_exposes_matching_read_enumerations_in_both_byte_orders() -> None:
+    async def exercise() -> None:
+        metadata = _svd_metadata()
+        metadata["registers"][0]["fields"][0]["enumerated_values"] = [
+            {"name": "OUTPUT", "description": "Output mode", "value": 2},
+            {"name": "INPUT", "description": "Input mode", "value": 8},
+        ]
+        encoded = json.dumps(
+            {key: value for key, value in metadata.items() if key != "fingerprint"},
+            sort_keys=True,
+            ensure_ascii=True,
+        ).encode("ascii")
+        metadata["fingerprint"] = hashlib.sha256(encoded).hexdigest()
+        requester = _SvdRequester(metadata)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        (result,) = await ToolGateway(requester, ProtectionPolicy(), approver=approve).execute(
+            _plan(_peripheral(registers=["CR"], include_values=True)), _context()
+        )
+        assert not result.is_error
+        read = json.loads(result.content)["result"]["operations"][1]["observation"]["result"]
+        assert read["fields"][0]["little_endian_enumeration"] == {
+            "name": "OUTPUT",
+            "description": "Output mode",
+        }
+        assert read["fields"][0]["big_endian_enumeration"] == {
+            "name": "INPUT",
+            "description": "Input mode",
+        }
+
+    asyncio.run(exercise())
+
+
+def test_svd_unmatched_enumeration_is_null() -> None:
+    metadata = _svd_metadata()
+    metadata["registers"][0]["fields"][0]["enumerated_values"] = [
+        {"name": "OUTPUT", "description": "Output mode", "value": 2}
+    ]
+    response = {
+        "address": 0x48000004,
+        "length": 4,
+        "bytes": "12345678",
+        "little_endian": 0x78563412,
+        "big_endian": 0x12345678,
+        "fields": [{"name": "MODE", "little_endian": 2, "big_endian": 8}],
+    }
+    call = ToolCall(
+        "read", "svd_read_register", {"address": 0x48000004, "length": 4, "register": "CR"}
+    )
+    fields = validate_read_response(response, call, metadata)["fields"]
+    assert fields[0]["little_endian_enumeration"]["name"] == "OUTPUT"  # type: ignore[index]
+    assert fields[0]["big_endian_enumeration"] is None  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [{"name": "BAD", "description": "", "value": True}],
+        [{"name": "BAD", "description": "", "value": 16}],
+        [
+            {"name": "A", "description": "", "value": 1},
+            {"name": "B", "description": "", "value": 1},
+        ],
+    ],
+)
+def test_peripheral_rejects_malformed_enumerations_before_read(
+    values: list[dict[str, Any]],
+) -> None:
+    async def exercise() -> None:
+        metadata = _svd_metadata()
+        metadata["registers"][0]["fields"][0]["enumerated_values"] = values
+        encoded = json.dumps(
+            {key: value for key, value in metadata.items() if key != "fingerprint"},
+            sort_keys=True,
+            ensure_ascii=True,
+        ).encode("ascii")
+        metadata["fingerprint"] = hashlib.sha256(encoded).hexdigest()
+        requester = _SvdRequester(metadata)
+        with pytest.raises(GatewayError, match="SVD preparation failed"):
+            await ToolGateway(requester, ProtectionPolicy()).execute(
+                _plan(_peripheral(registers=["CR"], include_values=True)), _context()
+            )
+        assert not any(method == "svd.read_register" for method, _, _ in requester.requests)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("raw", "little", "big", "little_hex", "big_hex"),
+    [
+        ("01", 1, 1, "0x01", "0x01"),
+        (
+            "0100000000000080",
+            0x8000000000000001,
+            0x0100000000000080,
+            "0x8000000000000001",
+            "0x0100000000000080",
+        ),
+    ],
+)
+def test_svd_hex_values_preserve_register_width(
+    raw: str, little: int, big: int, little_hex: str, big_hex: str
+) -> None:
+    length = len(raw) // 2
+    response = {
+        "address": 0x48000004,
+        "length": length,
+        "bytes": raw,
+        "little_endian": little,
+        "big_endian": big,
+        "fields": [{"name": "MODE", "little_endian": little & 15, "big_endian": big & 15}],
+    }
+    call = ToolCall(
+        "read", "svd_read_register", {"address": 0x48000004, "length": length, "register": "CR"}
+    )
+    result = validate_read_response(response, call, _svd_metadata(size=length * 8))
+    assert result["little_endian_hex"] == little_hex
+    assert result["big_endian_hex"] == big_hex
+    assert "little_endian_hex" not in response
+
+
+def test_svd_single_bit_summary_uses_both_byte_orders_without_interpreting_fields() -> None:
+    metadata = _svd_metadata()
+    metadata["registers"][0]["fields"] = [
+        {"name": "ENABLE", "bit_offset": 0, "bit_width": 1},
+        {"name": "READY", "bit_offset": 24, "bit_width": 1},
+        {"name": "MODE", "bit_offset": 4, "bit_width": 2},
+    ]
+    response = {
+        "address": 0x48000004,
+        "length": 4,
+        "bytes": "01000000",
+        "little_endian": 1,
+        "big_endian": 0x01000000,
+        "fields": [
+            {"name": "ENABLE", "little_endian": 1, "big_endian": 0},
+            {"name": "READY", "little_endian": 0, "big_endian": 1},
+            {"name": "MODE", "little_endian": 0, "big_endian": 0},
+        ],
+    }
+    call = ToolCall(
+        "read", "svd_read_register", {"address": 0x48000004, "length": 4, "register": "CR"}
+    )
+    result = validate_read_response(response, call, metadata)
+    assert result["single_bit_fields"] == {
+        "little_endian": {"set": ["ENABLE"], "clear": ["READY"]},
+        "big_endian": {"set": ["READY"], "clear": ["ENABLE"]},
+    }
+
+
+@pytest.mark.parametrize("reason", ["fields_not_requested", "oversized"])
+def test_svd_single_bit_summary_reports_unavailability(reason: str) -> None:
+    metadata = _svd_metadata()
+    fields = metadata["registers"][0]["fields"]
+    if reason == "fields_not_requested":
+        metadata["fields_included"] = False
+        fields.clear()
+        values: list[dict[str, Any]] = []
+        message = "SVD field metadata was not requested"
+    else:
+        fields[:] = [{"name": "x" * 3000, "bit_offset": 0, "bit_width": 1}]
+        values = [{"name": "x" * 3000, "little_endian": 1, "big_endian": 0}]
+        message = "single-bit field summary exceeds the size limit"
+    response = {
+        "address": 0x48000004,
+        "length": 4,
+        "bytes": "01000000",
+        "little_endian": 1,
+        "big_endian": 0x01000000,
+        "fields": values,
+    }
+    call = ToolCall(
+        "read", "svd_read_register", {"address": 0x48000004, "length": 4, "register": "CR"}
+    )
+    result = validate_read_response(response, call, metadata)
+    assert result["single_bit_fields"] == {"unavailable_reason": message}
 
 
 @pytest.mark.parametrize("reason", ["denied-range", "denied-tool", "rejected", "invalid-access"])

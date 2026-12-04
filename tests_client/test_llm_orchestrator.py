@@ -229,6 +229,31 @@ def test_text_turn_streams_to_sink_and_journal(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("final_turn", [(TurnFinished(),), (TextDelta("  \n"), TurnFinished())])
+def test_empty_final_answer_after_tool_results_is_not_success(final_turn: tuple[Step, ...]) -> None:
+    async def exercise() -> None:
+        session = FakeSession(_tools(_status(), text="Checking the target."), final_turn)
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "provider_error"
+        assert "no final answer" in outcome.message
+        assert outcome.tool_calls == 1
+        assert harness.client.calls.count("target.status") == 1
+        assert len(session.inputs) == 2
+        assert not harness.agent.requires_new_session
+
+    asyncio.run(exercise())
+
+
+def test_empty_initial_answer_is_not_success() -> None:
+    async def exercise() -> None:
+        outcome = await Harness(FakeSession((TurnFinished(),))).agent.submit("Inspect the target")
+        assert outcome.reason == "provider_error"
+        assert "no final answer" in outcome.message
+
+    asyncio.run(exercise())
+
+
 def test_scripted_provider_metadata_round_trips_over_real_rpc() -> None:
     """Allowed metadata executes without approval; results return to the provider."""
 
@@ -439,6 +464,18 @@ def test_round_budget_requests_final_answer_without_tools() -> None:
         assert harness.client.calls.count("target.status") == 1
         assert "budget exhausted" in _errors(session.inputs[2])[0]["error"]
         assert not harness.agent.requires_new_session
+
+    asyncio.run(exercise())
+
+
+def test_empty_answer_after_budget_exhaustion_preserves_budget_reason() -> None:
+    async def exercise() -> None:
+        session = FakeSession(_tools(_status("a")), _tools(_status("b")), (TurnFinished(),))
+        harness = Harness(session, budget=AgentBudget(max_tool_rounds=1))
+        outcome = await harness.agent.submit("Go")
+        assert outcome.reason == "budget_exhausted"
+        assert "no final answer" in outcome.message
+        assert harness.client.calls.count("target.status") == 1
 
     asyncio.run(exercise())
 

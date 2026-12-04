@@ -374,9 +374,24 @@ command; changed metadata stops the read. This does not lock other clients or
 prove that hardware state is unchanged.
 
 Results retain the original call ID, report completed operations and errors,
-and include raw bytes and decoded values in **both** byte orders. The user
+and include raw bytes and decoded values in **both** byte orders, with
+hexadecimal register values and addresses alongside the numeric values. The user
 must establish the actual byte order independently. MMIO reads may clear status
 bits, consume FIFO data, or have other effects even when the SVD says readable.
+When fields are included, the result also groups single-bit field names by
+their set or clear value in each byte order; this does not interpret what those
+values mean. The group is explicitly unavailable if it exceeds its size bound.
+
+When available, field metadata includes exact SVD enumeration values applicable
+to reads. The result associates a matching name and description with each
+decoded byte order; no match is reported as null. Write-only enumerations are
+not used for reads. Derived definitions, default values, wildcard patterns,
+ambiguous or oversized enumerations are reported as unavailable rather than
+guessed. These interpretations depend on the loaded SVD and its correctness.
+Enumeration metadata is part of the checked fingerprint and counts toward the
+metadata size limit. The current dashboard also accepts older servers that do
+not supply enumerations. Older dashboards with strict metadata validation must
+be updated alongside the server when the selected fields contain enumerations.
 
 For `target_inspect` with `operation: "core"`, the gateway expands the call into
 `target_core` and, by default, `register_names`. Set `include_register_names`
@@ -823,7 +838,10 @@ callback and store stay local. For each request the orchestrator:
    an observation, or a JSON error with `"executed": false` when the call was
    blocked, rejected, invalid, over budget or skipped after a failed operation.
    The model can then adapt its approach rather than retrying blindly.
-6. Repeats until the provider completes the turn without calls.
+6. Repeats until the provider completes the turn without calls. A final turn
+   containing no answer, or only whitespace, is reported as `provider_error`;
+   earlier streamed text and completed tool calls remain visible. The
+   orchestrator does not automatically retry target operations.
 
 When the gateway blocks for a context reason (changed or unverifiable) and
 `context_client` is supplied, the orchestrator reads `target.context` again.
@@ -844,7 +862,8 @@ and used for subsequent plans; it never inherits earlier approvals.
 | `turn_timeout` | 300 s | The provider turn is cancelled (`timeout`). |
 
 Approval waits are bounded by the gateway's `approval_timeout`, not by
-`turn_timeout`.
+`turn_timeout`. An empty final turn after the tool budget is exhausted keeps
+the `budget_exhausted` outcome and explicitly reports the missing answer.
 
 ### Outcomes, cancellation and journal
 

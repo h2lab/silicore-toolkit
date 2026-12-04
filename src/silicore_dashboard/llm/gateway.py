@@ -999,7 +999,7 @@ class ToolGateway:
                                 metadata = candidate
                                 break
                         try:
-                            validate_read_response(response, call.tool_call(), metadata)
+                            response = validate_read_response(response, call.tool_call(), metadata)
                         except ValueError as error:
                             results.append(
                                 _failure(call.call_id, f"SVD register read failed: {error}")
