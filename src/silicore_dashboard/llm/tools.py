@@ -318,7 +318,7 @@ _SOURCE_TOOLS = (
     _Tool(
         "read",
         "Read UTF-8 source with line numbers. Use project-relative or authorized alias/path "
-        "as specified by audit source_access.",
+        "as specified by audit project source_layout.",
         "local.source.read",
         parameters=(
             _Parameter("path", "string", "Project-relative file path.", max_length=1024),

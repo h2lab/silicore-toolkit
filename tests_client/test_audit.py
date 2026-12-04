@@ -4,7 +4,7 @@
 """The audit context aggregates the loaded project and pyGdbServer session state."""
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 from typing import Any
@@ -28,8 +28,9 @@ from silicore_dashboard.llm.controller import AgentSettings
 from silicore_dashboard.llm.provider import TextDelta, TurnFinished
 from silicore_dashboard.llm.scripted import ScriptedProvider
 from silicore_dashboard.project import LoadedProject, ProjectArtifact
+from silicore_dashboard.project_sources import SourceRoot, SourceWorkspace
 from silicore_dashboard.rpc import RpcError
-from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY
+from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, ProjectComponent
 
 NOW = "2026-01-01T00:00:00+00:00"
 PROJECT = b"""
@@ -192,6 +193,63 @@ def test_svd_summary_is_bounded() -> None:
     assert isinstance(svd["peripherals"], list)
     assert len(svd["peripherals"]) == MAX_SVD_PERIPHERALS
     assert svd["peripherals"][0] == {"name": "P0", "base_address": 0, "registers": 0}
+
+
+def test_agent_project_summary_omits_large_details_without_changing_audit(tmp_path: Path) -> None:
+    manager = AuditContextManager(clock=lambda: NOW)
+    project = manager.set_project(_loaded(tmp_path))
+    components = tuple(
+        ProjectComponent(
+            name=f"component-{index}",
+            kind="application",
+            sources=f"source/{index}" if index < 2 else None,
+            executables=(f"bin/{index}.elf",),
+        )
+        for index in range(100)
+    )
+    project = replace(
+        project,
+        description=replace(project.description, components=components),
+        artifacts=tuple(
+            ProjectArtifact(f"bin/{index}.elf", 1024, "ab" * 32) for index in range(75)
+        ),
+    )
+    audit = replace(_refresh(manager, _responses()), project=project)
+    full = audit.to_json()
+    compact = audit.to_agent_json()
+
+    assert compact["project"] == {
+        "rtos": "camelot",
+        "name": "demo",
+        "version": "v1",
+        "components_with_local_sources": 2,
+        "declared_executables": 100,
+        "transferred_declared_executables": 75,
+        "source_layout": "project",
+    }
+    assert len(json.dumps(compact["project"])) < len(json.dumps(full["project"])) // 20
+    assert audit.to_json() == full
+    assert len(full["project"]["components"]) == 100
+    assert len(full["project"]["artifacts"]) == 75
+
+
+def test_agent_project_summary_preserves_unknown_identity_and_workspace_layout(
+    tmp_path: Path,
+) -> None:
+    manager = AuditContextManager(clock=lambda: NOW)
+    project = manager.set_project(_loaded(tmp_path))
+    workspace = SourceWorkspace(tmp_path, 1, 2, (SourceRoot("application", "src", 1, 3),), ())
+    project = replace(
+        project,
+        description=replace(project.description, name=None, version=None),
+        source_workspace=workspace,
+    )
+
+    summary = replace(_refresh(manager, _responses()), project=project).to_agent_json()["project"]
+
+    assert summary["name"] is None and summary["version"] is None
+    assert summary["source_layout"] == "workspace"
+    assert "source_access" not in summary
 
 
 def test_project_can_be_replaced_and_cleared(tmp_path: Path) -> None:

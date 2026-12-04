@@ -952,7 +952,9 @@ def test_copilot_project_tools_use_gateway_and_mask_results(
                 assert approvals == []
                 assert not any(method.startswith("local.source") for method in server.methods)
                 create = runtime.params("session.create")[0]
-                assert str(tmp_path) in create["systemMessage"]["content"]
+                assert str(tmp_path) not in create["systemMessage"]["content"]
+                layout = "workspace" if workspace_mode else "project"
+                assert f'"source_layout": "{layout}"' in create["systemMessage"]["content"]
                 tools = create["tools"]
                 assert len(tools) == len(ToolCatalogue().definitions(include_sources=True))
                 assert create["availableTools"] == [tool["name"] for tool in tools]

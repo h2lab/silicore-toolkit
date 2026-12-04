@@ -187,10 +187,18 @@ context and, with `FILE`, writes its JSON document to that local file.
 
 When the agent is enabled, each new conversation receives a fresh audit
 context, [masked](#masking-before-disclosure) like the target snapshot, as
-data, not instructions. Its SVD section contains device, peripheral count and
-truncation status, but omits the peripheral inventory. The full audit used for
-display and export remains unchanged; the agent can request a peripheral through
-`svd_peripherals`. Copilot and OpenAI-compatible providers include the context in
+data, not instructions. Its project section contains the declared name, version,
+RTOS, counts of components with local source trees and declared and transferred
+executables, and the source path layout. It omits component details, file paths,
+sizes and digests; these remain in the full local audit. Counts do not establish
+which firmware is running or whether local sources match it. Source access is
+available only when source tools are offered, regardless of the path layout.
+The agent has no tool to retrieve the omitted audit project details directly;
+an auditor can inspect them in the local audit.
+Its SVD section contains device, peripheral count and truncation status, but
+omits the peripheral inventory. The full audit used for display and export
+remains unchanged; the agent can request a peripheral through `svd_peripherals`.
+Copilot and OpenAI-compatible providers include the context in
 their system instructions; OpenCode includes it in each generation prompt.
 It is counted in the context
 usage but not journaled in the store. After loading another project during a
@@ -1241,8 +1249,10 @@ to list aliases, then select an alias for each operation:
 `read path="application/src/main.c"`, `grep path="zephyr/kernel", pattern="z_pend"`
 or `glob path="module-hal_stm32", pattern="**/*.h"`. Root listing is bounded to
 100 aliases, does not scan every root, and cannot be used for `grep` at `.`.
+If truncated, use narrower alias patterns to enumerate the remaining roots.
 The full alias list, workspace-relative directories and discovery metadata
-hashes are in audit `project.source_access`. Directory identities are pinned
+hashes are in the local audit `project.source_access`, not the agent summary.
+Directory identities are pinned
 at project load; replacing a source root or workspace requires a project reload.
 Local revisions and source content are not verified against the analyzed ELF.
 
