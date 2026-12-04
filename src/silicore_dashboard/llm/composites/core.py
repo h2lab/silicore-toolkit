@@ -9,6 +9,7 @@ from uuid import NAMESPACE_OID, uuid5
 
 from ..contracts import ActionPlan, PlannedAction, ToolCall, ToolResult
 from ..tools import ToolCatalogue
+from .fault import fault_children
 
 
 def bound_disclosed_core_result(result: ToolResult, limit: int) -> ToolResult:
@@ -109,14 +110,14 @@ class CompositePlan:
         return tuple(output)
 
 
-def expand_core_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> CompositePlan | None:
-    """Validate all calls and expand core inspection before policy and approval."""
+def expand_composite_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> CompositePlan | None:
+    """Validate all calls and expand core and fault inspection before policy and approval."""
     if not any(
-        step.call.name == "inspect_core"
+        step.call.name in ("inspect_core", "inspect_fault")
         or (
             step.call.name == "target_inspect"
             and isinstance(step.call.arguments, dict)
-            and step.call.arguments.get("operation") == "core"
+            and step.call.arguments.get("operation") in ("core", "fault")
         )
         for step in plan.steps
     ):
@@ -126,6 +127,21 @@ def expand_core_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> CompositePla
     expanded: list[PlannedAction] = []
     groups: list[CompositeGroup] = []
     for step, prepared in zip(plan.steps, calls):
+        if prepared.name == "inspect_fault":
+            fault = fault_children(plan, prepared, used)
+            ranges = prepared.tool_call().arguments["ranges"]
+            assert isinstance(ranges, list)
+            range_index = 0
+            for child in fault:
+                purpose = step.purpose
+                if child.name == "memory_read":
+                    item = ranges[range_index]
+                    assert isinstance(item, dict)
+                    purpose = f"{purpose} (fault {item['role']} capture)"
+                    range_index += 1
+                expanded.append(PlannedAction(child, purpose))
+            groups.append(CompositeGroup(step.call.call_id, fault))
+            continue
         if prepared.name != "inspect_core":
             expanded.append(step)
             continue

@@ -6,7 +6,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from .composites.core import expand_core_plan
+from .composites.core import expand_composite_plan
 from .contracts import (
     ActionEffect,
     ActionPlan,
@@ -126,13 +126,26 @@ class ProtectionPolicy:
 
     def assess(self, plan: ActionPlan, context: TargetContext) -> PlanAssessment:
         """Explain each action from local tool data, independently of model effect claims."""
+        denied_composites = tuple(
+            step.call
+            for step in plan.steps
+            if step.call.name == "inspect_fault" and "inspect_fault" in self._denied_tools
+        )
         try:
-            composite = expand_core_plan(plan, self._catalogue)
+            composite = expand_composite_plan(plan, self._catalogue)
         except ToolValidationError:
             composite = None
         if composite is not None:
             plan = composite.expanded
-        actions: list[ActionAssessment] = []
+        actions: list[ActionAssessment] = [
+            ActionAssessment(
+                call.call_id,
+                call.name,
+                (ActionEffect.UNKNOWN,),
+                PolicyDecision(PolicyOutcome.DENY, ("tool is prohibited by local configuration",)),
+            )
+            for call in denied_composites
+        ]
         for step in plan.steps:
             try:
                 prepared = self._catalogue.prepare(step.call)
@@ -182,6 +195,8 @@ class ProtectionPolicy:
             and "svd_peripherals" in self._denied_tools
             or call.name == "svd_read_register"
             and "memory_read" in self._denied_tools
+            or call.name == "diagnostic_registers"
+            and "register_values" in self._denied_tools
         ):
             return PolicyDecision(
                 PolicyOutcome.DENY, ("underlying tool is prohibited by local configuration",)
@@ -209,10 +224,15 @@ class ProtectionPolicy:
             )
         if call.name in ("memory_read", "svd_read_register"):
             return self._memory_read(call, context)
-        if call.name == "register_values":
+        if call.name in ("register_values", "diagnostic_registers"):
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,
                 ("reading target register values is target access, not catalogue metadata",),
+            )
+        if call.name == "fault_decode":
+            return PolicyDecision(
+                PolicyOutcome.ALLOW,
+                ("decode previously captured data without additional target reads",),
             )
         if call.name == "target_select_core":
             return PolicyDecision(

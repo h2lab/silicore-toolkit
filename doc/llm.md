@@ -387,6 +387,27 @@ complete envelope is limited to 64 KiB; `truncated` and
 `observation_omitted` explicitly indicate omitted observations. The same limit
 is enforced again after masking, before disclosure to the provider.
 
+`inspect_fault` is available in both catalogues. It accepts explicit `ranges`
+of `{address, length, role}` with hexadecimal addresses and `role` set to
+`status` or `stack`, plus optional explicit CPU `registers`. Supply at least
+one range or register. At most 16 non-overlapping ranges totaling 4096 bytes
+and 32 unique register names are accepted. `include_stack` defaults to false;
+when true it requires exactly one stack range and explicit register names.
+`include_decoded_info` defaults to true. The model must provide the relevant
+identification and fault-status ranges; the gateway does not infer extra
+addresses or read a stack automatically.
+
+Before any capture, the gateway validates and assesses the complete plan.
+Approval identifies the exact named register read, each memory range, and the
+subsequent `diagnostics.decode_fault` call whose input bytes depend on those
+reads. Local `register_values` and `memory_read` prohibitions and denied
+address ranges apply. Each operation is rechecked against context and policy.
+The decoder uses only the captured observations and reports missing inputs;
+it uses little-endian words without detecting target byte order. Register and
+MMIO reads may have effects even when a later operation fails. Results retain
+the original call ID, partial operations and the same disclosure limits as
+the other composites.
+
 When `--knowledge-url` is configured, three read-only tools call pyGdbKnowledge
 over HTTP instead of pyGdbServer RPC. They are not advertised otherwise; the
 optional `--knowledge-rd-token` file is sent only as a read-only Bearer token.

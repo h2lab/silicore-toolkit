@@ -171,6 +171,11 @@ server verifies the selected SVD metadata immediately before each read. Reads
 can have side effects, and the reported little- and big-endian interpretations
 do not establish the target byte order.
 
+Fault inspection likewise requires explicit memory ranges and register names.
+The approval shows every target read before execution; the decoder can only
+use captured bytes, even when it derives a stack address. Missing data remains
+explicit, and the fault decoder assumes little-endian words.
+
 ## Loading and inspecting the project context
 
 Use the **command prompt**, not the agent prompt, for these client commands:

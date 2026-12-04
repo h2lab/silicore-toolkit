@@ -20,7 +20,8 @@ from silicore_dashboard.rpc import RpcError
 from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_workspace_file
 
 from .approval import AuditorApprover, create_approval_request
-from .composites.core import CompositePlan, expand_core_plan
+from .composites.core import CompositePlan, expand_composite_plan
+from .composites.fault import decode_arguments, register_values
 from .composites.peripheral import (
     expand_peripheral_plan,
     prepare_metadata_plan,
@@ -364,8 +365,21 @@ class ToolGateway:
         """
         trace = _Trace(self._metrics, session, round_index)
         with trace.span("gateway.execute", steps=len(plan.steps)) as span:
-            composite = expand_core_plan(plan, self._catalogue)
+            composite = expand_composite_plan(plan, self._catalogue)
             expanded = plan if composite is None else composite.expanded
+            fault_policy_plan: ActionPlan | None = None
+            fault_policy_decision: PolicyDecision | None = None
+            if self._policy is not None and any(
+                step.call.name == "inspect_fault" for step in plan.steps
+            ):
+                fault_policy_plan = _prepare_plan(plan, self._catalogue).normalized()
+                initial = trace.evaluate(self._policy, fault_policy_plan, context, "composite")
+                fault_policy_decision = initial
+                if initial.outcome is PolicyOutcome.DENY:
+                    raise GatewayError(
+                        f"plan blocked ({initial.outcome}): {'; '.join(initial.reasons)}",
+                        decision=initial,
+                    )
             peripheral = None
             cached: dict[str, ToolResult] = {}
             try:
@@ -384,6 +398,14 @@ class ToolGateway:
                         for child in group.children
                         if child.name == "svd_read_register"
                     ),
+                    fault_calls=frozenset(
+                        child.call_id
+                        for group in (() if composite is None else composite.groups)
+                        if any(child.name == "fault_decode" for child in group.children)
+                        for child in group.children
+                    ),
+                    fault_policy_plan=fault_policy_plan,
+                    fault_policy_decision=fault_policy_decision,
                 )
             except GatewayCancelledError as error:
                 if peripheral is not None:
@@ -597,6 +619,9 @@ class ToolGateway:
         cached: dict[str, ToolResult] | None = None,
         expected_epoch: int | None = None,
         prepared_reads: frozenset[str] = frozenset(),
+        fault_calls: frozenset[str] = frozenset(),
+        fault_policy_plan: ActionPlan | None = None,
+        fault_policy_decision: PolicyDecision | None = None,
     ) -> tuple[ToolResult, ...]:
         with trace.span("gateway.validate", steps=len(plan.steps)):
             prepared = _prepare_plan(plan, self._catalogue)
@@ -606,6 +631,12 @@ class ToolGateway:
             for call in calls
         ):
             raise GatewayError("SVD register reads require a prepared peripheral inspection")
+        if any(
+            call.name in ("diagnostic_registers", "fault_decode")
+            and call.call_id not in fault_calls
+            for call in calls
+        ):
+            raise GatewayError("diagnostic operations require a prepared fault inspection")
         if prepared.context_id != context.context_id:
             raise GatewayError("plan does not match the supplied target context")
         if self._policy is None:
@@ -619,7 +650,17 @@ class ToolGateway:
                     "target may have changed while the plan was waiting; "
                     "a fresh plan and assessment are required"
                 )
-            decision = trace.evaluate(policy, prepared.normalized(), context, "initial")
+            expanded_decision = trace.evaluate(policy, prepared.normalized(), context, "initial")
+            decision = expanded_decision
+            if (
+                fault_policy_decision is not None
+                and fault_policy_decision.outcome is PolicyOutcome.REQUIRE_APPROVAL
+                and decision.outcome is PolicyOutcome.ALLOW
+            ):
+                decision = PolicyDecision(
+                    PolicyOutcome.REQUIRE_APPROVAL,
+                    (*decision.reasons, *fault_policy_decision.reasons),
+                )
             if decision.outcome not in (PolicyOutcome.ALLOW, PolicyOutcome.REQUIRE_APPROVAL) or (
                 decision.outcome is PolicyOutcome.REQUIRE_APPROVAL and self._approver is None
             ):
@@ -658,12 +699,22 @@ class ToolGateway:
                             tuple(results),
                         )
                     current = trace.evaluate(policy, prepared.normalized(), context, "recheck")
-                    if current != decision:
+                    if current != expanded_decision:
                         raise GatewayError(
                             "target policy changed; a fresh assessment is required",
                             tuple(results),
                             decision=current,
                         )
+                    if fault_policy_plan is not None:
+                        composite_decision = trace.evaluate(
+                            policy, fault_policy_plan, context, "composite-recheck"
+                        )
+                        if composite_decision != fault_policy_decision:
+                            raise GatewayError(
+                                "target policy changed; a fresh assessment is required",
+                                tuple(results),
+                                decision=composite_decision,
+                            )
                     if cached is not None and call.call_id in cached:
                         results.append(cached[call.call_id])
                         continue
@@ -845,10 +896,23 @@ class ToolGateway:
                         if result.is_error:
                             break
                         continue
+                    method = call.method
+                    params = json.loads(call.params_json)
+                    if call.name == "fault_decode":
+                        try:
+                            params = decode_arguments(call, calls, results, context)
+                        except ValueError as error:
+                            results.append(
+                                _failure(call.call_id, f"invalid fault capture: {error}")
+                            )
+                            pending_call_id = None
+                            break
+                        method = "diagnostics.decode_fault"
+                        labels["method"] = method
                     try:
                         with trace.span("gateway.call", kind="rpc", **labels):
                             response = await self._client.request(
-                                call.method, json.loads(call.params_json), timeout=call.timeout + 5
+                                method, params, timeout=call.timeout + 5
                             )
                     except (RpcError, OSError, ConnectionClosed) as error:
                         results.append(
@@ -856,6 +920,29 @@ class ToolGateway:
                                 call.call_id, f"RPC failed; target outcome is unknown: {error}"
                             )
                         )
+                        break
+                    try:
+                        if call.name == "diagnostic_registers":
+                            register_values(response, call.tool_call().arguments["names"])
+                        elif call.name == "memory_read" and call.call_id in fault_calls:
+                            memory_args = call.tool_call().arguments
+                            address, length = memory_args["address"], memory_args["length"]
+                            if not isinstance(address, int) or not isinstance(length, int):
+                                raise ValueError("invalid fault capture memory bounds")
+                            memory_bytes(response, address, length)
+                        elif call.name == "fault_decode":
+                            if not isinstance(response, dict) or "error" in response:
+                                raise ValueError(f"fault decoder failed: {response}")
+                            if (
+                                not isinstance(response.get("available"), bool)
+                                or not isinstance(response.get("missing_memory"), list)
+                                or not isinstance(response.get("missing_registers"), list)
+                                or response.get("input_byte_order") != "little"
+                            ):
+                                raise ValueError("malformed fault decoder response")
+                    except (ValueError, MemoryResultError) as error:
+                        results.append(_failure(call.call_id, f"fault inspection failed: {error}"))
+                        pending_call_id = None
                         break
                     peripheral = call.tool_call().arguments.get("peripheral")
                     if call.name == "svd_peripherals" and isinstance(peripheral, str):

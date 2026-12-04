@@ -61,6 +61,7 @@ class _Parameter:
                             "type": "string",
                             "pattern": _HEX_ADDRESS_PATTERN,
                             "maxLength": 18,
+                            "not": {"pattern": "[^0-9a-fA-FxX]"},
                         },
                         "length": {"type": "integer", "minimum": 1, "maximum": 4096},
                         "role": {"type": "string", "enum": ["status", "stack"]},
@@ -302,9 +303,6 @@ _COMPOSITE_TOOLS = (
             ),
             _Parameter(
                 "register_source", "string", "Prior register call ID.", False, max_length=128
-            ),
-            _Parameter(
-                "architecture", "string", "Target architecture metadata.", False, max_length=128
             ),
             _Parameter("include_stack", "boolean", "Decode captured stack."),
             _Parameter("include_decoded_info", "boolean", "Include diagnostic panels."),
@@ -779,7 +777,9 @@ class ToolCatalogue:
             tools += _KNOWLEDGE_TOOLS
         if self._include_skills:
             tools += _SKILL_TOOLS
-        definitions = tuple(tool.definition() for tool in tools)
+        definitions = tuple(tool.definition() for tool in tools) + (
+            next(tool.definition() for tool in _COMPOSITE_TOOLS if tool.name == "inspect_fault"),
+        )
         return compact_catalogue(definitions) if black_box else definitions
 
     def prepare(self, call: ToolCall) -> PreparedCall:
