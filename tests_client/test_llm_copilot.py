@@ -852,6 +852,44 @@ def _catalogue_batch(runtime: Runtime, *calls: ToolCall) -> list[tuple[str, dict
     return batch
 
 
+def test_copilot_project_details_use_shared_gateway_without_source_consent(
+    runtime: Runtime, tmp_path: Path
+) -> None:
+    async def exercise() -> None:
+        names = [tool.name for tool in ToolCatalogue().definitions(include_project=True)]
+        name = f"pygdb_{names.index('project_details')}"
+        batch = runtime.tools()
+        batch[0][1]["toolRequests"][0].update(name=name, arguments={"section": "artifacts"})
+        batch[1][1].update(toolName=name, arguments={"section": "artifacts"})
+        runtime.turns = [batch, _answer()]
+        manager = AuditContextManager()
+        project = manager.set_project(_loaded(tmp_path))
+        provider = CopilotProvider(runtime.config)
+        async with FakeRpcServer(_responses() | {"target.context": asdict(_context())}) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=None,
+                sink=lambda event: None,
+                audit=manager,
+            )
+            try:
+                outcome = await controller.submit("Inspect artifact metadata")
+                assert outcome.reason == "completed" and outcome.tool_calls == 1
+                feedback = runtime.params("session.tools.handlePendingToolCall")
+                assert len(feedback) == 1
+                assert feedback[0]["result"]["resultType"] == "success"
+                result = json.loads(feedback[0]["result"]["textResultForLlm"])
+                assert result["result"]["items"] == project.to_json()["artifacts"]
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
 def test_copilot_skill_call_uses_the_shared_gateway(runtime: Runtime) -> None:
     async def exercise() -> None:
         names = [tool.name for tool in ToolCatalogue(include_skills=True).definitions()]
@@ -952,9 +990,13 @@ def test_copilot_project_tools_use_gateway_and_mask_results(
                 assert approvals == []
                 assert not any(method.startswith("local.source") for method in server.methods)
                 create = runtime.params("session.create")[0]
-                assert str(tmp_path) in create["systemMessage"]["content"]
+                assert str(tmp_path) not in create["systemMessage"]["content"]
+                layout = "workspace" if workspace_mode else "project"
+                assert f'"source_layout": "{layout}"' in create["systemMessage"]["content"]
                 tools = create["tools"]
-                assert len(tools) == len(ToolCatalogue().definitions(include_sources=True))
+                assert len(tools) == len(
+                    ToolCatalogue().definitions(include_sources=True, include_project=True)
+                )
                 assert create["availableTools"] == [tool["name"] for tool in tools]
                 assert create["enableFileHooks"] is False
                 assert create["enableHostGitOperations"] is False
@@ -1014,11 +1056,13 @@ def test_copilot_does_not_expose_source_tools_without_consent_and_project(
         manager = AuditContextManager()
         if loaded:
             manager.set_project(_workspace_project(tmp_path) if workspace else _loaded(tmp_path))
-        runtime.turns = (
-            [_catalogue_batch(runtime, ToolCall("source", "read", {"path": "main.c"}))]
-            if unsolicited_source_call
-            else [_answer()]
-        )
+        if unsolicited_source_call:
+            batch = _catalogue_batch(runtime, ToolCall("source", "read", {"path": "main.c"}))
+            batch[0][1]["toolRequests"][0]["name"] = "pygdb_999999"
+            batch[1][1]["toolName"] = "pygdb_999999"
+            runtime.turns = [batch]
+        else:
+            runtime.turns = [_answer()]
         provider = CopilotProvider(runtime.config)
         events = []
 
@@ -1043,7 +1087,9 @@ def test_copilot_does_not_expose_source_tools_without_consent_and_project(
                 assert not runtime.params("session.tools.handlePendingToolCall")
                 assert not any(isinstance(event, AgentToolResults) for event in events)
                 create = runtime.params("session.create")[0]
-                assert len(create["tools"]) == len(ToolCatalogue().definitions())
+                assert len(create["tools"]) == len(
+                    ToolCatalogue().definitions(include_project=loaded)
+                )
                 if loaded:
                     assert any(
                         isinstance(event, AgentNotice)

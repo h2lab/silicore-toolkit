@@ -173,6 +173,24 @@ class ProjectContext:
             ],
         }
 
+    def to_agent_json(self) -> JsonObject:
+        """Return a compact project summary without paths or artifact digests."""
+        executables = {
+            path for component in self.description.components for path in component.executables
+        }
+        transferred = {artifact.path for artifact in self.artifacts}
+        return {
+            "rtos": self.rtos,
+            "name": self.description.name,
+            "version": self.description.version,
+            "components_with_local_sources": sum(
+                component.sources is not None for component in self.description.components
+            ),
+            "declared_executables": len(executables),
+            "transferred_declared_executables": len(executables & transferred),
+            "source_layout": "workspace" if self.source_workspace is not None else "project",
+        }
+
 
 @dataclass(frozen=True)
 class AuditContext:
@@ -223,14 +241,17 @@ class AuditContext:
         }
 
     def to_agent_json(self) -> JsonObject:
-        """Return the audit context without the initial SVD peripheral inventory.
+        """Return a compact project summary and omit the SVD peripheral inventory.
 
         Returns
         -------
         JsonObject
-            Audit data with SVD device and count, but without peripheral details.
+            Audit data with project identity and SVD device and count, without
+            project details or peripheral inventory.
         """
         document = self.to_json()
+        if self.project is not None:
+            document["project"] = self.project.to_agent_json()
         svd = self.svd.to_json()
         if self.svd.data is not None:
             svd["data"] = {

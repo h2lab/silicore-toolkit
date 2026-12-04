@@ -183,6 +183,12 @@ enter `/new` in the **agent prompt** after loading or changing the project.
 Running `audit` displays fresh information but does not update an existing
 agent conversation.
 
+With a loaded project, the model can request bounded pages of local project
+metadata, including paths and artifact hashes, through `project_details`. These
+results are sent to the configured provider without a separate approval and are
+best-effort masked; this is independent of permission to read source files.
+The metadata does not prove which firmware is running or that sources match it.
+
 For Zephyr, use `project /absolute/path/to/zephyr-workspace/build zephyr`.
 Build identity and artifact digests enter the same audit context. For application,
 kernel and module sources, explicitly add `--workspace /absolute/path/to/zephyr-workspace`.

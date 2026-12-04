@@ -408,6 +408,10 @@ def test_llm_uses_aliases_through_local_tools_and_stale_project_is_refused(build
             try:
                 result = await controller.submit("Inspect application, kernel and module.")
                 assert result.reason == "completed" and result.tool_calls == 5
+                assert '"source_layout": "workspace"' in model.prompts[0]
+                assert '"metadata_sha256"' not in model.prompts[0]
+                assert manager.latest is not None and manager.latest.project is not None
+                assert "metadata_sha256" in manager.latest.project.to_json()["source_access"]
                 assert "app_function();" in model.prompts[-1]
                 assert "module_function();" in model.prompts[-1]
                 assert "kernel_function();" in model.prompts[-1]

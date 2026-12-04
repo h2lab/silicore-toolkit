@@ -17,7 +17,7 @@ from textual.widgets import Input, Select, Static
 from silicore_dashboard.audit import AuditContextManager
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.approval_screen import ApprovalScreen
-from silicore_dashboard.llm.confidentiality import TEST_DATA_WARNING
+from silicore_dashboard.llm.confidentiality import TEST_DATA_WARNING, Redactor
 from silicore_dashboard.llm.contracts import (
     ContextFact,
     JsonObject,
@@ -58,13 +58,16 @@ from silicore_dashboard.llm.provider import (
     ToolResults,
     UserPrompt,
 )
+from silicore_dashboard.llm.project.details import MAX_PROJECT_DETAILS_BYTES
 from silicore_dashboard.llm.recollection import RECOLLECTION_HEADER
 from silicore_dashboard.llm.scripted import ScriptedSession, ScriptedTurn
 from silicore_dashboard.llm.store import ContextStore, EntryKind
 from silicore_dashboard.llm.tools import ToolCatalogue
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.metrics import JsonlMetricsRecorder
+from silicore_dashboard.project import LoadedProject, ProjectArtifact
 from silicore_dashboard.rpc import JsonRpcClient
+from pyGdbToolkit.shared.rtos import ProjectDescription
 from agent_harness import AgentApp, type_agent, until
 from agent_harness import output as console
 from rpc_fakes import FakeRpcServer
@@ -707,11 +710,8 @@ def test_provider_receives_a_masked_audit_context() -> None:
             client = JsonRpcClient(server.url)
             await client.connect()
             controller = AgentController(
-                AgentSettings(provider),
-                client,
-                approver=Recorder().approver,
-                sink=lambda event: None,
-                audit=audit,
+                AgentSettings(provider), client, approver=Recorder().approver,
+                sink=lambda event: None, audit=audit
             )
             opened = await controller.new_session()
             (session,) = provider.sessions
@@ -753,8 +753,11 @@ def test_agent_receives_svd_summary_without_discarding_full_audit() -> None:
             client = JsonRpcClient(server.url)
             await client.connect()
             controller = AgentController(
-                AgentSettings(provider), client, approver=Recorder().approver,
-                sink=lambda event: None, audit=audit
+                AgentSettings(provider),
+                client,
+                approver=Recorder().approver,
+                sink=lambda event: None,
+                audit=audit,
             )
             opened = await controller.new_session()
             (session,) = provider.sessions
@@ -767,6 +770,110 @@ def test_agent_receives_svd_summary_without_discarding_full_audit() -> None:
                 "data": {"device": "STM32U5A5", "peripheral_count": 2, "truncated": False},
             }
             await controller.close()
+
+    asyncio.run(exercise())
+
+
+def test_project_details_are_available_without_source_consent_and_masked(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        audit = AuditContextManager()
+        audit.set_project(
+            LoadedProject(
+                "zephyr",
+                tmp_path,
+                "/srv/project?api_key=hunter2",
+                (ProjectArtifact("firmware.elf", 1024, "ab" * 32),),
+                ProjectDescription("demo", None, ()),
+                {},
+            )
+        )
+        provider = TrackedProvider(
+            _calls(ToolCall("p1", "project_details", {"section": "identity"})), _answer("ok")
+        )
+        recorder = Recorder()
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+                audit=audit,
+            )
+            try:
+                outcome = await controller.submit("Inspect project metadata")
+                assert outcome.reason == "completed" and not recorder.requests
+                session = provider.sessions[0]
+                names = {tool.name for tool in session.tools}
+                assert "project_details" in names and "read" not in names
+                assert session.audit is not None
+                assert "hunter2" not in json.dumps(session.audit)
+                results = session.inputs[1]
+                assert isinstance(results, ToolResults)
+                content = results.results[0].content
+                assert "hunter2" not in content and "[REDACTED:credential-assignment]" in content
+                assert json.loads(content)["result"]["items"][0]["server_path"].startswith("/srv/")
+                observed = next(
+                    event for event in recorder.events if isinstance(event, AgentToolResults)
+                )
+                assert "hunter2" in observed.results[0].content
+                assert "local.project.details" not in server.methods
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("first_large", [False, True])
+def test_project_details_remain_bounded_after_masking(tmp_path: Path, first_large: bool) -> None:
+    async def exercise() -> None:
+        audit = AuditContextManager()
+        large = ProjectArtifact("x" * 800, 1, "ab")
+        artifacts = (large,) if first_large else (ProjectArtifact("safe", 1, "cd"), large)
+        audit.set_project(
+            LoadedProject(
+                "zephyr",
+                tmp_path,
+                "/srv/project",
+                artifacts,
+                ProjectDescription("demo", None, ()),
+                {},
+            )
+        )
+        provider = TrackedProvider(
+            _calls(ToolCall("p1", "project_details", {"section": "artifacts"})), _answer("ok")
+        )
+        recorder = Recorder()
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider, redactor=Redactor.with_patterns(["x"], defaults=False)),
+                client,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+                audit=audit,
+            )
+            try:
+                assert (await controller.submit("Inspect metadata")).reason == "completed"
+                results = provider.sessions[0].inputs[1]
+                assert isinstance(results, ToolResults)
+                result = results.results[0]
+                assert len(result.content.encode("utf-8")) <= MAX_PROJECT_DETAILS_BYTES
+                assert result.is_error is first_large
+                if not first_large:
+                    page = json.loads(result.content)["result"]
+                    assert len(page["items"]) == 1
+                    assert page["has_more"] is True and page["byte_limited"] is True
+                assert any(
+                    isinstance(event, AgentNotice) and "disclosure limit" in event.message
+                    for event in recorder.events
+                )
+            finally:
+                await controller.close()
+                await client.close()
 
     asyncio.run(exercise())
 

@@ -318,7 +318,7 @@ _SOURCE_TOOLS = (
     _Tool(
         "read",
         "Read UTF-8 source with line numbers. Use project-relative or authorized alias/path "
-        "as specified by audit source_access.",
+        "as specified by audit project source_layout.",
         "local.source.read",
         parameters=(
             _Parameter("path", "string", "Project-relative file path.", max_length=1024),
@@ -353,6 +353,25 @@ _SOURCE_TOOLS = (
             _Parameter(
                 "glob", "string", "Relative filename glob, e.g. **/*.c.", False, max_length=256
             ),
+        ),
+    ),
+)
+
+_PROJECT_TOOLS = (
+    _Tool(
+        "project_details",
+        "Read one page of the loaded project's local audit metadata, not target state. "
+        "Paths and digests are untrusted metadata; they do not prove source/firmware equality.",
+        "local.project.details",
+        parameters=(
+            _Parameter(
+                "section",
+                "string",
+                "Project metadata section to retrieve.",
+                choices=("identity", "components", "artifacts", "source_roots", "source_metadata"),
+            ),
+            _Parameter("offset", "integer", "Zero-based first item.", False, 0, 1000000, default=0),
+            _Parameter("limit", "integer", "Maximum items in this page.", False, 1, 10, default=5),
         ),
     ),
 )
@@ -548,11 +567,17 @@ class ToolCatalogue:
         )
 
     def definitions(
-        self, *, include_sources: bool = False, include_knowledge: bool | None = None
+        self,
+        *,
+        include_sources: bool = False,
+        include_knowledge: bool | None = None,
+        include_project: bool = False,
     ) -> tuple[ToolDefinition, ...]:
         """Return detached tool definitions without executable callbacks or a transport."""
         base = self._base_tools()
         tools: tuple[_Tool, ...] = base + _SOURCE_TOOLS if include_sources else base
+        if include_project:
+            tools += _PROJECT_TOOLS
         knowledge_enabled = (
             self._include_knowledge if include_knowledge is None else include_knowledge
         )
@@ -564,7 +589,7 @@ class ToolCatalogue:
 
     def prepare(self, call: ToolCall) -> PreparedCall:
         """Validate arguments, apply defaults and freeze the exact RPC invocation."""
-        tools: tuple[_Tool, ...] = self._base_tools() + _SOURCE_TOOLS
+        tools: tuple[_Tool, ...] = self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS
         if self._include_knowledge:
             tools += _KNOWLEDGE_TOOLS
         if self._include_skills:

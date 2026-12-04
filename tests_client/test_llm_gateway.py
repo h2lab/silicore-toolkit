@@ -168,6 +168,49 @@ def _metrics(path: Path) -> list[dict[str, Any]]:
     return [record for record in records if record["stage"].startswith("gateway.")]
 
 
+@pytest.mark.parametrize("changed_before", [True, False])
+def test_project_details_refuse_stale_metadata_without_disclosure(changed_before: bool) -> None:
+    calls: list[str] = []
+
+    def details(section: str, offset: int, limit: int) -> dict[str, Any]:
+        calls.append(section)
+        return {"secret": "must not be disclosed"}
+
+    gateway = ToolGateway(
+        RecordingRequester(),
+        ProtectionPolicy(),
+        project_details=details,
+        project_current=lambda: not changed_before and not calls,
+    )
+    plan = _plan(ToolCall("p", "project_details", {"section": "identity"}))
+    with pytest.raises(GatewayError, match="project changed") as error:
+        asyncio.run(gateway.execute(plan, _context()))
+    assert error.value.results == ()
+    assert calls == ([] if changed_before else ["identity"])
+
+
+def test_project_details_obey_local_policy_and_require_a_project() -> None:
+    call = ToolCall("p", "project_details", {"section": "artifacts"})
+    context = _context()
+    plan = _plan(call)
+    assert ProtectionPolicy().evaluate(plan, context).outcome is PolicyOutcome.ALLOW
+    assert (
+        ProtectionPolicy(denied_tools=("project_details",)).evaluate(plan, context).outcome
+        is PolicyOutcome.DENY
+    )
+    mixed = _plan(call, ToolCall("m", "memory_read", {"address": 0x20000000, "length": 4}))
+    assert ProtectionPolicy().evaluate(mixed, context).outcome is PolicyOutcome.REQUIRE_APPROVAL
+    with pytest.raises(GatewayError, match="project metadata is unavailable"):
+        asyncio.run(ToolGateway(RecordingRequester(), ProtectionPolicy()).execute(plan, context))
+    with pytest.raises(ToolValidationError):
+        asyncio.run(
+            ToolGateway(RecordingRequester(), ProtectionPolicy()).execute(
+                _plan(ToolCall("p", "project_details", {"section": "artifacts", "limit": 11})),
+                context,
+            )
+        )
+
+
 def test_execution_records_each_stage_without_arguments_or_results(tmp_path: Path) -> None:
     """Approval wait, snapshot checks, dispatch and serialization are measured apart."""
     path = tmp_path / "metrics.jsonl"

@@ -33,6 +33,7 @@ _METADATA_TOOLS = frozenset(
         "skill_list",
         "skill_load",
         "skill_reference",
+        "project_details",
     }
 )
 _OPAQUE_TOOLS = frozenset({"toolkit_command", "gdb_command", "ocd_command", "mi_command"})
@@ -96,7 +97,10 @@ class ProtectionPolicy:
             include_knowledge=knowledge_enabled, include_skills=skills_enabled
         )
         known = {
-            definition.name for definition in self._catalogue.definitions(include_sources=True)
+            definition.name
+            for definition in self._catalogue.definitions(
+                include_sources=True, include_project=True
+            )
         }
         tools = tuple(denied_tools)
         if any(not isinstance(tool, str) or tool not in known for tool in tools):

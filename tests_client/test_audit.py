@@ -4,7 +4,7 @@
 """The audit context aggregates the loaded project and pyGdbServer session state."""
 
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 from typing import Any
@@ -23,13 +23,15 @@ from silicore_dashboard.audit import (
 from silicore_dashboard.llm.rendering import describe_audit
 from silicore_dashboard.audit_report import make_report, write_report
 from silicore_dashboard.llm.confidentiality import Redactor
+from silicore_dashboard.llm.project.details import MAX_PROJECT_DETAILS_BYTES, project_details
 from silicore_dashboard.llm.contracts import ContextFact, MemoryMapContext, TargetContext
 from silicore_dashboard.llm.controller import AgentSettings
 from silicore_dashboard.llm.provider import TextDelta, TurnFinished
 from silicore_dashboard.llm.scripted import ScriptedProvider
 from silicore_dashboard.project import LoadedProject, ProjectArtifact
+from silicore_dashboard.project_sources import SourceRoot, SourceWorkspace
 from silicore_dashboard.rpc import RpcError
-from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY
+from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, ProjectComponent
 
 NOW = "2026-01-01T00:00:00+00:00"
 PROJECT = b"""
@@ -192,6 +194,127 @@ def test_svd_summary_is_bounded() -> None:
     assert isinstance(svd["peripherals"], list)
     assert len(svd["peripherals"]) == MAX_SVD_PERIPHERALS
     assert svd["peripherals"][0] == {"name": "P0", "base_address": 0, "registers": 0}
+
+
+def test_agent_project_summary_omits_large_details_without_changing_audit(tmp_path: Path) -> None:
+    manager = AuditContextManager(clock=lambda: NOW)
+    project = manager.set_project(_loaded(tmp_path))
+    components = tuple(
+        ProjectComponent(
+            name=f"component-{index}",
+            kind="application",
+            sources=f"source/{index}" if index < 2 else None,
+            executables=(f"bin/{index}.elf",),
+        )
+        for index in range(100)
+    )
+    project = replace(
+        project,
+        description=replace(project.description, components=components),
+        artifacts=tuple(
+            ProjectArtifact(f"bin/{index}.elf", 1024, "ab" * 32) for index in range(75)
+        ),
+    )
+    audit = replace(_refresh(manager, _responses()), project=project)
+    full = audit.to_json()
+    compact = audit.to_agent_json()
+
+    assert compact["project"] == {
+        "rtos": "camelot",
+        "name": "demo",
+        "version": "v1",
+        "components_with_local_sources": 2,
+        "declared_executables": 100,
+        "transferred_declared_executables": 75,
+        "source_layout": "project",
+    }
+    assert len(json.dumps(compact["project"])) < len(json.dumps(full["project"])) // 20
+    assert audit.to_json() == full
+    assert len(full["project"]["components"]) == 100
+    assert len(full["project"]["artifacts"]) == 75
+
+
+def test_agent_project_summary_preserves_unknown_identity_and_workspace_layout(
+    tmp_path: Path,
+) -> None:
+    manager = AuditContextManager(clock=lambda: NOW)
+    project = manager.set_project(_loaded(tmp_path))
+    workspace = SourceWorkspace(tmp_path, 1, 2, (SourceRoot("application", "src", 1, 3),), ())
+    project = replace(
+        project,
+        description=replace(project.description, name=None, version=None),
+        source_workspace=workspace,
+    )
+
+    summary = replace(_refresh(manager, _responses()), project=project).to_agent_json()["project"]
+
+    assert summary["name"] is None and summary["version"] is None
+    assert summary["source_layout"] == "workspace"
+    assert "source_access" not in summary
+
+
+def test_agent_project_details_are_paginated_and_preserve_local_metadata(tmp_path: Path) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    workspace = SourceWorkspace(
+        tmp_path,
+        1,
+        2,
+        (SourceRoot("application", "src", 1, 3), SourceRoot("zephyr", "kernel", 1, 4)),
+        (("build_info.yml", "ab" * 32),),
+    )
+    project = replace(project, source_workspace=workspace)
+    first = project_details(project, "components", 0, 1)
+    second = project_details(project, "components", 1, 1)
+    assert first["total"] == 3 and first["has_more"] is True
+    assert second["offset"] == 1 and second["items"] == [
+        project.description.components[1].to_dict()
+    ]
+    assert project_details(project, "components", 100, 1)["has_more"] is False
+    assert project_details(project, "artifacts", 0, 5)["items"] == project.to_json()["artifacts"]
+    assert project_details(project, "source_roots", 1, 1)["items"] == [
+        {"alias": "zephyr", "directory": "kernel"}
+    ]
+    assert project_details(project, "source_metadata", 0, 1)["items"] == [
+        {"name": "build_info.yml", "sha256": "ab" * 32}
+    ]
+    assert project_details(project, "identity", 0, 1)["items"][0]["source_workspace"] == str(
+        tmp_path
+    )
+    no_workspace = project_details(replace(project, source_workspace=None), "source_roots", 0, 5)
+    assert "unavailable_reason" in no_workspace and "items" not in no_workspace
+
+
+def test_agent_project_details_respect_serialized_byte_limit(tmp_path: Path) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    project = replace(
+        project,
+        artifacts=(
+            ProjectArtifact("é" * 800, 1, "ab"),
+            ProjectArtifact("é" * 800, 1, "cd"),
+        ),
+    )
+    page = project_details(project, "artifacts", 0, 10)
+    assert len(json.dumps({"result": page, "truncated": False}, ensure_ascii=True)) <= (
+        MAX_PROJECT_DETAILS_BYTES
+    )
+    assert len(page["items"]) == 1
+    assert page["has_more"] is True and page["byte_limited"] is True
+    assert project_details(project, "artifacts", 1, 10)["has_more"] is False
+    oversized = replace(project, artifacts=(ProjectArtifact("é" * 1400, 1, "ab"),))
+    with pytest.raises(ValueError, match="exceeds the 8192-byte"):
+        project_details(oversized, "artifacts", 0, 10)
+
+
+@pytest.mark.parametrize(
+    ("section", "offset", "limit"),
+    [("unknown", 0, 1), ("components", -1, 1), ("artifacts", 0, 11), ("identity", True, 1)],
+)
+def test_agent_project_details_reject_invalid_requests(
+    tmp_path: Path, section: str, offset: int, limit: int
+) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    with pytest.raises(ValueError, match="invalid project details"):
+        project_details(project, section, offset, limit)
 
 
 def test_project_can_be_replaced_and_cleared(tmp_path: Path) -> None:
