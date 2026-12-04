@@ -197,7 +197,24 @@ class ToolkitSession:
             except (gdb.error, AttributeError, RuntimeError) as error:
                 before = None
                 self._probe_context_reason = f"probe context unavailable: {error}"
-            self._probe = self._architecture_registry.probe(self.memory)
+            reader = self.memory
+            if before is not None:
+                try:
+                    same_inferior = (
+                        isinstance(reader, TargetMemoryReader)
+                        and reader.inferior == gdb.selected_inferior()
+                    )
+                except (gdb.error, AttributeError, RuntimeError) as error:
+                    same_inferior = False
+                    self._probe_context_reason = f"probe memory context unavailable: {error}"
+                else:
+                    if not same_inferior:
+                        self._probe_context_reason = (
+                            "probe reader is not bound to selected inferior"
+                        )
+                if not same_inferior:
+                    before = None
+            self._probe = self._architecture_registry.probe(reader)
             if before is not None:
                 try:
                     after = gdb_memory_context()

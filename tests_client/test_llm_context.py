@@ -97,9 +97,7 @@ def test_unavailable_memory_map_is_decoded() -> None:
 
 def test_cpuid_is_disclosed_and_older_server_is_explicitly_unavailable() -> None:
     """A known CPUID reaches the agent, but old servers remain compatible."""
-    context = parse_target_context(
-        {**SNAPSHOT, "cpuid": _fact("0x410FC240", "architecture-probe")}
-    )
+    context = parse_target_context({**SNAPSHOT, "cpuid": _fact("0x410FC240", "architecture-probe")})
     assert context.cpuid == ContextFact("0x410FC240", "architecture-probe")
     assert '"cpuid": {"value": "0x410FC240"' in agent_instructions(context)
     older = parse_target_context(SNAPSHOT)

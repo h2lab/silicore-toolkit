@@ -7,6 +7,9 @@ import pytest
 from types import ModuleType
 
 from pyGdbToolkit.diagnostic_capture import CapturedMemory, capture_registers, decode_fault
+from pyGdbToolkit.arch import ProbeResult
+from pyGdbToolkit.arch.arm.cortex_m import decode_cpuid
+from pyGdbToolkit.session import SESSION
 from pyGdbToolkit.target_memory import TargetReadError
 
 
@@ -46,6 +49,40 @@ def test_unknown_target_is_explicitly_unavailable() -> None:
     assert report["available"] is False
     assert report["unavailable_reason"]
     assert report["missing_memory"]
+
+
+def test_cached_cpuid_is_revalidated_and_conflicting_bytes_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = ProbeResult.detected(decode_cpuid(0x410FC240))
+    monkeypatch.setattr(SESSION, "context_bound_probe", lambda: (probe, None))
+    report = decode_fault(
+        [_word(0xE000ED28, 1 << 9)], {}, None, False, True, cached_cpuid=0x410FC240
+    )
+    assert report["available"] is True
+    assert report["target"]["core_name"] == "Cortex-M4"
+    assert report["reused_identification"] == {
+        "name": "CPUID",
+        "value": "0x410FC240",
+        "source": "architecture-probe",
+    }
+    assert not any(item["address"] == 0xE000ED00 for item in report["missing_memory"])
+    matching = [{"address": 0xE000ED01, "bytes": "c20f"}]
+    assert decode_fault(matching, {}, None, False, True, cached_cpuid=0x410FC240)["available"]
+    with pytest.raises(ValueError, match="conflicts"):
+        decode_fault(
+            [{"address": 0xE000ED01, "bytes": "c30f"}],
+            {},
+            None,
+            False,
+            True,
+            cached_cpuid=0x410FC240,
+        )
+    with pytest.raises(ValueError, match="changed or is unavailable"):
+        decode_fault([], {}, None, False, True, cached_cpuid=0x410FD210)
+    monkeypatch.setattr(SESSION, "context_bound_probe", lambda: (None, "target context changed"))
+    with pytest.raises(ValueError, match="target context changed"):
+        decode_fault([], {}, None, False, True, cached_cpuid=0x410FC240)
 
 
 def test_capture_rejects_overlaps_and_incomplete_reads() -> None:

@@ -18,6 +18,7 @@ from pyGdbToolkit.memmap import MemoryMapReport
 from pyGdbToolkit.ocd.base import CoreInfo
 from pyGdbToolkit.session import ToolkitSession
 from pyGdbToolkit.target_context import collect_target_context
+from pyGdbToolkit.target_memory import TargetMemoryReader
 
 
 class NoProbeSession(ToolkitSession):
@@ -143,9 +144,11 @@ def test_failed_probe_reason_is_preserved() -> None:
 def test_cpuid_is_reused_only_for_the_probe_access_context(monkeypatch: pytest.MonkeyPatch) -> None:
     """Expose the cached value without target reads, and reject a changed GDB context."""
     access = {"inferior": 1, "thread": 1}
+    inferior = object()
     monkeypatch.setattr("pyGdbToolkit.session.gdb_memory_context", lambda: dict(access))
+    monkeypatch.setattr(gdb, "selected_inferior", lambda: inferior)
     session = ToolkitSession()
-    session._memory = object()  # type: ignore[assignment]
+    session._memory = TargetMemoryReader(inferior)  # type: ignore[arg-type]
     session._architecture_registry = SimpleNamespace(  # type: ignore[assignment]
         probe=lambda reader: ProbeResult.detected(decode_cpuid(0x410FC240))
     )
@@ -178,9 +181,11 @@ def test_cpuid_is_unavailable_if_context_changes_during_probe(
 ) -> None:
     """A probe cannot be attributed to a context if selection changes while it runs."""
     contexts = iter(({"thread": 1}, {"thread": 2}))
+    inferior = object()
     monkeypatch.setattr("pyGdbToolkit.session.gdb_memory_context", lambda: next(contexts))
+    monkeypatch.setattr(gdb, "selected_inferior", lambda: inferior)
     session = ToolkitSession()
-    session._memory = object()  # type: ignore[assignment]
+    session._memory = TargetMemoryReader(inferior)  # type: ignore[arg-type]
     session._architecture_registry = SimpleNamespace(  # type: ignore[assignment]
         probe=lambda reader: ProbeResult.detected(decode_cpuid(0x410FC240))
     )
@@ -188,3 +193,20 @@ def test_cpuid_is_unavailable_if_context_changes_during_probe(
     context = collect_target_context(session, _core, lambda: "unused")
     assert context["cpuid"]["value"] is None
     assert "changed during probe" in context["cpuid"]["unavailable_reason"]
+
+
+def test_cpuid_is_unavailable_for_reader_bound_to_another_inferior(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stable selected context cannot validate a probe of another inferior."""
+    monkeypatch.setattr("pyGdbToolkit.session.gdb_memory_context", lambda: {"inferior": 2})
+    monkeypatch.setattr(gdb, "selected_inferior", object)
+    session = ToolkitSession()
+    session._memory = TargetMemoryReader(object())  # type: ignore[arg-type]
+    session._architecture_registry = SimpleNamespace(  # type: ignore[assignment]
+        probe=lambda reader: ProbeResult.detected(decode_cpuid(0x410FC240))
+    )
+    session.probe()
+    context = collect_target_context(session, _core, lambda: "unused")
+    assert context["cpuid"]["value"] is None
+    assert "not bound to selected inferior" in context["cpuid"]["unavailable_reason"]

@@ -403,7 +403,14 @@ and 32 unique register names are accepted. `include_stack` defaults to false;
 when true it requires exactly one stack range and explicit register names.
 `include_decoded_info` defaults to true. The model must provide the relevant
 identification and fault-status ranges; the gateway does not infer extra
-addresses or read a stack automatically.
+addresses or read a stack automatically. Alternatively, explicitly set
+`use_cached_cpuid` to true to reuse the current context's CPUID from the
+architecture probe. It defaults to false and does not perform a new read.
+The option requires an available, context-bound CPUID and auditor approval;
+the approval displays its value and source. The server verifies the cached
+probe again during decoding, rejects conflicts with any captured CPUID bytes,
+and identifies the reused value in the result. An older server that does not
+support this option fails explicitly.
 
 Before any capture, the gateway validates and assesses the complete plan.
 Approval identifies the exact named register read, each memory range, and the

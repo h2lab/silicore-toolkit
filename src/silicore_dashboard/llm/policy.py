@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .composites.core import expand_composite_plan
+from .composites.fault import cached_cpuid
 from .contracts import (
     ActionEffect,
     ActionPlan,
@@ -230,6 +231,15 @@ class ProtectionPolicy:
                 ("reading target register values is target access, not catalogue metadata",),
             )
         if call.name == "fault_decode":
+            if call.tool_call().arguments["use_cached_cpuid"]:
+                try:
+                    cached_cpuid(context)
+                except ValueError as error:
+                    return PolicyDecision(PolicyOutcome.DENY, (str(error),))
+                return PolicyDecision(
+                    PolicyOutcome.REQUIRE_APPROVAL,
+                    ("reuse the context's previously observed CPUID without a new target read",),
+                )
             return PolicyDecision(
                 PolicyOutcome.ALLOW,
                 ("decode previously captured data without additional target reads",),

@@ -714,7 +714,12 @@ target memory, registers or symbols. Supply `memory`, an array of at most 16
 non-overlapping objects with integer `address` and lowercase hexadecimal
 `bytes` (at most 4096 bytes total); `registers`, an object mapping names to
 integer values; `architecture`, a string or `null`; and boolean
-`include_stack` and `include_decoded_info`. Missing inputs are reported in
+`include_stack` and `include_decoded_info`. Optionally, `cached_cpuid` is an
+unsigned 32-bit integer requesting reuse of the matching CPUID from the
+current context-bound architecture probe. It does not read the target; a
+missing, stale or mismatched probe, or captured bytes conflicting with CPUID,
+produces an error. When used, `reused_identification` records its value and
+source separately from the captured observations. Missing inputs are reported in
 `missing_memory` and `missing_registers`. The decoder interprets captured
 words as little-endian; it does not detect the target byte order. Errors are
 returned in an `error` field. Both methods accept an optional `timeout`.

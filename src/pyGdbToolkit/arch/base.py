@@ -34,6 +34,11 @@ class TargetDescription:
         """Return identification registers already observed by the architecture probe."""
         return ()
 
+    @property
+    def identification_memory(self) -> tuple[tuple[str, int, bytes], ...]:
+        """Return memory-backed identification registers and their observed bytes."""
+        return ()
+
 
 @dataclass(frozen=True)
 class RegisterValue:

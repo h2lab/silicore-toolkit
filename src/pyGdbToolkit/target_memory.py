@@ -95,6 +95,11 @@ class TargetMemoryReader:
             raise TargetReadError(0, 0, f"could not select inferior: {error}") from error
 
     @property
+    def inferior(self) -> gdb.Inferior:
+        """Return the inferior to which this reader is bound."""
+        return self._inferior
+
+    @property
     def architecture_name(self) -> str | None:
         """Return the bound inferior's GDB architecture without accessing memory."""
         architecture = getattr(self._inferior, "architecture", None)

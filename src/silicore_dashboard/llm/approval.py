@@ -79,6 +79,11 @@ def create_approval_request(
                         "architecture_from_context": context.architecture.value,
                         "include_stack": call.tool_call().arguments["include_stack"],
                         "include_decoded_info": call.tool_call().arguments["include_decoded_info"],
+                        "cached_cpuid_from_context": (
+                            asdict(context.cpuid)
+                            if call.tool_call().arguments["use_cached_cpuid"]
+                            else None
+                        ),
                         "note": "capture values are only known after the approved reads",
                     }
                     if call.name == "fault_decode"

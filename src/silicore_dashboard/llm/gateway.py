@@ -21,7 +21,7 @@ from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_work
 
 from .approval import AuditorApprover, create_approval_request
 from .composites.core import CompositePlan, expand_composite_plan
-from .composites.fault import decode_arguments, register_values
+from .composites.fault import cached_cpuid, decode_arguments, register_values
 from .composites.peripheral import (
     expand_peripheral_plan,
     prepare_metadata_plan,
@@ -638,6 +638,12 @@ class ToolGateway:
         with trace.span("gateway.validate", steps=len(plan.steps)):
             prepared = _prepare_plan(plan, self._catalogue)
         calls = prepared.calls
+        for call in calls:
+            if call.name == "fault_decode" and call.tool_call().arguments["use_cached_cpuid"]:
+                try:
+                    cached_cpuid(context)
+                except ValueError as error:
+                    raise GatewayError(str(error)) from error
         if any(
             call.name == "svd_read_register" and call.call_id not in prepared_reads
             for call in calls
@@ -948,6 +954,14 @@ class ToolGateway:
                         elif call.name == "fault_decode":
                             if not isinstance(response, dict) or "error" in response:
                                 raise ValueError(f"fault decoder failed: {response}")
+                            if call.tool_call().arguments["use_cached_cpuid"] and response.get(
+                                "reused_identification"
+                            ) != {
+                                "name": "CPUID",
+                                "value": f"0x{cached_cpuid(context):08X}",
+                                "source": "architecture-probe",
+                            }:
+                                raise ValueError("fault decoder did not confirm cached CPUID reuse")
                             if (
                                 not isinstance(response.get("available"), bool)
                                 or not isinstance(response.get("missing_memory"), list)
