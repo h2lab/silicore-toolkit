@@ -36,7 +36,9 @@ class ToolValidationError(ValueError):
 @dataclass(frozen=True)
 class _Parameter:
     name: str
-    kind: Literal["string", "text", "integer", "number", "boolean", "string_array", "address"]
+    kind: Literal[
+        "string", "text", "integer", "number", "boolean", "string_array", "address", "fault_ranges"
+    ]
     description: str
     required: bool = True
     minimum: int | float = 0
@@ -47,6 +49,26 @@ class _Parameter:
     choices: tuple[str, ...] = ()
 
     def schema(self) -> JsonObject:
+        if self.kind == "fault_ranges":
+            return {
+                "type": "array",
+                "description": self.description,
+                "maxItems": 16,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "address": {
+                            "type": "string",
+                            "pattern": _HEX_ADDRESS_PATTERN,
+                            "maxLength": 18,
+                        },
+                        "length": {"type": "integer", "minimum": 1, "maximum": 4096},
+                        "role": {"type": "string", "enum": ["status", "stack"]},
+                    },
+                    "required": ["address", "length", "role"],
+                    "additionalProperties": False,
+                },
+            }
         if self.kind == "address":
             return {
                 "type": "string",
@@ -88,7 +110,30 @@ class _Parameter:
 
     def validate(self, value: JsonValue) -> None:
         valid = False
-        if self.kind == "address":
+        if self.kind == "fault_ranges":
+            valid = isinstance(value, list) and len(value) <= 16
+            if valid and isinstance(value, list):
+                for item in value:
+                    if not isinstance(item, dict) or set(item) != {"address", "length", "role"}:
+                        valid = False
+                        break
+                    address, length, role = item["address"], item["length"], item["role"]
+                    if (
+                        not (
+                            isinstance(address, str)
+                            and re.fullmatch(_HEX_ADDRESS_PATTERN, address) is not None
+                            or isinstance(address, int)
+                            and not isinstance(address, bool)
+                            and 0 <= address < 2**64
+                        )
+                        or not isinstance(length, int)
+                        or isinstance(length, bool)
+                        or not 1 <= length <= 4096
+                        or role not in ("status", "stack")
+                    ):
+                        valid = False
+                        break
+        elif self.kind == "address":
             valid = (
                 isinstance(value, str) and re.fullmatch(_HEX_ADDRESS_PATTERN, value) is not None
             ) or (
@@ -203,6 +248,66 @@ _COMPOSITE_TOOLS = (
                 False,
                 default=False,
             ),
+        ),
+    ),
+    _Tool(
+        "inspect_fault",
+        "Decode a fault using only explicitly selected memory ranges and CPU registers.",
+        "local.composite.fault",
+        parameters=(
+            _Parameter(
+                "ranges",
+                "fault_ranges",
+                "Exact, non-overlapping memory ranges; include architecture identification and "
+                "the relevant fault status. Never scan or infer extra ranges.",
+            ),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Explicit CPU register names.",
+                False,
+                max_length=64,
+                max_items=32,
+            ),
+            _Parameter(
+                "include_stack", "boolean", "Decode the selected stack range.", False, default=False
+            ),
+            _Parameter(
+                "include_decoded_info", "boolean", "Include diagnostic panels.", False, default=True
+            ),
+        ),
+    ),
+    _Tool(
+        "diagnostic_registers",
+        "Read explicitly named CPU register values.",
+        "diagnostics.registers",
+        (ActionEffect.OBSERVE,),
+        (
+            _Parameter(
+                "names", "string_array", "Exact CPU register names.", max_length=64, max_items=32
+            ),
+        ),
+    ),
+    _Tool(
+        "fault_decode",
+        "Decode approved captured observations without reading the target.",
+        "local.fault.decode",
+        parameters=(
+            _Parameter(
+                "memory_sources",
+                "string_array",
+                "Prior memory call IDs.",
+                max_length=128,
+                max_items=16,
+            ),
+            _Parameter(
+                "register_source", "string", "Prior register call ID.", False, max_length=128
+            ),
+            _Parameter(
+                "architecture", "string", "Target architecture metadata.", False, max_length=128
+            ),
+            _Parameter("include_stack", "boolean", "Decode captured stack."),
+            _Parameter("include_decoded_info", "boolean", "Include diagnostic panels."),
         ),
     ),
     _Tool(
@@ -742,6 +847,41 @@ class ToolCatalogue:
                     or address + length > 2**64
                 ):
                     raise ToolValidationError("invalid prepared SVD register read")
+        elif tool.name == "inspect_fault":
+            ranges = arguments["ranges"]
+            if not isinstance(ranges, list):
+                raise ToolValidationError("fault ranges must be a list")
+            normalized_ranges: list[JsonValue] = []
+            bounds: list[tuple[int, int]] = []
+            stack_count = 0
+            total = 0
+            for item in ranges:
+                if not isinstance(item, dict):
+                    raise ToolValidationError("invalid fault range")
+                address, length, role = item["address"], item["length"], item["role"]
+                if isinstance(address, str):
+                    address = int(address, 16)
+                if not isinstance(address, int) or not isinstance(length, int):
+                    raise ToolValidationError("invalid fault range bounds")
+                if address + length > 2**64:
+                    raise ToolValidationError("fault range exceeds the address domain")
+                if any(address < end and start < address + length for start, end in bounds):
+                    raise ToolValidationError("fault ranges must not overlap")
+                bounds.append((address, address + length))
+                total += length
+                stack_count += int(role == "stack")
+                normalized_ranges.append({"address": address, "length": length, "role": role})
+            if total > 4096 or stack_count > 1:
+                raise ToolValidationError("fault ranges exceed their limits")
+            if bool(stack_count) != arguments["include_stack"]:
+                raise ToolValidationError("include_stack requires exactly one explicit stack range")
+            registers = arguments.get("registers", [])
+            if not ranges and not registers:
+                raise ToolValidationError("fault inspection needs explicit captured inputs")
+            if arguments["include_stack"] and not registers:
+                raise ToolValidationError("stack decoding needs explicit CPU register names")
+            arguments["ranges"] = normalized_ranges
+            params["ranges"] = normalized_ranges
         elif tool.name == "memory_read":
             address, length = arguments["address"], arguments["length"]
             if not isinstance(address, int) or not isinstance(length, int):
@@ -781,6 +921,23 @@ class ToolCatalogue:
             if tool.name == "mi_command" and not raw_command.startswith("-"):
                 raise ToolValidationError("MI command must start with '-'")
             params["command"] = tool.prefix + raw_command
+        if tool.name in ("inspect_fault", "diagnostic_registers"):
+            diagnostic_names = arguments.get(
+                "registers" if tool.name == "inspect_fault" else "names", []
+            )
+            if (
+                not isinstance(diagnostic_names, list)
+                or any(
+                    not isinstance(name, str)
+                    or re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name) is None
+                    for name in diagnostic_names
+                )
+                or len({name.casefold() for name in diagnostic_names if isinstance(name, str)})
+                != len(diagnostic_names)
+            ):
+                raise ToolValidationError("invalid diagnostic register names")
+            if tool.name == "diagnostic_registers" and not diagnostic_names:
+                raise ToolValidationError("diagnostic register selection must not be empty")
         timeout = arguments["timeout"]
         if not isinstance(timeout, (int, float)):
             raise ToolValidationError("timeout must be a number")

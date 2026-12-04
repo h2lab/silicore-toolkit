@@ -1118,6 +1118,56 @@ def test_svd_agent_rpc_validates_arguments_and_escapes_gdb_input(tmp_path: Path)
     asyncio.run(exercise())
 
 
+def test_diagnostic_capture_rpc_validates_before_dispatch(tmp_path: Path) -> None:
+    """Only explicit register names and bounded captures reach the fixed GDB functions."""
+    server, _ = _server(tmp_path)
+
+    class DiagnosticMiSession(FakeMiSession):
+        async def console(self, command: str, timeout: float = 30.0) -> MiResult:
+            self.calls.append(("console", command, timeout))
+            return MiResult("done", "done", ('PYGDBSERVER_DIAGNOSTIC_CAPTURE_JSON:{"ok":true}',))
+
+    agent = DiagnosticMiSession()
+    server.mi = agent  # type: ignore[assignment]
+
+    async def exercise() -> None:
+        result, _ = await server._dispatch("diagnostics.registers", {"names": ["pc", "lr"]})
+        assert result == {"ok": True}
+        assert "capture_registers" in agent.calls[-1][1]
+        for names in ([], ["pc", "PC"], ["pc'); print('injected"], [True]):
+            with pytest.raises(ValueError):
+                await server._dispatch("diagnostics.registers", {"names": names})
+        params = {
+            "memory": [{"address": 0xE000ED00, "bytes": "40c20f41"}],
+            "registers": {"lr": 0xFFFFFFFD},
+            "architecture": "arm'quoted",
+            "include_stack": False,
+            "include_decoded_info": True,
+        }
+        result, _ = await server._dispatch("diagnostics.decode_fault", params)
+        assert result == {"ok": True}
+        assert "decode_fault_request" in agent.calls[-1][1]
+        assert repr(params) in agent.calls[-1][1]
+        for invalid in (
+            {**params, "memory": [{"address": 0, "bytes": "0g"}]},
+            {
+                **params,
+                "memory": [
+                    {"address": 0x1000, "bytes": "0102"},
+                    {"address": 0x1001, "bytes": "03"},
+                ],
+            },
+            {**params, "registers": {"lr": True}},
+            {**params, "include_stack": 1},
+            {**params, "extra": True},
+        ):
+            with pytest.raises(ValueError):
+                await server._dispatch("diagnostics.decode_fault", invalid)
+        assert len(agent.calls) == 2
+
+    asyncio.run(exercise())
+
+
 def test_core_rpc_returns_structured_metadata(tmp_path: Path) -> None:
     """CLI and dedicated RPC select through the same GDB-side runtime."""
     core = {

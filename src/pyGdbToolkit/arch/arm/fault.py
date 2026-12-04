@@ -233,11 +233,20 @@ class CortexMFaultCollector:
         lr = read_register(("lr", "r14"))
         xpsr = read_register(("xpsr",))
         ipsr_value = read_register(("ipsr",))
-        ipsr = ipsr_value & 0x1FF if ipsr_value is not None else (xpsr or 0) & 0x1FF
+        ipsr = (
+            ipsr_value & 0x1FF
+            if ipsr_value is not None
+            else xpsr & 0x1FF if xpsr is not None else None
+        )
         scb = read_scb(reader, target, cpuid_value=target.raw_cpuid)
         stacked_frame: StackedFrame | str | None = None
-        active_or_unknown = ipsr != 0 or (ipsr_value is None and xpsr is None)
-        if active_or_unknown and lr is not None and _is_exc_return(lr):
+        active_or_unknown = ipsr is None or ipsr != 0
+        if (
+            (access is None or access.include_stack)
+            and active_or_unknown
+            and lr is not None
+            and _is_exc_return(lr)
+        ):
             uses_psp = bool(lr & (1 << 2))
             sp_name = "PSP" if uses_psp else "MSP"
             sp = read_register(_stack_register_names(lr, sp_name))
@@ -270,18 +279,22 @@ class CortexMFaultCollector:
     @staticmethod
     def _overview_table(
         target: CortexMTargetDescription,
-        ipsr: int,
+        ipsr: int | None,
         pc: int | None,
         lr: int | None,
         xpsr: int | None,
         resolve: Callable[[int], str],
     ) -> DiagnosticTable:
         """Build the established overview as generic table data."""
-        exception = _EXCEPTION_NAMES.get(ipsr, f"Interrupt #{ipsr}")
+        exception = _EXCEPTION_NAMES.get(ipsr, f"Interrupt #{ipsr}") if ipsr is not None else None
         exception_display = (
-            f"{exception} (Exception #{ipsr})"
-            if ipsr in (2, 3, 4, 5, 6, 7)
-            else "None (Thread Mode)" if ipsr == 0 else f"{exception} (#{ipsr})"
+            "Unknown"
+            if ipsr is None
+            else (
+                f"{exception} (Exception #{ipsr})"
+                if ipsr in (2, 3, 4, 5, 6, 7)
+                else "None (Thread Mode)" if ipsr == 0 else f"{exception} (#{ipsr})"
+            )
         )
         rows: list[DiagnosticTableRow] = [
             DiagnosticTableRow(
@@ -294,7 +307,11 @@ class CortexMFaultCollector:
             DiagnosticTableRow(
                 (
                     "Execution Mode",
-                    "HANDLER (in exception)" if ipsr else "THREAD (normal execution)",
+                    (
+                        "Unknown"
+                        if ipsr is None
+                        else "HANDLER (in exception)" if ipsr else "THREAD (normal execution)"
+                    ),
                 )
             ),
             DiagnosticTableRow(
