@@ -15,12 +15,14 @@ from silicore_dashboard.llm.context import RpcRequester
 
 async def _push(client: RpcRequester, transcript: Transcript) -> bool:
     lines = transcript.answers[-1].strip().splitlines() if transcript.answers else []
+    final = lines[-1].strip() if lines else ""
+    if final.startswith("**") and final.endswith("**"):
+        final = final[2:-2].strip()
     return bool(
-        lines
-        and re.fullmatch(
+        re.fullmatch(
             r"final:\s*push\s*\{\s*(?:r3\s*,\s*lr|lr\s*,\s*r3)\s*\}"
             r"\s*;\s*sp\s*-\s*(?:8|0x8)\s*bytes?\.?",
-            lines[-1],
+            final,
             re.IGNORECASE,
         )
     )

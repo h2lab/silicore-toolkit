@@ -77,6 +77,9 @@ the agent loads only the references it needs. The included `arm-cortex-m`
 skill and custom skill directories are described in the
 [LLM integration guide](doc/llm.md#skills).
 
+The optional `silicore-toolkit[disassembly]` extra adds local Thumb disassembly
+for explicitly selected code captures; see the [agent guide](doc/agent.md).
+
 ## Run the tests with tox
 
 ```console

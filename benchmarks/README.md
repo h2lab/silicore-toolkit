@@ -166,7 +166,7 @@ files belong in scenario files kept outside the repository; they can import
 
 `cortex_m_skills.py` adds separate skill-relevant scenarios without changing
 that baseline. S14 decodes the Thumb bytes at `0x08000ffc` and checks a
-memory-read call and the instruction's register and stack effects. Its oracle
+successful memory-read result and the instruction's register and stack effects. Its oracle
 rejects the run if those bytes are not `08b5`; it requires the benchmark
 firmware containing that fixture. S15 combines a live `RCC_CR` read with a
 knowledge search, and checks the value and MSI mention. Its oracle does not

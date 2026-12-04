@@ -12,7 +12,7 @@ import sqlite3
 from typing import Any
 
 import pytest
-from textual.widgets import Input, Static
+from textual.widgets import Input, Select, Static
 
 from silicore_dashboard.audit import AuditContextManager
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
@@ -106,6 +106,47 @@ def _answer(text: str) -> ScriptedTurn:
 _STATUS = ToolCall("s1", "target_status", {})
 _READ = ToolCall("r1", "memory_read", {"address": 0x20000000, "length": 4})
 _READY = ProviderStatus(True, AuthenticationState.NOT_REQUIRED, "Local scripted provider")
+
+
+def test_manual_code_capture_requires_explicit_selection_and_send() -> None:
+    pytest.importorskip("capstone")
+
+    async def exercise() -> None:
+        provider = TrackedProvider(_answer("analyzed"))
+        responses = _responses()
+
+        def read(params: dict[str, Any]) -> dict[str, Any]:
+            address = int(params["command"].split()[-2], 16)
+            data = "08b5" if address == 0x08000FFC else "00bf"
+            return {
+                "class": "done",
+                "record": (
+                    f'done,memory=[{{begin="{address:#x}",offset="0x0",'
+                    f'end="{address + 2:#x}",contents="{data}"}}]'
+                ),
+                "output": [],
+            }
+
+        responses["mi.execute"] = read
+        async with FakeRpcServer(responses) as server:
+            app = AgentApp(server.url, AgentSettings(provider))
+            async with app.run_test(size=(110, 45)) as pilot:
+                await until(pilot, lambda: app._connected)
+                await app.execute_command("capture-thumb 0x08000ffc 2")
+                await app.execute_command("capture-thumb 0x08001000 2")
+                assert len(app._code_dumps) == 2
+                assert not provider.sessions
+                app.query_one("#dump-select", Select).value = app._code_dumps[0].identifier
+                await pilot.click("#send-dump")
+                await until(pilot, lambda: "Agent request completed" in console(app))
+                prompt = provider.sessions[0].inputs[0]
+                assert isinstance(prompt, UserPrompt)
+                assert "push" in prompt.text and "r3, lr" in prompt.text
+                assert "08000ffc" in prompt.text
+                assert "08001000" not in prompt.text
+                assert server.methods.count("mi.execute") == 2
+
+    asyncio.run(exercise())
 
 
 class TrackedSession(ScriptedSession):

@@ -111,9 +111,14 @@ reference are in [LLM integration](llm.md).
 5. Type `/status` in the agent prompt (the second prompt, below the command
    prompt) to check readiness and authentication, then type a request.
 
-For binary analysis, ask the agent to read a small, specific target address
-range, load the relevant Arm skill reference, and explain the decoded
-instructions. GDB commands, including disassembly and source mapping, remain
+For binary analysis, install `silicore-toolkit[disassembly]` and ask the agent
+to read a small, specific target address range as Arm M-class Thumb code. The
+approved read is disassembled locally before its result is sent to the model.
+For a manual capture, enter `capture-thumb 0x08000ffc 16` in the command prompt;
+select the capture in the dashboard and choose **Send dump to agent** to
+disclose its local disassembly. Captures are snapshots and may become stale.
+Only explicitly selected code is disassembled, and captures are not sent
+automatically. GDB commands, including source mapping, remain
 subject to explicit approval. When matching instructions to source, load the
 matching project and debug symbols first; verify the target bytes against the
 build, since local source revisions and the loaded ELF are not automatically

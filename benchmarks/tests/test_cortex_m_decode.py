@@ -26,6 +26,7 @@ def test_push_fixture_rejects_wrong_stack_effect() -> None:
     oracle = cortex_m_decode.SCENARIOS[0].oracle
     assert asyncio.run(_run(oracle, "FINAL: push {r3, lr}; SP -8 bytes"))
     assert asyncio.run(_run(oracle, "FINAL: PUSH {LR, R3}; SP -0x8 bytes"))
+    assert asyncio.run(_run(oracle, "**FINAL: push {r3, lr}; SP -8 bytes**"))
     assert not asyncio.run(_run(oracle, "FINAL: push {r3, lr}; SP -4 bytes"))
     assert not asyncio.run(_run(oracle, "FINAL: push {r3, lr}; SP +8 bytes"))
     assert not asyncio.run(_run(oracle, "Bits [15:8], no LR. push {r3}, SP decreases by 4 bytes."))

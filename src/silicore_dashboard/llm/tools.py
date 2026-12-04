@@ -3,7 +3,7 @@
 
 """Fixed tool routes, argument schemas and locally owned effect classifications."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import base64
 import json
 import math
@@ -18,6 +18,7 @@ from silicore_dashboard.workspace import (
 )
 
 from .contracts import ActionEffect, JsonObject, JsonValue, ToolCall, ToolDefinition
+from .disassembly import MAX_THUMB_BYTES, available
 from .skills import SkillError, validate_skill_arguments
 from .sources import SourceError, validate_source_arguments
 
@@ -42,6 +43,7 @@ class _Parameter:
     max_length: int = MAX_COMMAND_CHARACTERS
     max_items: int = 0
     default: int | float | None = None
+    choices: tuple[str, ...] = ()
 
     def schema(self) -> JsonObject:
         if self.kind == "address":
@@ -79,6 +81,8 @@ class _Parameter:
             result.update(minimum=self.minimum, maximum=self.maximum)
         if self.default is not None:
             result["default"] = self.default
+        if self.choices:
+            result["enum"] = list(self.choices)
         return result
 
     def validate(self, value: JsonValue) -> None:
@@ -117,6 +121,8 @@ class _Parameter:
                 and (not isinstance(value, float) or math.isfinite(value))
             )
         if not valid:
+            raise ToolValidationError(f"invalid argument {self.name}: expected {self.schema()}")
+        if self.choices and value not in self.choices:
             raise ToolValidationError(f"invalid argument {self.name}: expected {self.schema()}")
 
 
@@ -404,6 +410,14 @@ _SKILL_TOOLS = (
     ),
 )
 
+_INSTRUCTION_SET = _Parameter(
+    "instruction_set",
+    "string",
+    "Set to thumb only when reading Arm M-class code; it is disassembled locally before return.",
+    False,
+    max_length=5,
+    choices=("thumb",),
+)
 _KNOWLEDGE_TOOLS = (
     _Tool(
         "knowledge_search",
@@ -510,12 +524,35 @@ class ToolCatalogue:
     def __init__(self, *, include_knowledge: bool = False, include_skills: bool = False) -> None:
         self._include_knowledge = include_knowledge
         self._include_skills = include_skills
+        self._include_disassembly = available()
+
+    def _base_tools(self) -> tuple[_Tool, ...]:
+        if not self._include_disassembly:
+            return _TOOLS
+        return tuple(
+            (
+                replace(
+                    tool,
+                    description=(
+                        tool.description
+                        + " For known Arm M-class Thumb code, set instruction_set to thumb "
+                        "to disassemble the same approved read locally. Use returned halfwords "
+                        "for the encoding; do not infer bit fields without a reference."
+                    ),
+                    parameters=(*tool.parameters, _INSTRUCTION_SET),
+                )
+                if tool.name == "memory_read"
+                else tool
+            )
+            for tool in _TOOLS
+        )
 
     def definitions(
         self, *, include_sources: bool = False, include_knowledge: bool | None = None
     ) -> tuple[ToolDefinition, ...]:
         """Return detached tool definitions without executable callbacks or a transport."""
-        tools: tuple[_Tool, ...] = _TOOLS + _SOURCE_TOOLS if include_sources else _TOOLS
+        base = self._base_tools()
+        tools: tuple[_Tool, ...] = base + _SOURCE_TOOLS if include_sources else base
         knowledge_enabled = (
             self._include_knowledge if include_knowledge is None else include_knowledge
         )
@@ -527,7 +564,7 @@ class ToolCatalogue:
 
     def prepare(self, call: ToolCall) -> PreparedCall:
         """Validate arguments, apply defaults and freeze the exact RPC invocation."""
-        tools: tuple[_Tool, ...] = _TOOLS + _SOURCE_TOOLS
+        tools: tuple[_Tool, ...] = self._base_tools() + _SOURCE_TOOLS
         if self._include_knowledge:
             tools += _KNOWLEDGE_TOOLS
         if self._include_skills:
@@ -559,6 +596,13 @@ class ToolCatalogue:
                 raise ToolValidationError("memory reads require integer address and length")
             if address + length > 2**64:
                 raise ToolValidationError("memory range must not exceed 2**64")
+            if arguments.get("instruction_set") == "thumb" and (
+                address % 2 or length > MAX_THUMB_BYTES or address + length > 2**32
+            ):
+                raise ToolValidationError(
+                    f"Thumb code requires a halfword-aligned 32-bit range of at most "
+                    f"{MAX_THUMB_BYTES} bytes"
+                )
             params = {
                 "command": f"-data-read-memory-bytes 0x{address:x} {length}",
                 "timeout": arguments["timeout"],

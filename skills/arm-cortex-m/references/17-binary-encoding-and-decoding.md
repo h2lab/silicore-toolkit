@@ -63,6 +63,11 @@ Miscellaneous block 0xBxxx:
 | 0xBF00/10/20/30/40 | NOP/YIELD/WFE/WFI/SEV |
 | 0xBFxy (y≠0) | IT block: x = firstcond, y = mask `[v7]` |
 
+For the 16-bit `PUSH` encoding `1011 010M register_list`, bits [7:0] are a
+mask for R0–R7, and bit [8] (`M`) adds LR. Each selected register consumes
+four bytes on the full-descending stack. For example, halfword `0xB508`
+selects R3 and LR, so `PUSH {R3, LR}` decreases SP by eight bytes.
+
 Register fields in most 16-bit encodings: Rd/Rt = bits [2:0],
 Rn = [5:3], Rm = [8:6]; imm8 encodings use Rd = [10:8].
 

@@ -367,7 +367,30 @@ determine the target's byte order. If the record cannot be decoded or does not
 cover the requested range, `words_32.unavailable_reason` explains why; the raw
 result remains available. The added word arrays increase the size of large
 results and may contribute to the gateway result size limit. This limit is not
-permission to read MMIO. All tools have an
+permission to read MMIO.
+
+With the optional `silicore-toolkit[disassembly]` extra installed, `memory_read`
+also advertises `instruction_set: "thumb"` for explicitly identified Arm
+M-class code. This limits the read to 128 bytes at a halfword-aligned 32-bit
+address. After the same policy and approval checks as any memory read, the
+gateway disassembles the returned bytes locally and includes the instruction
+addresses, bytes, little-endian halfwords, mnemonics and operands in
+`disassembly`. Incomplete or
+unrecognized trailing bytes are explicitly reported; the decoder does not
+validate instruction availability on a specific core. No additional target
+read is performed, and data reads are not disassembled. The decoded output
+and raw memory result are disclosed to the provider.
+
+The manual `capture-thumb ADDRESS BYTES` dashboard command performs a bounded
+read as an explicit auditor action, not through the agent policy or its
+approval workflow; like other manual debugger commands, it can have target
+side effects. Captures remain in the dashboard until the
+auditor selects one and chooses **Send dump to agent**, which disassembles it
+locally and sends the result as a potentially stale snapshot. Captures may
+contain sensitive firmware; selecting and sending one discloses it to the
+configured provider. At most ten captures are retained in memory.
+
+All tools have an
 optional `timeout` in seconds (0.001-300, default 30); the client waits five
 additional seconds for the response. The parameter is forwarded to existing
 RPC methods; methods without server-side timeout support still use their

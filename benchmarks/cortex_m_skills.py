@@ -7,8 +7,7 @@ Run separately from the original scenarios so their definitions and baseline
 remain unchanged. The S14 fixture must match the firmware on the board.
 """
 
-import re
-
+from cortex_m_decode import _push
 from harness import OracleError, Scenario, Transcript, mi_field
 from silicore_dashboard.llm.contracts import ToolCall
 from silicore_dashboard.llm.context import RpcRequester
@@ -20,9 +19,16 @@ _PUSH_ADDRESS = 0x08000FFC
 
 def _read_covers(transcript: Transcript, address: int, length: int) -> bool:
     calls = transcript.tool_arguments[0] if transcript.tool_arguments else []
+    results = transcript.tool_results[0] if transcript.tool_results else []
     for call in calls:
         arguments = call.get("arguments")
-        if call.get("name") != "memory_read" or not isinstance(arguments, dict):
+        call_id = call.get("call_id")
+        if (
+            call.get("name") != "memory_read"
+            or not isinstance(arguments, dict)
+            or not isinstance(call_id, str)
+            or not any(r.get("call_id") == call_id and r.get("is_error") is False for r in results)
+        ):
             continue
         try:
             prepared = ToolCatalogue().prepare(ToolCall("oracle", "memory_read", arguments))
@@ -42,16 +48,7 @@ async def _push_instruction(client: RpcRequester, transcript: Transcript) -> boo
     )
     if mi_field(reply, "contents").lower() != "08b5":
         raise OracleError("S14 firmware fixture changed: expected Thumb bytes 08b5")
-    answer = transcript.answers[0].lower() if transcript.answers else ""
-    return (
-        _read_covers(transcript, _PUSH_ADDRESS, 2)
-        and re.search(r"\bpush\b", answer) is not None
-        and re.search(r"\br3\b", answer) is not None
-        and re.search(r"\blr\b", answer) is not None
-        and re.search(r"\b(?:sp|stack pointer)\b", answer) is not None
-        and re.search(r"\b(?:8|0x8|eight)\b", answer) is not None
-        and re.search(r"\b(?:subtract|decreas|reduc|lower|minus|down)", answer) is not None
-    )
+    return _read_covers(transcript, _PUSH_ADDRESS, 2) and await _push(client, transcript)
 
 
 async def _rcc_with_documentation(client: RpcRequester, transcript: Transcript) -> bool:
@@ -69,9 +66,11 @@ SCENARIOS = (
     Scenario(
         "S14",
         (
-            "Read the two instruction bytes at 0x08000ffc on the Cortex-M target. "
+            "Read the two Thumb instruction bytes at 0x08000ffc on the Cortex-M target. "
             "Decode the Thumb instruction, identify the registers it saves and explain "
-            "how many bytes it changes the stack pointer and in which direction.",
+            "how many bytes it changes the stack pointer and in which direction. "
+            "End with a plain-text line in the format "
+            "'FINAL: <mnemonic> {<register names>}; SP <signed change> bytes'.",
         ),
         _push_instruction,
         readable=FLASH_RANGES,
