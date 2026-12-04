@@ -47,6 +47,13 @@ from silicore_dashboard.llm.tools import (
             (ActionEffect.EXECUTION_CONTROL, ActionEffect.UNKNOWN),
         ),
         ("svd_peripherals", {}, "svd.peripherals", {}, (ActionEffect.OBSERVE,)),
+        (
+            "svd_peripherals",
+            {"peripheral": "RCC"},
+            "svd.peripherals",
+            {},
+            (ActionEffect.OBSERVE,),
+        ),
         ("toolkit_commands", {}, "toolkit.commands", {}, (ActionEffect.OBSERVE,)),
         ("toolkit_help", {}, "toolkit.help", {}, (ActionEffect.OBSERVE,)),
         (

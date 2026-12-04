@@ -103,6 +103,40 @@ def _result(call_id: str, response: object, command_result: bool) -> ToolResult:
     return ToolResult(call_id, content, is_error=response.get("class") == "error")
 
 
+def _filter_svd(response: object, peripheral: str) -> dict[str, object]:
+    if not isinstance(response, dict) or not isinstance(response.get("loaded"), bool):
+        raise ValueError("malformed SVD metadata response")
+    if response["loaded"] is False:
+        raise ValueError("no SVD device is loaded")
+    peripherals = response.get("peripherals")
+    if not isinstance(peripherals, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("name"), str) for item in peripherals
+    ):
+        raise ValueError("malformed SVD peripheral list")
+    if peripheral == "*":
+        if not all(
+            isinstance(item.get("registers"), list)
+            and isinstance(item.get("base_address"), int)
+            and not isinstance(item["base_address"], bool)
+            and item["base_address"] >= 0
+            for item in peripherals
+        ):
+            raise ValueError("malformed SVD peripheral metadata")
+        summaries = [
+            {
+                "name": item["name"],
+                "base_address": item["base_address"],
+                "register_count": len(item["registers"]),
+            }
+            for item in peripherals
+        ]
+        return {**response, "peripherals": summaries}
+    selected = [item for item in peripherals if item["name"].casefold() == peripheral.casefold()]
+    if not selected:
+        raise ValueError(f"SVD peripheral not found: {peripheral}")
+    return {**response, "peripherals": selected}
+
+
 @dataclass
 class _Trace:
     """Metrics labels and counters of one plan execution."""
@@ -390,6 +424,19 @@ class ToolGateway:
                             )
                         )
                         break
+                    peripheral = call.tool_call().arguments.get("peripheral")
+                    if call.name == "svd_peripherals" and isinstance(peripheral, str):
+                        try:
+                            response = _filter_svd(response, peripheral)
+                        except ValueError as error:
+                            results.append(
+                                ToolResult(
+                                    call.call_id,
+                                    json.dumps({"error": str(error)}, ensure_ascii=True),
+                                    is_error=True,
+                                )
+                            )
+                            break
                     result = trace.result(
                         step,
                         call.call_id,

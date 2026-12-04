@@ -306,6 +306,75 @@ def test_allow_routes_through_real_rpc_and_replaces_model_effect_claims() -> Non
     assert policy.plans[0].steps[1].call.arguments == {"command": "reset halt", "timeout": 30}
 
 
+def test_svd_peripheral_filter_runs_before_result_truncation() -> None:
+    peripherals = [
+        {"name": f"OTHER{i}", "description": "x" * 500, "registers": []}
+        for i in range(150)
+    ]
+    rcc = {"name": "RCC", "base_address": 0x46020C00, "registers": [{"name": "RCC_CR"}]}
+    response = {"loaded": True, "device": "STM32U5A5", "peripherals": peripherals + [rcc]}
+    assert len(json.dumps(response)) > MAX_RESULT_BYTES
+    requester = RecordingRequester(response=response)
+    policy = RecordingPolicy()
+
+    async def exercise() -> None:
+        (result,) = await ToolGateway(requester, policy).execute(
+            _plan(ToolCall("svd", "svd_peripherals", {"peripheral": "rcc"})), _context()
+        )
+        assert not result.is_error
+        assert json.loads(result.content) == {
+            "result": {"loaded": True, "device": "STM32U5A5", "peripherals": [rcc]},
+            "truncated": False,
+        }
+        assert requester.requests[-1][1] == {"timeout": 30}
+        assert policy.plans[0].steps[0].call.arguments["peripheral"] == "rcc"
+
+    asyncio.run(exercise())
+
+
+def test_svd_peripheral_names_can_be_listed_without_register_details() -> None:
+    response = {
+        "loaded": True,
+        "device": "STM32U5A5",
+        "peripherals": [{"name": "RCC", "base_address": 123, "registers": [{"name": "CR"}]}],
+    }
+
+    async def exercise() -> None:
+        requester = RecordingRequester(response=response)
+        (result,) = await ToolGateway(requester, RecordingPolicy()).execute(
+            _plan(ToolCall("svd", "svd_peripherals", {"peripheral": "*"})), _context()
+        )
+        assert not result.is_error
+        assert json.loads(result.content)["result"]["peripherals"] == [
+            {"name": "RCC", "base_address": 123, "register_count": 1}
+        ]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        ({"loaded": False, "device": None, "peripherals": []}, "no SVD"),
+        ({"loaded": 1, "device": "test", "peripherals": []}, "malformed"),
+        ({"loaded": True, "device": "test", "peripherals": []}, "not found"),
+        ({"loaded": True, "device": "test", "peripherals": [{"name": None}]}, "malformed"),
+    ],
+)
+def test_svd_peripheral_filter_reports_missing_or_invalid_data(
+    response: dict[str, Any], message: str
+) -> None:
+    async def exercise() -> None:
+        requester = RecordingRequester(response=response)
+        (result,) = await ToolGateway(requester, RecordingPolicy()).execute(
+            _plan(ToolCall("svd", "svd_peripherals", {"peripheral": "RCC"})), _context()
+        )
+        assert result.is_error
+        assert message in json.loads(result.content)["error"]
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("outcome", [None, PolicyOutcome.DENY, PolicyOutcome.REQUIRE_APPROVAL])
 def test_missing_policy_denial_and_required_approval_block_all_rpc(
     outcome: PolicyOutcome | None,

@@ -174,8 +174,18 @@ _TOOLS = (
     ),
     _Tool(
         "svd_peripherals",
-        "Read loaded SVD metadata; no peripheral memory is read.",
+        "Read loaded SVD metadata; no peripheral memory is read. Use peripheral='*' to list "
+        "names and addresses, or specify an exact peripheral name to retrieve its registers.",
         "svd.peripherals",
+        parameters=(
+            _Parameter(
+                "peripheral",
+                "string",
+                "Exact peripheral name, case-insensitive, or * to list.",
+                False,
+                max_length=128,
+            ),
+        ),
     ),
     _Tool("toolkit_commands", "List the loaded toolkit commands.", "toolkit.commands"),
     _Tool(
@@ -453,6 +463,8 @@ class ToolCatalogue:
                 raise ToolValidationError(str(error)) from error
         elif tool.name.startswith("workspace_"):
             params = _workspace_params(tool.name, arguments)
+        elif tool.name == "svd_peripherals":
+            params.pop("peripheral", None)
         elif tool.name == "memory_read":
             address, length = arguments["address"], arguments["length"]
             if not isinstance(address, int) or not isinstance(length, int):

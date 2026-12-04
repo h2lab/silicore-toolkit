@@ -157,7 +157,10 @@ context and, with `FILE`, writes its JSON document to that local file.
 
 When the agent is enabled, each new conversation receives a fresh audit
 context, [masked](#masking-before-disclosure) like the target snapshot, as
-data, not instructions. Copilot and OpenAI-compatible providers include it in
+data, not instructions. Its SVD section contains device, peripheral count and
+truncation status, but omits the peripheral inventory. The full audit used for
+display and export remains unchanged; the agent can request a peripheral through
+`svd_peripherals`. Copilot and OpenAI-compatible providers include the context in
 their system instructions; OpenCode includes it in each generation prompt.
 It is counted in the context
 usage but not journaled in the store. After loading another project during a
@@ -309,6 +312,16 @@ reports an error instead of returning an unusable JSON preview.
 | `knowledge_search` | pyGdbKnowledge `POST /api/v1/search` with exact metadata filters | observe |
 | `knowledge_get_document` | pyGdbKnowledge document metadata and sections endpoints | observe |
 | `knowledge_get_section` | pyGdbKnowledge `GET /api/v1/documents/{id}/section/{id}` | observe |
+
+`svd_peripherals` accepts an optional `peripheral` argument for an exact,
+case-insensitive name lookup. Use `peripheral: "*"` to list peripheral names,
+base addresses and register counts without their register details.
+The dashboard filters the existing full server
+response locally before applying its result size limit; it does not reduce the
+RPC payload. A missing peripheral, unloaded SVD, or malformed inventory is
+reported as an error. Without the argument, the existing full-result behavior
+and size limit are unchanged; an exceptionally large filtered result can still
+be truncated.
 
 `memory_read` accepts a JSON integer address and length, rejects booleans and
 floats, and limits each read to 1-4096 bytes without overflowing the 64-bit
@@ -1324,7 +1337,7 @@ Opening an agent session records these stages:
 | `session.tool_schemas` | Building the tool catalogue. | `tools` |
 | `session.provider_open` | Opening the provider conversation. | |
 | `session.store` | Journaling the new session. | |
-| `session.context` | Event: composition of the context given to the provider, recorded before it is opened. | `instructions_chars` (system instructions, including the masked snapshot and audit context), `snapshot_raw_chars`, `snapshot_chars`, `audit_raw_chars`, `audit_chars` (before and after masking, `0` without audit context), `tools`, `tool_schema_chars`, `recollection_chars`, `estimated_tokens`, `estimated` |
+| `session.context` | Event: composition of the context given to the provider, recorded before it is opened. | `instructions_chars` (system instructions, including the masked snapshot and agent audit), `snapshot_raw_chars`, `snapshot_chars` (before and after masking), `audit_raw_chars` (full audit), `audit_chars` (projected and masked audit; both `0` without audit context), `tools`, `tool_schema_chars`, `recollection_chars`, `estimated_tokens`, `estimated` |
 
 Each request to the provider records these events, with the generation round
 in `round`: `0` for the auditor request, then one more per tool round:
