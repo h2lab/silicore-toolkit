@@ -165,10 +165,8 @@ def test_driver_reverse_engineering_by_peripheral_state_tracking(tmp_path: Path)
                 _call("m1", "memory_read", address=_USART2_CR1, length=4),
                 _call("g1", "register_values"),
             ),
-            _plan(
-                _call("w1", "gdb_command", command="watch *(unsigned int *)0x40004400"),
-                _call("c1", "gdb_command", command="continue"),
-            ),
+            _plan(_call("w1", "gdb_command", command="watch *(unsigned int *)0x40004400")),
+            _plan(_call("c1", "gdb_command", command="continue")),
             _plan(_call("m2", "memory_read", address=_USART2_CR1, length=4)),
             _answer("usart_init (usart.c:42) sets CR1 to 0x0D: UE, RE and TE enabled."),
         )
@@ -183,7 +181,9 @@ def test_driver_reverse_engineering_by_peripheral_state_tracking(tmp_path: Path)
                 assert _read(_USART2_CR1, 4) in first
                 assert "-data-list-register-values x" in first
                 watch = await decide(pilot, app, approve=True)
-                assert "gdb continue" in watch and "opaque command" in watch
+                assert "gdb watch" in watch and "opaque command" in watch
+                continuation = await decide(pilot, app, approve=True)
+                assert "gdb continue" in continuation
                 await decide(pilot, app, approve=True)
                 await until(pilot, lambda: "Agent request completed" in output(app))
                 console = output(app)
@@ -206,8 +206,8 @@ def test_driver_reverse_engineering_by_peripheral_state_tracking(tmp_path: Path)
             "gdb continue",
             _read(_USART2_CR1, 4),
         ]
-        assert "New value = 13" in json.dumps(_results(session, 3))
-        assert "0d000000" in json.dumps(_results(session, 4))
+        assert "New value = 13" in json.dumps(_results(session, 4))
+        assert "0d000000" in json.dumps(_results(session, 5))
         with ContextStore(store) as journal:
             kinds = [entry.kind for entry in journal.history(session.session_id)]
         assert kinds.count(EntryKind.TOOL_CALL) == 6
@@ -217,8 +217,8 @@ def test_driver_reverse_engineering_by_peripheral_state_tracking(tmp_path: Path)
     asyncio.run(exercise())
 
 
-def test_cycle_measurement_runs_as_one_approved_chain() -> None:
-    """A timing measurement chain is approved once, then executed in order."""
+def test_cycle_measurement_replans_after_commands() -> None:
+    """Timing measurements require fresh approvals after opaque commands."""
 
     async def exercise() -> None:
         target = Target()
@@ -231,7 +231,10 @@ def test_cycle_measurement_runs_as_one_approved_chain() -> None:
             _call("t2", "memory_read", address=_DWT_CYCCNT, length=4),
         )
         provider = RecordingProvider(
-            _plan(*chain, text="Measuring uart_send with DWT_CYCCNT\n"),
+            _plan(chain[0], text="Measuring uart_send with DWT_CYCCNT\n"),
+            _plan(chain[1]),
+            _plan(chain[2], chain[3]),
+            _plan(chain[4]),
             _answer("uart_send took 90000 cycles."),
         )
         async with FakeRpcServer(target.responses()) as server:
@@ -239,9 +242,10 @@ def test_cycle_measurement_runs_as_one_approved_chain() -> None:
             async with app.run_test(size=(120, 50)) as pilot:
                 await until(pilot, lambda: app._connected)
                 await type_agent(pilot, app, "How long does uart_send take?")
-                details = await decide(pilot, app, approve=True)
-                for call in chain:
-                    assert call.call_id in details
+                for calls in ((chain[0],), (chain[1],), (chain[2], chain[3]), (chain[4],)):
+                    details = await decide(pilot, app, approve=True)
+                    for call in calls:
+                        assert call.call_id in details
                 await until(pilot, lambda: "Agent request completed" in output(app))
                 assert "uart_send took 90000 cycles." in output(app)
         assert target.commands == [
@@ -251,8 +255,8 @@ def test_cycle_measurement_runs_as_one_approved_chain() -> None:
             "gdb finish",
             _read(_DWT_CYCCNT, 4),
         ]
-        results = json.dumps(_results(provider.sessions[0], 1))
-        assert results.index("10270000") < results.index("a0860100")
+        assert "10270000" in json.dumps(_results(provider.sessions[0], 3))
+        assert "a0860100" in json.dumps(_results(provider.sessions[0], 4))
 
     asyncio.run(exercise())
 

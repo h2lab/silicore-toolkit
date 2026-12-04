@@ -18,6 +18,7 @@ from silicore_dashboard.workspace import (
 )
 
 from .contracts import ActionEffect, JsonObject, JsonValue, ToolCall, ToolDefinition
+from .catalogue.blackbox import compact_catalogue, expand_call
 from .disassembly import MAX_THUMB_BYTES, available
 from .skills import SkillError, validate_skill_arguments
 from .sources import SourceError, validate_source_arguments
@@ -35,17 +36,40 @@ class ToolValidationError(ValueError):
 @dataclass(frozen=True)
 class _Parameter:
     name: str
-    kind: Literal["string", "text", "integer", "number", "string_array", "address"]
+    kind: Literal[
+        "string", "text", "integer", "number", "boolean", "string_array", "address", "fault_ranges"
+    ]
     description: str
     required: bool = True
     minimum: int | float = 0
     maximum: int | float = 0
     max_length: int = MAX_COMMAND_CHARACTERS
     max_items: int = 0
-    default: int | float | None = None
+    default: int | float | bool | None = None
     choices: tuple[str, ...] = ()
 
     def schema(self) -> JsonObject:
+        if self.kind == "fault_ranges":
+            return {
+                "type": "array",
+                "description": self.description,
+                "maxItems": 16,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "address": {
+                            "type": "string",
+                            "pattern": _HEX_ADDRESS_PATTERN,
+                            "maxLength": 18,
+                            "not": {"pattern": "[^0-9a-fA-FxX]"},
+                        },
+                        "length": {"type": "integer", "minimum": 1, "maximum": 4096},
+                        "role": {"type": "string", "enum": ["status", "stack"]},
+                    },
+                    "required": ["address", "length", "role"],
+                    "additionalProperties": False,
+                },
+            }
         if self.kind == "address":
             return {
                 "type": "string",
@@ -77,7 +101,7 @@ class _Parameter:
             result["not"] = {"pattern": r"[\u0000-\u001f\u007f]"}
         elif self.kind == "text":
             result["maxLength"] = self.max_length
-        else:
+        elif self.kind != "boolean":
             result.update(minimum=self.minimum, maximum=self.maximum)
         if self.default is not None:
             result["default"] = self.default
@@ -87,7 +111,30 @@ class _Parameter:
 
     def validate(self, value: JsonValue) -> None:
         valid = False
-        if self.kind == "address":
+        if self.kind == "fault_ranges":
+            valid = isinstance(value, list) and len(value) <= 16
+            if valid and isinstance(value, list):
+                for item in value:
+                    if not isinstance(item, dict) or set(item) != {"address", "length", "role"}:
+                        valid = False
+                        break
+                    address, length, role = item["address"], item["length"], item["role"]
+                    if (
+                        not (
+                            isinstance(address, str)
+                            and re.fullmatch(_HEX_ADDRESS_PATTERN, address) is not None
+                            or isinstance(address, int)
+                            and not isinstance(address, bool)
+                            and 0 <= address < 2**64
+                        )
+                        or not isinstance(length, int)
+                        or isinstance(length, bool)
+                        or not 1 <= length <= 4096
+                        or role not in ("status", "stack")
+                    ):
+                        valid = False
+                        break
+        elif self.kind == "address":
             valid = (
                 isinstance(value, str) and re.fullmatch(_HEX_ADDRESS_PATTERN, value) is not None
             ) or (
@@ -114,6 +161,8 @@ class _Parameter:
                 valid = valid and len(set(strings)) == len(strings)
         elif self.kind == "text":
             valid = isinstance(value, str) and len(value) <= self.max_length
+        elif self.kind == "boolean":
+            valid = isinstance(value, bool)
         elif not isinstance(value, bool) and isinstance(value, (int, float)):
             valid = (
                 (self.kind == "number" or isinstance(value, int))
@@ -184,6 +233,148 @@ class _Tool:
 
 
 _UNKNOWN = (ActionEffect.UNKNOWN,)
+_COMPOSITE_TOOLS = (
+    _Tool(
+        "inspect_core",
+        "Inspect the selected core with optional register names and values.",
+        "local.composite.core",
+        parameters=(
+            _Parameter(
+                "include_register_names", "boolean", "Include register names.", False, default=True
+            ),
+            _Parameter(
+                "include_register_values",
+                "boolean",
+                "Include register values.",
+                False,
+                default=False,
+            ),
+        ),
+    ),
+    _Tool(
+        "inspect_fault",
+        "Decode a fault using only explicitly selected memory ranges and CPU registers.",
+        "local.composite.fault",
+        parameters=(
+            _Parameter(
+                "ranges",
+                "fault_ranges",
+                "Exact, non-overlapping memory ranges; include architecture identification and "
+                "the relevant fault status. Never scan or infer extra ranges.",
+            ),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Explicit CPU register names.",
+                False,
+                max_length=64,
+                max_items=32,
+            ),
+            _Parameter(
+                "include_stack", "boolean", "Decode the selected stack range.", False, default=False
+            ),
+            _Parameter(
+                "include_decoded_info", "boolean", "Include diagnostic panels.", False, default=True
+            ),
+        ),
+    ),
+    _Tool(
+        "diagnostic_registers",
+        "Read explicitly named CPU register values.",
+        "diagnostics.registers",
+        (ActionEffect.OBSERVE,),
+        (
+            _Parameter(
+                "names", "string_array", "Exact CPU register names.", max_length=64, max_items=32
+            ),
+        ),
+    ),
+    _Tool(
+        "fault_decode",
+        "Decode approved captured observations without reading the target.",
+        "local.fault.decode",
+        parameters=(
+            _Parameter(
+                "memory_sources",
+                "string_array",
+                "Prior memory call IDs.",
+                max_length=128,
+                max_items=16,
+            ),
+            _Parameter(
+                "register_source", "string", "Prior register call ID.", False, max_length=128
+            ),
+            _Parameter("include_stack", "boolean", "Decode captured stack."),
+            _Parameter("include_decoded_info", "boolean", "Include diagnostic panels."),
+        ),
+    ),
+    _Tool(
+        "inspect_peripheral",
+        "Inspect bounded SVD metadata and optionally read selected registers.",
+        "local.composite.peripheral",
+        parameters=(
+            _Parameter("peripheral", "string", "Exact peripheral name.", max_length=128),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Exact register names.",
+                False,
+                max_length=128,
+                max_items=16,
+            ),
+            _Parameter(
+                "include_values", "boolean", "Read selected registers.", False, default=False
+            ),
+            _Parameter("include_fields", "boolean", "Include SVD fields.", False, default=True),
+        ),
+    ),
+    _Tool(
+        "svd_inspect",
+        "Read bounded SVD metadata without target memory access.",
+        "svd.inspect",
+        parameters=(
+            _Parameter("peripheral", "string", "Exact peripheral name.", max_length=128),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Exact register names.",
+                False,
+                max_length=128,
+                max_items=16,
+            ),
+            _Parameter("include_fields", "boolean", "Include SVD fields.", False, default=True),
+        ),
+    ),
+    _Tool(
+        "svd_read_register",
+        "Read one register after verifying its prepared SVD metadata.",
+        "svd.read_register",
+        (ActionEffect.READ_MEMORY,),
+        (
+            _Parameter("peripheral", "string", "Exact peripheral name.", max_length=128),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Prepared register selection.",
+                max_length=128,
+                max_items=16,
+            ),
+            _Parameter("include_fields", "boolean", "Include SVD fields."),
+            _Parameter(
+                "fingerprint", "string", "Prepared SVD metadata fingerprint.", max_length=64
+            ),
+            _Parameter("register", "string", "Register to read.", max_length=128),
+            _Parameter(
+                "register_access",
+                "string",
+                "SVD access metadata; unknown does not imply a safe read.",
+                choices=("unknown", "read-only", "read-write", "read-writeOnce"),
+            ),
+            _Parameter("address", "address", "Exact register address.", maximum=2**64 - 1),
+            _Parameter("length", "integer", "Register size in bytes.", minimum=1, maximum=8),
+        ),
+    ),
+)
 _TOOLS = (
     _Tool("target_context", "Read the versioned target context without probing.", "target.context"),
     _Tool("target_status", "Read execution state and selected thread/core.", "target.status"),
@@ -572,6 +763,7 @@ class ToolCatalogue:
         include_sources: bool = False,
         include_knowledge: bool | None = None,
         include_project: bool = False,
+        black_box: bool = False,
     ) -> tuple[ToolDefinition, ...]:
         """Return detached tool definitions without executable callbacks or a transport."""
         base = self._base_tools()
@@ -585,11 +777,20 @@ class ToolCatalogue:
             tools += _KNOWLEDGE_TOOLS
         if self._include_skills:
             tools += _SKILL_TOOLS
-        return tuple(tool.definition() for tool in tools)
+        definitions = tuple(tool.definition() for tool in tools) + (
+            next(tool.definition() for tool in _COMPOSITE_TOOLS if tool.name == "inspect_fault"),
+        )
+        return compact_catalogue(definitions) if black_box else definitions
 
     def prepare(self, call: ToolCall) -> PreparedCall:
         """Validate arguments, apply defaults and freeze the exact RPC invocation."""
-        tools: tuple[_Tool, ...] = self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS
+        try:
+            call = expand_call(call)
+        except ValueError as error:
+            raise ToolValidationError(str(error)) from error
+        tools: tuple[_Tool, ...] = (
+            self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS + _COMPOSITE_TOOLS
+        )
         if self._include_knowledge:
             tools += _KNOWLEDGE_TOOLS
         if self._include_skills:
@@ -598,7 +799,9 @@ class ToolCatalogue:
         if tool is None:
             raise ToolValidationError(f"unknown tool: {call.name}")
         arguments = tool.arguments(call.arguments)
-        if tool.name == "memory_read" and isinstance(arguments["address"], str):
+        if tool.name in ("memory_read", "svd_read_register") and isinstance(
+            arguments["address"], str
+        ):
             arguments["address"] = int(arguments["address"], 16)
         params = dict(arguments)
         if tool.name in ("read", "glob", "grep"):
@@ -615,6 +818,70 @@ class ToolCatalogue:
             params = _workspace_params(tool.name, arguments)
         elif tool.name == "svd_peripherals":
             params.pop("peripheral", None)
+        elif tool.name in ("inspect_peripheral", "svd_inspect", "svd_read_register"):
+            registers = arguments.get("registers")
+            if registers == []:
+                raise ToolValidationError("register selection must not be empty")
+            if isinstance(registers, list):
+                names = [name.casefold() for name in registers if isinstance(name, str)]
+                if len(names) != len(set(names)):
+                    raise ToolValidationError("register selection contains duplicate names")
+            if (
+                tool.name == "inspect_peripheral"
+                and arguments["include_values"]
+                and registers is None
+            ):
+                raise ToolValidationError("register names are required for value reads")
+            if tool.name == "svd_inspect":
+                params.setdefault("registers", None)
+            if tool.name == "svd_read_register":
+                params.pop("register_access")
+                fingerprint = arguments["fingerprint"]
+                address, length = arguments["address"], arguments["length"]
+                if (
+                    not isinstance(fingerprint, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", fingerprint) is None
+                    or not isinstance(address, int)
+                    or not isinstance(length, int)
+                    or length not in (1, 2, 4, 8)
+                    or address + length > 2**64
+                ):
+                    raise ToolValidationError("invalid prepared SVD register read")
+        elif tool.name == "inspect_fault":
+            ranges = arguments["ranges"]
+            if not isinstance(ranges, list):
+                raise ToolValidationError("fault ranges must be a list")
+            normalized_ranges: list[JsonValue] = []
+            bounds: list[tuple[int, int]] = []
+            stack_count = 0
+            total = 0
+            for item in ranges:
+                if not isinstance(item, dict):
+                    raise ToolValidationError("invalid fault range")
+                address, length, role = item["address"], item["length"], item["role"]
+                if isinstance(address, str):
+                    address = int(address, 16)
+                if not isinstance(address, int) or not isinstance(length, int):
+                    raise ToolValidationError("invalid fault range bounds")
+                if address + length > 2**64:
+                    raise ToolValidationError("fault range exceeds the address domain")
+                if any(address < end and start < address + length for start, end in bounds):
+                    raise ToolValidationError("fault ranges must not overlap")
+                bounds.append((address, address + length))
+                total += length
+                stack_count += int(role == "stack")
+                normalized_ranges.append({"address": address, "length": length, "role": role})
+            if total > 4096 or stack_count > 1:
+                raise ToolValidationError("fault ranges exceed their limits")
+            if bool(stack_count) != arguments["include_stack"]:
+                raise ToolValidationError("include_stack requires exactly one explicit stack range")
+            registers = arguments.get("registers", [])
+            if not ranges and not registers:
+                raise ToolValidationError("fault inspection needs explicit captured inputs")
+            if arguments["include_stack"] and not registers:
+                raise ToolValidationError("stack decoding needs explicit CPU register names")
+            arguments["ranges"] = normalized_ranges
+            params["ranges"] = normalized_ranges
         elif tool.name == "memory_read":
             address, length = arguments["address"], arguments["length"]
             if not isinstance(address, int) or not isinstance(length, int):
@@ -654,6 +921,23 @@ class ToolCatalogue:
             if tool.name == "mi_command" and not raw_command.startswith("-"):
                 raise ToolValidationError("MI command must start with '-'")
             params["command"] = tool.prefix + raw_command
+        if tool.name in ("inspect_fault", "diagnostic_registers"):
+            diagnostic_names = arguments.get(
+                "registers" if tool.name == "inspect_fault" else "names", []
+            )
+            if (
+                not isinstance(diagnostic_names, list)
+                or any(
+                    not isinstance(name, str)
+                    or re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name) is None
+                    for name in diagnostic_names
+                )
+                or len({name.casefold() for name in diagnostic_names if isinstance(name, str)})
+                != len(diagnostic_names)
+            ):
+                raise ToolValidationError("invalid diagnostic register names")
+            if tool.name == "diagnostic_registers" and not diagnostic_names:
+                raise ToolValidationError("diagnostic register selection must not be empty")
         timeout = arguments["timeout"]
         if not isinstance(timeout, (int, float)):
             raise ToolValidationError("timeout must be a number")

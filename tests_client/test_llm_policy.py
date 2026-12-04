@@ -159,6 +159,7 @@ def test_every_current_catalogue_tool_has_an_explicit_policy_expectation() -> No
         "gdb_command",
         "ocd_command",
         "mi_command",
+        "inspect_fault",
     }
     assert {definition.name for definition in ToolCatalogue().definitions()} == metadata | approval
 

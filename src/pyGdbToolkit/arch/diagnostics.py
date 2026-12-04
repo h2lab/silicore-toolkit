@@ -168,6 +168,7 @@ class DiagnosticRuntimeAccess:
 
     registers: DiagnosticRegisterReader | None = None
     symbols: DiagnosticSymbolResolver | None = None
+    include_stack: bool = True
 
 
 class DiagnosticService(Protocol):

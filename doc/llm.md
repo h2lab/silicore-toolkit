@@ -317,6 +317,97 @@ descriptors generate the schemas and validate primitive types, required fields
 and limits. `prepare()` rejects unknown tools/arguments and returns a detached
 `PreparedCall`: the normalized arguments, fixed RPC route, exact parameters,
 timeout and local effects. Preparing a call is **not authorization** to run it.
+
+When an agent session opens without a loaded project, the model receives a
+compact black-box catalogue. With a loaded project it receives the individual
+tool definitions shown below. This choice applies to every provider and remains
+fixed for the session; after loading or changing a project, use `/new` to open a
+session with the corresponding catalogue. Knowledge, skills and project source
+tools remain subject to their existing configuration and consent requirements.
+
+| Compact tool | Operation | Internal tool |
+|---|---|---|
+| `target_observe` | `context`, `status`, `cores`, `core` | `target_context`, `target_status`, `target_cores`, `target_core` |
+| `target_inspect` | `peripheral`, `peripheral_inspect`, `register_names`, `register_values`, `core` | `svd_peripherals`, `register_names`, `register_values`; composite operations expand as described below |
+| `target_command` | `toolkit`, `gdb`, `ocd`, `mi` | `toolkit_command`, `gdb_command`, `ocd_command`, `mi_command` |
+
+The grouped operations other than `target_inspect`'s `core` and `peripheral_inspect` are individual
+operations, not composite queries. `target_inspect` requires a peripheral name
+or `*` for `peripheral`, an exact peripheral name for `peripheral_inspect`, and rejects that argument for register and core
+operations. SVD availability is not inferred from a failed status query: an
+unloaded SVD is reported when the operation is attempted.
+`memory_read` remains a separate tool. The gateway expands compact calls to
+their internal tools before validation, policy and approval; register values
+still require approval, and commands remain opaque and potentially dangerous.
+Approvals show the normalized internal calls. No grouped call performs an implicit memory or peripheral-register read.
+
+`target_inspect` with `operation: "peripheral_inspect"` prepares bounded SVD
+metadata for an exact peripheral. `registers` optionally selects up to 16 exact
+names; otherwise, the first 16 registers are returned with a truncation flag.
+`include_fields` defaults to true. `include_values` defaults to false and
+requires an explicit, nonempty register selection. There is no automatic
+peripheral scan. A read supports aligned 8-, 16-, 32- or 64-bit registers
+in an SVD using eight-bit address units. Explicitly write-only or unsupported
+register access is rejected. Missing access metadata is reported as `unknown`
+in the approval, not treated as proof that the register is readable.
+
+This composite is a deliberate exception to the usual no-dispatch-before-final-
+assessment rule: after validating the whole proposed plan and assessing its
+known operations, the gateway consults the loaded SVD **without reading target
+memory**. This metadata preparation is separately policy-checked; its result
+may therefore exist even when a later memory restriction or approval rejects
+the plan. It then constructs the exact register addresses and sizes and
+assesses the entire expanded plan. Each read requires normal auditor approval,
+honours `memory_read` prohibitions and denied address ranges, and is rechecked
+against the live target context and policy. The approval includes the already
+performed metadata step and exact read RPCs. The server verifies a fingerprint
+of the selected SVD metadata immediately before each read in the same GDB
+command; changed metadata stops the read. This does not lock other clients or
+prove that hardware state is unchanged.
+
+Results retain the original call ID, report completed operations and errors,
+and include raw bytes and decoded values in **both** byte orders. The user
+must establish the actual byte order independently. MMIO reads may clear status
+bits, consume FIFO data, or have other effects even when the SVD says readable.
+
+For `target_inspect` with `operation: "core"`, the gateway expands the call into
+`target_core` and, by default, `register_names`. Set `include_register_names`
+to `false` to omit the latter. `include_register_values` defaults to `false`;
+setting it to `true` explicitly adds `register_values` and requires approval.
+The complete expanded plan is checked before any dispatch, and each operation
+retains its normal context and policy checks. Local prohibitions on any
+underlying tool also apply. The timeout applies to each underlying operation;
+approval and context checks have their own deadlines.
+
+The model receives one result under its original call ID. Its `result.operations`
+array identifies each executed internal call and its observation; `complete`
+is false and the result is an error when the chain is interrupted or a call
+fails. Partial results include the interruption reason when available. The
+complete envelope is limited to 64 KiB; `truncated` and
+`observation_omitted` explicitly indicate omitted observations. The same limit
+is enforced again after masking, before disclosure to the provider.
+
+`inspect_fault` is available in both catalogues. It accepts explicit `ranges`
+of `{address, length, role}` with hexadecimal addresses and `role` set to
+`status` or `stack`, plus optional explicit CPU `registers`. Supply at least
+one range or register. At most 16 non-overlapping ranges totaling 4096 bytes
+and 32 unique register names are accepted. `include_stack` defaults to false;
+when true it requires exactly one stack range and explicit register names.
+`include_decoded_info` defaults to true. The model must provide the relevant
+identification and fault-status ranges; the gateway does not infer extra
+addresses or read a stack automatically.
+
+Before any capture, the gateway validates and assesses the complete plan.
+Approval identifies the exact named register read, each memory range, and the
+subsequent `diagnostics.decode_fault` call whose input bytes depend on those
+reads. Local `register_values` and `memory_read` prohibitions and denied
+address ranges apply. Each operation is rechecked against context and policy.
+The decoder uses only the captured observations and reports missing inputs;
+it uses little-endian words without detecting target byte order. Register and
+MMIO reads may have effects even when a later operation fails. Results retain
+the original call ID, partial operations and the same disclosure limits as
+the other composites.
+
 When `--knowledge-url` is configured, three read-only tools call pyGdbKnowledge
 over HTTP instead of pyGdbServer RPC. They are not advertised otherwise; the
 optional `--knowledge-rd-token` file is sent only as a read-only Bearer token.
@@ -340,6 +431,9 @@ and `client_original_text_characters` indicating the local truncation. Server
 truncation indicators remain unchanged. If metadata alone cannot fit, the tool
 reports an error instead of returning an unusable JSON preview.
 
+The following table describes the internal tools and routes, including those
+advertised individually when a project is loaded:
+
 | Tool | RPC route, API endpoint or generated command | Local effects |
 |---|---|---|
 | `target_context` | `target.context` | observe |
@@ -347,6 +441,7 @@ reports an error instead of returning an unusable JSON preview.
 | `target_cores`, `target_core` | `target.cores`, `target.core` | observe |
 | `target_select_core` | `target.select_core` with integer `core` | execution control, unknown |
 | `svd_peripherals` | `svd.peripherals` (loaded metadata only) | observe |
+| `svd_inspect`, `svd_read_register` | `svd.inspect`, `svd.read_register` (internal peripheral composite steps) | observe; read memory |
 | `toolkit_commands`, `toolkit_help` | `toolkit.commands`, `toolkit.help` | observe |
 | `register_names` | MI `-data-list-register-names` | observe |
 | `register_values` | MI `-data-list-register-values x` | observe |
@@ -460,6 +555,24 @@ are not exposed by the catalogue.
    by mutating the original proposal after validation. The first failed
    operation stops the chain, with no automatic retry.
 
+The peripheral composite performs its separately checked metadata preparation
+before the final expanded-plan assessment, as described above; no hardware
+read is performed during that preparation. Other plans retain the ordering
+described here.
+
+Preparation produces detached invocation data and is not an authorization;
+policy, approval and dispatch still run on every execution. If an operation
+has locally classified execution-control, memory-write or unknown effects,
+the gateway checks the context again but stops before the next step, even if
+the snapshot appears unchanged. The caller must submit a fresh plan, assessed
+and approved as required. In particular, opaque commands always have unknown
+effects; their text is not used to infer that they are safe. The agent refreshes
+its context after this interruption. A change-capable call also invalidates
+plans already waiting on the same gateway, including when that call is cancelled
+or fails with an uncertain outcome. This local guard is not a cross-client
+lock. The current snapshot does not contain execution state and cannot detect
+every change made by other clients.
+
 Effects describe operation classes, not an unconditional safe-read policy.
 The [deterministic policy](#deterministic-protection-policy) is available in
 `silicore_dashboard.llm.policy`; the auditor callback is described below.
@@ -565,8 +678,9 @@ they do not constrain other clients or the debug server's own internal accesses.
 Each action contains its call ID, tool name, catalogue-owned effects and
 explained `PolicyDecision`. The aggregate uses the strict precedence
 **`deny` > `require_approval` > `allow`** and preserves every action's reasons.
-It assesses the whole chain: a safe prefix is not dispatched before an unsafe
-or prohibited later step is resolved. `evaluate()` returns that aggregate
+It assesses the whole chain: except for the separately checked SVD preparation
+described above, a safe prefix is not dispatched before an unsafe or prohibited
+later step is resolved. `evaluate()` returns that aggregate
 decision for the existing gateway protocol.
 
 Assessment objects and `require_approval` are **not auditor consent**. Without
@@ -584,7 +698,9 @@ and retains its documented multi-client check/execute limitation.
 
 `silicore_dashboard.llm.approval` defines immutable `ApprovalRequest` and
 `ApprovalResponse` objects. For `require_approval`, the gateway creates a new
-request **inside its execution lock**, before dispatching even a metadata prefix.
+request **inside its execution lock**, before dispatching the expanded plan.
+For peripheral inspection, the separately checked SVD preparation has already
+occurred and is identified as such in the request.
 The request contains a canonical, detached JSON snapshot of:
 
 - the complete ordered plan, its ID, rationale and each step's purpose;
@@ -1445,12 +1561,12 @@ plan:
 
 | Stage | Measures | Attributes |
 | ----- | -------- | ---------- |
-| `gateway.execute` | The whole plan, including the stages below and the approval wait. A blocked plan ends with status `error`. | `steps`, `outcome` (first policy outcome: `allow`, `require_approval`, `deny`), `results`, `errors`, `result_bytes`, `context_fetches`, `policy_checks`, `approval_s` (`null` without approval) |
+| `gateway.execute` | The whole plan, including the stages below and approval waits. A blocked plan ends with status `error`. | `steps`, `outcome` (expanded-plan or blocking policy outcome: `allow`, `require_approval`, `deny`), `results`, `errors`, `result_bytes`, `context_fetches`, `policy_checks`, `approval_s` (total, `null` without approval) |
 | `gateway.validate` | Validating and normalizing every call against the tool catalogue. | `steps` |
-| `gateway.policy` | One policy evaluation of the whole plan: once before dispatch, then again before each call. | `phase` (`initial` or `recheck`), `steps`, `outcome` |
+| `gateway.policy` | Policy evaluation, including separately checked peripheral metadata preparation. | `phase` (`initial`, `recheck`, `preparation`, `preparation-recheck`, `metadata`, or `metadata-recheck`), `steps`, `outcome` |
 | `gateway.approval` | Waiting for the auditor's decision; subtract it from `gateway.execute` to obtain the gateway's own time. | `steps` |
 | `gateway.context` | The `target.context` request checking that the target did not change before a call. | `step`, `changed` |
-| `gateway.call` | One operation, from dispatch to response; the client awaits each response, so dispatch and response are one round trip. A transport failure ends with status `error`. | `step`, `tool`, `method`, `kind` (`rpc`, `download`, `source`, `skill`, `knowledge`); `result_bytes` and `is_error` for a download |
+| `gateway.call` | One operation, from dispatch to response; the client awaits each response, so dispatch and response are one round trip. A transport failure ends with status `error`. | `step`, `tool`, `method`, `kind` (`rpc`, `download`, `source`, `skill`, `knowledge`, `svd-preparation`); `result_bytes` and `is_error` for a download |
 | `gateway.result` | Checking and serializing a response into the tool result sent to the provider. | `step`, `result_bytes`, `truncated`, `is_error` |
 
 When a plan stops on an unverifiable or changed context, the orchestrator reads

@@ -20,8 +20,17 @@ from silicore_dashboard.rpc import RpcError
 from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_workspace_file
 
 from .approval import AuditorApprover, create_approval_request
+from .composites.core import CompositePlan, expand_composite_plan
+from .composites.fault import decode_arguments, register_values
+from .composites.peripheral import (
+    expand_peripheral_plan,
+    prepare_metadata_plan,
+    validate_metadata,
+    validate_read_response,
+)
 from .context import RpcRequester, TargetContextError, fetch_target_context
 from .contracts import (
+    ActionEffect,
     ActionPlan,
     JsonObject,
     PlannedAction,
@@ -29,6 +38,7 @@ from .contracts import (
     PolicyOutcome,
     TargetContext,
     TargetPolicy,
+    ToolCall,
     ToolResult,
 )
 from .disassembly import DisassemblyError, disassemble_thumb
@@ -40,6 +50,9 @@ from .sources import SourceBrowser, SourceError
 
 MAX_RESULT_BYTES = 64 * 1024
 _TRUNCATED = '"truncated": true}'
+_CONTEXT_BARRIER_EFFECTS = frozenset(
+    (ActionEffect.EXECUTION_CONTROL, ActionEffect.WRITE_MEMORY, ActionEffect.UNKNOWN)
+)
 
 
 class GatewayError(RuntimeError):
@@ -173,6 +186,39 @@ def _filter_svd(response: object, peripheral: str) -> dict[str, object]:
     return {**response, "peripherals": selected}
 
 
+@dataclass(frozen=True)
+class _PreparedPlan:
+    """Validated, detached plan data; it does not confer authorization."""
+
+    plan_id: str
+    context_id: str
+    rationale: str
+    calls: tuple[PreparedCall, ...]
+    purposes: tuple[str, ...]
+
+    def normalized(self) -> ActionPlan:
+        """Build a fresh policy/approval view without exposing prepared arguments."""
+        return ActionPlan(
+            self.plan_id,
+            self.context_id,
+            self.rationale,
+            tuple(
+                PlannedAction(call.tool_call(), purpose, call.effects)
+                for call, purpose in zip(self.calls, self.purposes)
+            ),
+        )
+
+
+def _prepare_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> _PreparedPlan:
+    return _PreparedPlan(
+        plan.plan_id,
+        plan.target_context_id,
+        plan.rationale,
+        tuple(catalogue.prepare(step.call) for step in plan.steps),
+        tuple(step.purpose for step in plan.steps),
+    )
+
+
 @dataclass
 class _Trace:
     """Metrics labels and counters of one plan execution."""
@@ -197,7 +243,7 @@ class _Trace:
         with self.span("gateway.policy", phase=phase, steps=len(plan.steps)) as span:
             decision = policy.evaluate(plan, context)
             span.set(outcome=decision.outcome.value)
-        if self.outcome is None:
+        if self.outcome is None or phase == "initial" or decision.outcome is PolicyOutcome.DENY:
             self.outcome = decision.outcome
         return decision
 
@@ -299,6 +345,7 @@ class ToolGateway:
             include_knowledge=knowledge is not None, include_skills=skills is not None
         )
         self._lock = asyncio.Lock()
+        self._target_epoch = 0
         self._metrics = MetricsRecorder() if metrics is None else metrics
 
     async def execute(
@@ -318,41 +365,302 @@ class ToolGateway:
         """
         trace = _Trace(self._metrics, session, round_index)
         with trace.span("gateway.execute", steps=len(plan.steps)) as span:
+            composite = expand_composite_plan(plan, self._catalogue)
+            expanded = plan if composite is None else composite.expanded
+            fault_policy_plan: ActionPlan | None = None
+            fault_policy_decision: PolicyDecision | None = None
+            if self._policy is not None and any(
+                step.call.name == "inspect_fault" for step in plan.steps
+            ):
+                fault_policy_plan = _prepare_plan(plan, self._catalogue).normalized()
+                initial = trace.evaluate(self._policy, fault_policy_plan, context, "composite")
+                fault_policy_decision = initial
+                if initial.outcome is PolicyOutcome.DENY:
+                    raise GatewayError(
+                        f"plan blocked ({initial.outcome}): {'; '.join(initial.reasons)}",
+                        decision=initial,
+                    )
+            peripheral = None
+            cached: dict[str, ToolResult] = {}
             try:
-                results = await self._execute(plan, context, trace)
-            except (GatewayError, GatewayCancelledError) as error:
+                peripheral, cached, epoch = await self._prepare_peripherals(
+                    expanded, context, trace
+                )
+                results = await self._execute(
+                    expanded if peripheral is None else peripheral.expanded,
+                    context,
+                    trace,
+                    cached=cached,
+                    expected_epoch=epoch,
+                    prepared_reads=frozenset(
+                        child.call_id
+                        for group in (() if peripheral is None else peripheral.groups)
+                        for child in group.children
+                        if child.name == "svd_read_register"
+                    ),
+                    fault_calls=frozenset(
+                        child.call_id
+                        for group in (() if composite is None else composite.groups)
+                        if any(child.name == "fault_decode" for child in group.children)
+                        for child in group.children
+                    ),
+                    fault_policy_plan=fault_policy_plan,
+                    fault_policy_decision=fault_policy_decision,
+                )
+            except GatewayCancelledError as error:
+                if peripheral is not None:
+                    error = GatewayCancelledError(
+                        peripheral.results(
+                            (*cached.values(), *error.results), MAX_RESULT_BYTES, str(error)
+                        ),
+                        peripheral.parent_id(error.pending_call_id),
+                    )
+                if composite is not None:
+                    translated = GatewayCancelledError(
+                        composite.results(error.results, MAX_RESULT_BYTES, str(error)),
+                        composite.parent_id(error.pending_call_id),
+                    )
+                    trace.summarize(span, translated.results)
+                    raise translated from error
                 trace.summarize(span, error.results)
-                raise
+                raise error
+            except GatewayError as error:
+                if peripheral is not None:
+                    error = GatewayError(
+                        str(error),
+                        peripheral.results(
+                            (*cached.values(), *error.results), MAX_RESULT_BYTES, str(error)
+                        ),
+                        decision=error.decision,
+                    )
+                if composite is not None:
+                    translated_error = GatewayError(
+                        str(error),
+                        composite.results(error.results, MAX_RESULT_BYTES, str(error)),
+                        decision=error.decision,
+                    )
+                    trace.summarize(span, translated_error.results)
+                    raise translated_error from error
+                trace.summarize(span, error.results)
+                raise error
+            if peripheral is not None:
+                results = peripheral.results(results, MAX_RESULT_BYTES)
+            if composite is not None:
+                results = composite.results(results, MAX_RESULT_BYTES)
             trace.summarize(span, results)
         return results
 
-    async def _execute(
+    async def _prepare_peripherals(
         self, plan: ActionPlan, context: TargetContext, trace: _Trace
+    ) -> tuple[CompositePlan | None, dict[str, ToolResult], int | None]:
+        if not any(
+            step.call.name == "inspect_peripheral"
+            or (
+                step.call.name == "target_inspect"
+                and isinstance(step.call.arguments, dict)
+                and step.call.arguments.get("operation") == "peripheral_inspect"
+            )
+            for step in plan.steps
+        ):
+            return None, {}, None
+        with trace.span("gateway.validate", steps=len(plan.steps)):
+            detached = _prepare_plan(plan, self._catalogue).normalized()
+            preliminary, selections = prepare_metadata_plan(detached, self._catalogue)
+            prepared = _prepare_plan(preliminary, self._catalogue)
+        if prepared.context_id != context.context_id:
+            raise GatewayError("plan does not match the supplied target context")
+        if self._policy is None:
+            raise GatewayError("no target policy configured; execution is disabled")
+        policy = self._policy
+        epoch = self._target_epoch
+        metadata: dict[str, object] = {}
+        cached: dict[str, ToolResult] = {}
+        originals = {step.call.call_id: step.call for step in detached.steps}
+        pending: str | None = None
+        async with self._lock:
+            if epoch != self._target_epoch:
+                raise GatewayError("target may have changed while preparing SVD metadata")
+            decision = trace.evaluate(policy, prepared.normalized(), context, "preparation")
+            if decision.outcome not in (PolicyOutcome.ALLOW, PolicyOutcome.REQUIRE_APPROVAL) or (
+                decision.outcome is PolicyOutcome.REQUIRE_APPROVAL and self._approver is None
+            ):
+                raise GatewayError(
+                    f"plan blocked ({decision.outcome}): {'; '.join(decision.reasons)}",
+                    decision=decision,
+                )
+            try:
+                for step, (parent, child) in enumerate(selections.items()):
+                    single = ActionPlan(
+                        plan.plan_id,
+                        plan.target_context_id,
+                        plan.rationale,
+                        (PlannedAction(child, "Prepare SVD metadata before final approval"),),
+                    )
+                    single = _prepare_plan(single, self._catalogue).normalized()
+                    metadata_decision = trace.evaluate(policy, single, context, "metadata")
+                    if metadata_decision.outcome not in (
+                        PolicyOutcome.ALLOW,
+                        PolicyOutcome.REQUIRE_APPROVAL,
+                    ):
+                        raise GatewayError(
+                            "SVD metadata preparation is prohibited", decision=metadata_decision
+                        )
+                    if metadata_decision.outcome is PolicyOutcome.REQUIRE_APPROVAL:
+                        started = time.perf_counter()
+                        try:
+                            with trace.span("gateway.approval", steps=1):
+                                await self._approve(single, context, metadata_decision)
+                        finally:
+                            trace.approval_s = (trace.approval_s or 0) + (
+                                time.perf_counter() - started
+                            )
+                    trace.context_fetches += 1
+                    try:
+                        with trace.span("gateway.context", step=step) as span:
+                            live = await fetch_target_context(self._client)
+                            span.set(changed=live != context)
+                    except (RpcError, OSError, ConnectionClosed, TargetContextError) as error:
+                        raise GatewayError(f"cannot verify live target context: {error}") from error
+                    if live != context:
+                        raise GatewayError("target context changed; replan before SVD preparation")
+                    if (
+                        trace.evaluate(
+                            policy, prepared.normalized(), context, "preparation-recheck"
+                        )
+                        != decision
+                        or trace.evaluate(policy, single, context, "metadata-recheck")
+                        != metadata_decision
+                    ):
+                        raise GatewayError("target policy changed; a fresh assessment is required")
+                    call = self._catalogue.prepare(child)
+                    pending = parent
+                    try:
+                        with trace.span(
+                            "gateway.call",
+                            kind="svd-preparation",
+                            step=step,
+                            tool=call.name,
+                            method=call.method,
+                        ):
+                            response = await self._client.request(
+                                call.method, json.loads(call.params_json), timeout=call.timeout + 5
+                            )
+                    except (RpcError, OSError, ConnectionClosed) as error:
+                        raise GatewayError(
+                            f"SVD preparation failed: {error}", (_failure(parent, str(error)),)
+                        ) from error
+                    pending = None
+                    metadata[parent] = response
+                    cached[child.call_id] = trace.result(0, child.call_id, response, command=False)
+                    try:
+                        validate_metadata(response, originals[parent].arguments)
+                    except ValueError as error:
+                        result = cached[child.call_id]
+                        cached[child.call_id] = ToolResult(
+                            result.call_id, result.content, is_error=True
+                        )
+                        raise GatewayError(f"SVD preparation failed: {error}") from error
+                try:
+                    peripheral = expand_peripheral_plan(
+                        detached, preliminary, selections, metadata, self._catalogue
+                    )
+                except ValueError as error:
+                    raise GatewayError(f"SVD preparation failed: {error}") from error
+            except asyncio.CancelledError as error:
+                partial = self._partial_svd_preparation(selections, cached, "preparation cancelled")
+                raise GatewayCancelledError(partial, pending) from error
+            except GatewayError as error:
+                partial = self._partial_svd_preparation(selections, cached, str(error))
+                completed = {result.call_id for result in partial}
+                raise GatewayError(
+                    str(error),
+                    partial
+                    + tuple(result for result in error.results if result.call_id not in completed),
+                    decision=error.decision,
+                ) from error
+        return peripheral, cached, epoch
+
+    @staticmethod
+    def _partial_svd_preparation(
+        selections: dict[str, ToolCall], cached: dict[str, ToolResult], reason: str
+    ) -> tuple[ToolResult, ...]:
+        partial: list[ToolResult] = []
+        for parent, child in selections.items():
+            result = cached.get(child.call_id)
+            if result is None:
+                continue
+            content = json.dumps(
+                {
+                    "result": {
+                        "complete": False,
+                        "interruption": reason[:1024],
+                        "operations": [
+                            {
+                                "call_id": child.call_id,
+                                "tool": child.name,
+                                "is_error": result.is_error,
+                                "observation": json.loads(result.content),
+                            }
+                        ],
+                    },
+                    "truncated": False,
+                },
+                ensure_ascii=True,
+            )
+            partial.append(ToolResult(parent, content, is_error=True))
+        return tuple(partial)
+
+    async def _execute(
+        self,
+        plan: ActionPlan,
+        context: TargetContext,
+        trace: _Trace,
+        *,
+        cached: dict[str, ToolResult] | None = None,
+        expected_epoch: int | None = None,
+        prepared_reads: frozenset[str] = frozenset(),
+        fault_calls: frozenset[str] = frozenset(),
+        fault_policy_plan: ActionPlan | None = None,
+        fault_policy_decision: PolicyDecision | None = None,
     ) -> tuple[ToolResult, ...]:
         with trace.span("gateway.validate", steps=len(plan.steps)):
-            calls = tuple(self._catalogue.prepare(step.call) for step in plan.steps)
-        plan_id, context_id, rationale = plan.plan_id, plan.target_context_id, plan.rationale
-        purposes = tuple(step.purpose for step in plan.steps)
-
-        def normalized() -> ActionPlan:
-            return ActionPlan(
-                plan_id,
-                context_id,
-                rationale,
-                tuple(
-                    PlannedAction(call.tool_call(), purpose, call.effects)
-                    for call, purpose in zip(calls, purposes)
-                ),
-            )
-
-        if context_id != context.context_id:
+            prepared = _prepare_plan(plan, self._catalogue)
+        calls = prepared.calls
+        if any(
+            call.name == "svd_read_register" and call.call_id not in prepared_reads
+            for call in calls
+        ):
+            raise GatewayError("SVD register reads require a prepared peripheral inspection")
+        if any(
+            call.name in ("diagnostic_registers", "fault_decode")
+            and call.call_id not in fault_calls
+            for call in calls
+        ):
+            raise GatewayError("diagnostic operations require a prepared fault inspection")
+        if prepared.context_id != context.context_id:
             raise GatewayError("plan does not match the supplied target context")
         if self._policy is None:
             raise GatewayError("no target policy configured; execution is disabled")
         policy = self._policy
         results: list[ToolResult] = []
+        target_epoch = self._target_epoch if expected_epoch is None else expected_epoch
         async with self._lock:
-            decision = trace.evaluate(policy, normalized(), context, "initial")
+            if target_epoch != self._target_epoch:
+                raise GatewayError(
+                    "target may have changed while the plan was waiting; "
+                    "a fresh plan and assessment are required"
+                )
+            expanded_decision = trace.evaluate(policy, prepared.normalized(), context, "initial")
+            decision = expanded_decision
+            if (
+                fault_policy_decision is not None
+                and fault_policy_decision.outcome is PolicyOutcome.REQUIRE_APPROVAL
+                and decision.outcome is PolicyOutcome.ALLOW
+            ):
+                decision = PolicyDecision(
+                    PolicyOutcome.REQUIRE_APPROVAL,
+                    (*decision.reasons, *fault_policy_decision.reasons),
+                )
             if decision.outcome not in (PolicyOutcome.ALLOW, PolicyOutcome.REQUIRE_APPROVAL) or (
                 decision.outcome is PolicyOutcome.REQUIRE_APPROVAL and self._approver is None
             ):
@@ -361,14 +669,15 @@ class ToolGateway:
                     decision=decision,
                 )
             pending_call_id = None
+            changed_target = False
             try:
                 if decision.outcome is PolicyOutcome.REQUIRE_APPROVAL:
                     started = time.perf_counter()
                     try:
                         with trace.span("gateway.approval", steps=len(calls)):
-                            await self._approve(normalized(), context, decision)
+                            await self._approve(prepared.normalized(), context, decision)
                     finally:
-                        trace.approval_s = time.perf_counter() - started
+                        trace.approval_s = (trace.approval_s or 0) + (time.perf_counter() - started)
                 for step, call in enumerate(calls):
                     trace.context_fetches += 1
                     try:
@@ -383,13 +692,35 @@ class ToolGateway:
                         raise GatewayError(
                             "target context changed; replan before dispatch", tuple(results)
                         )
-                    current = trace.evaluate(policy, normalized(), context, "recheck")
-                    if current != decision:
+                    if step and not _CONTEXT_BARRIER_EFFECTS.isdisjoint(calls[step - 1].effects):
+                        raise GatewayError(
+                            "previous operation may have changed the target; "
+                            "a fresh plan and assessment are required",
+                            tuple(results),
+                        )
+                    current = trace.evaluate(policy, prepared.normalized(), context, "recheck")
+                    if current != expanded_decision:
                         raise GatewayError(
                             "target policy changed; a fresh assessment is required",
                             tuple(results),
                             decision=current,
                         )
+                    if fault_policy_plan is not None:
+                        composite_decision = trace.evaluate(
+                            policy, fault_policy_plan, context, "composite-recheck"
+                        )
+                        if composite_decision != fault_policy_decision:
+                            raise GatewayError(
+                                "target policy changed; a fresh assessment is required",
+                                tuple(results),
+                                decision=composite_decision,
+                            )
+                    if cached is not None and call.call_id in cached:
+                        results.append(cached[call.call_id])
+                        continue
+                    if not _CONTEXT_BARRIER_EFFECTS.isdisjoint(call.effects):
+                        self._target_epoch += 1
+                        changed_target = True
                     labels: dict[str, MetricValue] = {
                         "step": step,
                         "tool": call.name,
@@ -565,10 +896,23 @@ class ToolGateway:
                         if result.is_error:
                             break
                         continue
+                    method = call.method
+                    params = json.loads(call.params_json)
+                    if call.name == "fault_decode":
+                        try:
+                            params = decode_arguments(call, calls, results, context)
+                        except ValueError as error:
+                            results.append(
+                                _failure(call.call_id, f"invalid fault capture: {error}")
+                            )
+                            pending_call_id = None
+                            break
+                        method = "diagnostics.decode_fault"
+                        labels["method"] = method
                     try:
                         with trace.span("gateway.call", kind="rpc", **labels):
                             response = await self._client.request(
-                                call.method, json.loads(call.params_json), timeout=call.timeout + 5
+                                method, params, timeout=call.timeout + 5
                             )
                     except (RpcError, OSError, ConnectionClosed) as error:
                         results.append(
@@ -576,6 +920,29 @@ class ToolGateway:
                                 call.call_id, f"RPC failed; target outcome is unknown: {error}"
                             )
                         )
+                        break
+                    try:
+                        if call.name == "diagnostic_registers":
+                            register_values(response, call.tool_call().arguments["names"])
+                        elif call.name == "memory_read" and call.call_id in fault_calls:
+                            memory_args = call.tool_call().arguments
+                            address, length = memory_args["address"], memory_args["length"]
+                            if not isinstance(address, int) or not isinstance(length, int):
+                                raise ValueError("invalid fault capture memory bounds")
+                            memory_bytes(response, address, length)
+                        elif call.name == "fault_decode":
+                            if not isinstance(response, dict) or "error" in response:
+                                raise ValueError(f"fault decoder failed: {response}")
+                            if (
+                                not isinstance(response.get("available"), bool)
+                                or not isinstance(response.get("missing_memory"), list)
+                                or not isinstance(response.get("missing_registers"), list)
+                                or response.get("input_byte_order") != "little"
+                            ):
+                                raise ValueError("malformed fault decoder response")
+                    except (ValueError, MemoryResultError) as error:
+                        results.append(_failure(call.call_id, f"fault inspection failed: {error}"))
+                        pending_call_id = None
                         break
                     peripheral = call.tool_call().arguments.get("peripheral")
                     if call.name == "svd_peripherals" and isinstance(peripheral, str):
@@ -590,6 +957,26 @@ class ToolGateway:
                                 )
                             )
                             break
+                    if call.name == "svd_read_register":
+                        fingerprint = call.tool_call().arguments["fingerprint"]
+                        metadata = None
+                        for item in (cached or {}).values():
+                            document = json.loads(item.content)
+                            candidate = document.get("result")
+                            if (
+                                isinstance(candidate, dict)
+                                and candidate.get("fingerprint") == fingerprint
+                            ):
+                                metadata = candidate
+                                break
+                        try:
+                            validate_read_response(response, call.tool_call(), metadata)
+                        except ValueError as error:
+                            results.append(
+                                _failure(call.call_id, f"SVD register read failed: {error}")
+                            )
+                            pending_call_id = None
+                            break
                     result = trace.result(
                         step,
                         call.call_id,
@@ -603,6 +990,9 @@ class ToolGateway:
                         break
             except asyncio.CancelledError as error:
                 raise GatewayCancelledError(tuple(results), pending_call_id) from error
+            finally:
+                if changed_target:
+                    self._target_epoch += 1
         return tuple(results)
 
     async def _download(self, call: PreparedCall) -> ToolResult:

@@ -245,7 +245,9 @@ def test_settings_reject_unbounded_approval_deadlines() -> None:
 def test_first_request_transmits_snapshot_and_catalogue_then_runs_policy_allowed_tools() -> None:
     async def exercise() -> None:
         provider = TrackedProvider(
-            _calls(_STATUS, text="Checking\n"), _answer("Halted."), _answer("Again.")
+            _calls(ToolCall("s1", "target_observe", {"operation": "status"}), text="Checking\n"),
+            _answer("Halted."),
+            _answer("Again."),
         )
         recorder = Recorder()
         async with FakeRpcServer(_responses()) as server:
@@ -258,7 +260,7 @@ def test_first_request_transmits_snapshot_and_catalogue_then_runs_policy_allowed
             assert opened == [OpenedSession(session.session_id, _context())]
             assert controller.session == opened[0]
             assert session.context == _context()
-            assert session.tools == ToolCatalogue().definitions()
+            assert session.tools == ToolCatalogue().definitions(black_box=True)
             assert server.methods[0] == "target.context"
             assert "target.status" in server.methods
             assert recorder.requests == []
@@ -425,7 +427,7 @@ def test_session_open_records_stage_metrics_without_content(tmp_path: Path) -> N
     assert opened["attrs"]["context_chars"] > 0
     assert records["session.masking"]["attrs"] == {"redactions": 1, "test_data": False}
     assert records["session.tool_schemas"]["attrs"]["tools"] == len(
-        ToolCatalogue().definitions(include_sources=False, include_knowledge=False)
+        ToolCatalogue().definitions(include_sources=False, include_knowledge=False, black_box=True)
     )
     methods = {
         record["attrs"]["method"]: record["attrs"]["available"]
@@ -463,7 +465,7 @@ def test_requests_record_context_inputs_and_prompt_composition(tmp_path: Path) -
     records = _metric_records(path)
     (context,) = [record for record in records if record["stage"] == "session.context"]
     snapshot = len(json.dumps(asdict(_context()), ensure_ascii=True))
-    tools = ToolCatalogue().definitions()
+    tools = ToolCatalogue().definitions(black_box=True)
     schemas = sum(len(json.dumps(asdict(tool), ensure_ascii=True)) for tool in tools)
     assert context["session"] == "s-3"
     assert context["attrs"]["snapshot_raw_chars"] == snapshot
@@ -807,6 +809,7 @@ def test_project_details_are_available_without_source_consent_and_masked(tmp_pat
                 session = provider.sessions[0]
                 names = {tool.name for tool in session.tools}
                 assert "project_details" in names and "read" not in names
+                assert "target_context" in names and "target_observe" not in names
                 assert session.audit is not None
                 assert "hunter2" not in json.dumps(session.audit)
                 results = session.inputs[1]
@@ -819,6 +822,44 @@ def test_project_details_are_available_without_source_consent_and_masked(tmp_pat
                 )
                 assert "hunter2" in observed.results[0].content
                 assert "local.project.details" not in server.methods
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
+def test_catalogue_profile_remains_fixed_until_a_new_session(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        audit = AuditContextManager()
+        provider = TrackedProvider(_answer("ready"))
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider), client, approver=None, sink=lambda event: None, audit=audit
+            )
+            try:
+                await controller.ensure_session()
+                first = provider.sessions[0]
+                assert "target_observe" in {tool.name for tool in first.tools}
+                audit.set_project(
+                    LoadedProject(
+                        "zephyr",
+                        tmp_path,
+                        "/srv/project",
+                        (),
+                        ProjectDescription("demo", None, ()),
+                        {},
+                    )
+                )
+                await controller.ensure_session()
+                assert provider.sessions == [first]
+                assert "target_observe" in {tool.name for tool in first.tools}
+                await controller.new_session()
+                names = {tool.name for tool in provider.sessions[1].tools}
+                assert "target_context" in names and "target_observe" not in names
+                assert "project_details" in names
             finally:
                 await controller.close()
                 await client.close()

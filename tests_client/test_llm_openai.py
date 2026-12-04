@@ -110,6 +110,37 @@ def _compact_bytes(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
 
+def test_openai_compact_catalogue_routes_grouped_calls() -> None:
+    async def exercise() -> None:
+        script = _Script(
+            _sse(
+                _fragment(0, "call-1", "target_observe", json.dumps({"operation": "status"})),
+                _finish("tool_calls"),
+            ),
+            _text_turn("Stopped."),
+        )
+        backend = _provider(script)
+        responses = {"target.context": asdict(_context()), "target.status": {"state": "stopped"}}
+        async with FakeRpcServer(responses) as target:
+            client = JsonRpcClient(target.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(backend), client, approver=None, sink=lambda event: None
+            )
+            try:
+                outcome = await controller.submit("Inspect target status")
+                assert outcome.reason == "completed" and outcome.tool_calls == 1
+                assert "target.status" in target.methods
+                names = {tool["function"]["name"] for tool in script.bodies[0]["tools"]}
+                assert "target_observe" in names and "target_status" not in names
+                assert script.bodies[1]["messages"][-1]["tool_call_id"] == "call-1"
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize(
     "options",
     [

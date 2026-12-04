@@ -151,10 +151,30 @@ console lists what is transmitted to the provider:
 - memory map regions;
 - the loaded SVD file, when one exists.
 
-Each fact shows its source, or why it is unavailable. The agent then works
-through a fixed tool catalogue: target status and cores, SVD peripherals,
-memory and register reads, and toolkit, GDB, OCD and MI commands. It never
-receives the RPC connection, the approval decision or the local store.
+Each fact shows its source, or why it is unavailable. With no project loaded,
+the session presents compact `target_observe`, `target_inspect` and
+`target_command` tools alongside `memory_read` and the other available tools.
+With a project loaded, the individual target tools are presented instead.
+This catalogue stays fixed until a new session is opened with `/new`. Grouped
+operations retain the same local policy and approval checks as the individual
+tools; they do not implicitly read memory. Core inspection can combine the
+selected-core metadata with register names, and reads register values only when
+explicitly requested and approved. The agent never receives the RPC connection,
+the approval decision or the local store.
+
+Peripheral inspection can retrieve bounded SVD register and field metadata.
+Reading values requires a list of register names and approval of the resolved
+addresses and sizes; no peripheral is read in its entirety automatically.
+Metadata is obtained before the final policy assessment, without a hardware
+read. The approval reports missing SVD access information as unknown, and the
+server verifies the selected SVD metadata immediately before each read. Reads
+can have side effects, and the reported little- and big-endian interpretations
+do not establish the target byte order.
+
+Fault inspection likewise requires explicit memory ranges and register names.
+The approval shows every target read before execution; the decoder can only
+use captured bytes, even when it derives a stack address. Missing data remains
+explicit, and the fault decoder assumes little-endian words.
 
 ## Loading and inspecting the project context
 

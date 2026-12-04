@@ -680,6 +680,43 @@ description has been loaded, `loaded` is false and `peripherals` is empty.
 {"jsonrpc":"2.0","id":11,"method":"svd.peripherals"}
 ```
 
+### `svd.inspect` and `svd.read_register`
+
+`svd.inspect` returns bounded metadata for one loaded peripheral, including
+register sizes, access attributes and optional fields. It performs no hardware
+read. Supply an exact `peripheral`, a `registers` array of 1–16 names or
+`null` for the first 16, and `include_fields` (boolean). The response contains
+a fingerprint of the selected metadata and reports whether the register list
+was truncated.
+
+`svd.read_register` takes the same selection and field flag, plus the
+`fingerprint`, one selected `register`, its exact integer `address` and byte
+`length`. It verifies the current metadata and range in the same serialized
+GDB command before reading. Unsupported, unaligned or explicitly write-only
+registers are rejected. An absent access attribute is unknown, not a safety
+guarantee. The result contains raw bytes and field values in both byte orders.
+Errors are returned in an `error` field; a failed read may have had effects.
+Like other server RPCs, these endpoints do not themselves implement the
+dashboard's auditor approval or address-denial policy.
+
+### `diagnostics.registers` and `diagnostics.decode_fault`
+
+`diagnostics.registers` reads only the explicitly named CPU registers from the
+selected GDB frame. Supply `names`, an array of 1–32 unique register names.
+Each result identifies the register and either its integer `value` or an
+`unavailable_reason`. This is target access; the endpoint does not implement
+dashboard approval.
+
+`diagnostics.decode_fault` decodes supplied observations without reading
+target memory, registers or symbols. Supply `memory`, an array of at most 16
+non-overlapping objects with integer `address` and lowercase hexadecimal
+`bytes` (at most 4096 bytes total); `registers`, an object mapping names to
+integer values; `architecture`, a string or `null`; and boolean
+`include_stack` and `include_decoded_info`. Missing inputs are reported in
+`missing_memory` and `missing_registers`. The decoder interprets captured
+words as little-endian; it does not detect the target byte order. Errors are
+returned in an `error` field. Both methods accept an optional `timeout`.
+
 ### `toolkit.commands`
 
 Lists the pyGdbToolkit commands loaded in GDB, each with its `name` and

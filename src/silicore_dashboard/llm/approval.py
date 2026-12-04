@@ -9,6 +9,7 @@ import hashlib
 import json
 from uuid import uuid4
 
+from .composites.core import expand_composite_plan
 from .contracts import ActionPlan, PlannedAction, PolicyDecision, TargetContext
 from .tools import ToolCatalogue
 
@@ -48,6 +49,9 @@ def create_approval_request(
 ) -> ApprovalRequest:
     """Freeze the normalized plan, exact RPC routes, context and policy explanation."""
     catalogue = ToolCatalogue(include_knowledge=knowledge_enabled, include_skills=skills_enabled)
+    composite = expand_composite_plan(plan, catalogue)
+    if composite is not None:
+        plan = composite.expanded
     calls = tuple(catalogue.prepare(step.call) for step in plan.steps)
     normalized = ActionPlan(
         plan.plan_id,
@@ -65,8 +69,21 @@ def create_approval_request(
         "rpc_calls": [
             {
                 "call_id": call.call_id,
-                "method": call.method,
-                "params": json.loads(call.params_json),
+                "method": (
+                    "diagnostics.decode_fault" if call.name == "fault_decode" else call.method
+                ),
+                "params": (
+                    {
+                        "memory_from_calls": call.tool_call().arguments["memory_sources"],
+                        "registers_from_call": call.tool_call().arguments.get("register_source"),
+                        "architecture_from_context": context.architecture.value,
+                        "include_stack": call.tool_call().arguments["include_stack"],
+                        "include_decoded_info": call.tool_call().arguments["include_decoded_info"],
+                        "note": "capture values are only known after the approved reads",
+                    }
+                    if call.name == "fault_decode"
+                    else json.loads(call.params_json)
+                ),
                 "timeout": call.timeout,
             }
             for call in calls
