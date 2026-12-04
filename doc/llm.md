@@ -328,18 +328,36 @@ tools remain subject to their existing configuration and consent requirements.
 | Compact tool | Operation | Internal tool |
 |---|---|---|
 | `target_observe` | `context`, `status`, `cores`, `core` | `target_context`, `target_status`, `target_cores`, `target_core` |
-| `target_inspect` | `peripheral`, `register_names`, `register_values` | `svd_peripherals`, `register_names`, `register_values` |
+| `target_inspect` | `peripheral`, `register_names`, `register_values`, `core` | `svd_peripherals`, `register_names`, `register_values`; `core` expands as described below |
 | `target_command` | `toolkit`, `gdb`, `ocd`, `mi` | `toolkit_command`, `gdb_command`, `ocd_command`, `mi_command` |
 
-These are individual operations, not composite queries. `target_inspect`
-requires a peripheral name or `*` for `peripheral`, and rejects that argument
-for register operations. SVD availability is not inferred from a failed status
-query: an unloaded SVD is reported when the operation is attempted.
+The grouped operations other than `target_inspect`'s `core` are individual
+operations, not composite queries. `target_inspect` requires a peripheral name
+or `*` for `peripheral`, and rejects that argument for register and core
+operations. SVD availability is not inferred from a failed status query: an
+unloaded SVD is reported when the operation is attempted.
 `memory_read` remains a separate tool. The gateway expands compact calls to
 their internal tools before validation, policy and approval; register values
 still require approval, and commands remain opaque and potentially dangerous.
 Approvals show the normalized internal calls. No grouped call performs an
 implicit memory or peripheral-register read.
+
+For `target_inspect` with `operation: "core"`, the gateway expands the call into
+`target_core` and, by default, `register_names`. Set `include_register_names`
+to `false` to omit the latter. `include_register_values` defaults to `false`;
+setting it to `true` explicitly adds `register_values` and requires approval.
+The complete expanded plan is checked before any dispatch, and each operation
+retains its normal context and policy checks. Local prohibitions on any
+underlying tool also apply. The timeout applies to each underlying operation;
+approval and context checks have their own deadlines.
+
+The model receives one result under its original call ID. Its `result.operations`
+array identifies each executed internal call and its observation; `complete`
+is false and the result is an error when the chain is interrupted or a call
+fails. Partial results include the interruption reason when available. The
+complete envelope is limited to 64 KiB; `truncated` and
+`observation_omitted` explicitly indicate omitted observations. The same limit
+is enforced again after masking, before disclosure to the provider.
 
 When `--knowledge-url` is configured, three read-only tools call pyGdbKnowledge
 over HTTP instead of pyGdbServer RPC. They are not advertised otherwise; the

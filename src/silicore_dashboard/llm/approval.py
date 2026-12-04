@@ -9,6 +9,7 @@ import hashlib
 import json
 from uuid import uuid4
 
+from .composites.core import expand_core_plan
 from .contracts import ActionPlan, PlannedAction, PolicyDecision, TargetContext
 from .tools import ToolCatalogue
 
@@ -48,6 +49,9 @@ def create_approval_request(
 ) -> ApprovalRequest:
     """Freeze the normalized plan, exact RPC routes, context and policy explanation."""
     catalogue = ToolCatalogue(include_knowledge=knowledge_enabled, include_skills=skills_enabled)
+    composite = expand_core_plan(plan, catalogue)
+    if composite is not None:
+        plan = composite.expanded
     calls = tuple(catalogue.prepare(step.call) for step in plan.steps)
     normalized = ActionPlan(
         plan.plan_id,

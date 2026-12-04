@@ -18,6 +18,7 @@ _OPERATIONS = {
         "peripheral": "svd_peripherals",
         "register_names": "register_names",
         "register_values": "register_values",
+        "core": "inspect_core",
     },
     "target_command": {
         "toolkit": "toolkit_command",
@@ -74,8 +75,21 @@ def compact_catalogue(definitions: tuple[ToolDefinition, ...]) -> tuple[ToolDefi
         "target_inspect": schema(
             "target_inspect",
             "Inspect SVD peripheral metadata or GDB register names or values. "
+            "Use core for the selected core and optional register names and values. "
             "Register values require approval. SVD metadata does not read peripheral memory.",
-            {"peripheral": parameter("svd_peripherals", "peripheral")},
+            {
+                "peripheral": parameter("svd_peripherals", "peripheral"),
+                "include_register_names": {
+                    "type": "boolean",
+                    "description": "Include register names for core; defaults to true.",
+                    "default": True,
+                },
+                "include_register_values": {
+                    "type": "boolean",
+                    "description": "Include register values for core; requires approval.",
+                    "default": False,
+                },
+            },
             [],
         ),
         "target_command": schema(
@@ -91,7 +105,18 @@ def compact_catalogue(definitions: tuple[ToolDefinition, ...]) -> tuple[ToolDefi
             "if": {"properties": {"operation": {"const": "peripheral"}}},
             "then": {"required": ["peripheral"]},
             "else": {"not": {"required": ["peripheral"]}},
-        }
+        },
+        {
+            "if": {"properties": {"operation": {"const": "core"}}},
+            "else": {
+                "not": {
+                    "anyOf": [
+                        {"required": ["include_register_names"]},
+                        {"required": ["include_register_values"]},
+                    ]
+                }
+            },
+        },
     ]
     reverse = {
         tool: group for group, operations in _OPERATIONS.items() for tool in operations.values()
@@ -130,6 +155,8 @@ def expand_call(call: ToolCall) -> ToolCall:
         if "peripheral" not in arguments:
             raise ValueError("target_inspect peripheral operation requires a peripheral name or *")
         allowed.add("peripheral")
+    if call.name == "target_inspect" and operation == "core":
+        allowed.update(("include_register_names", "include_register_values"))
     if call.name == "target_command":
         allowed.add("command")
     unknown = set(arguments) - allowed

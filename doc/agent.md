@@ -157,8 +157,10 @@ the session presents compact `target_observe`, `target_inspect` and
 With a project loaded, the individual target tools are presented instead.
 This catalogue stays fixed until a new session is opened with `/new`. Grouped
 operations retain the same local policy and approval checks as the individual
-tools; they do not implicitly read memory. The agent never receives the RPC
-connection, the approval decision or the local store.
+tools; they do not implicitly read memory. Core inspection can combine the
+selected-core metadata with register names, and reads register values only when
+explicitly requested and approved. The agent never receives the RPC connection,
+the approval decision or the local store.
 
 ## Loading and inspecting the project context
 

@@ -20,6 +20,7 @@ from silicore_dashboard.rpc import RpcError
 from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_workspace_file
 
 from .approval import AuditorApprover, create_approval_request
+from .composites.core import expand_core_plan
 from .context import RpcRequester, TargetContextError, fetch_target_context
 from .contracts import (
     ActionEffect,
@@ -356,11 +357,34 @@ class ToolGateway:
         """
         trace = _Trace(self._metrics, session, round_index)
         with trace.span("gateway.execute", steps=len(plan.steps)) as span:
+            composite = expand_core_plan(plan, self._catalogue)
             try:
-                results = await self._execute(plan, context, trace)
-            except (GatewayError, GatewayCancelledError) as error:
+                results = await self._execute(
+                    plan if composite is None else composite.expanded, context, trace
+                )
+            except GatewayCancelledError as error:
+                if composite is not None:
+                    translated = GatewayCancelledError(
+                        composite.results(error.results, MAX_RESULT_BYTES, str(error)),
+                        composite.parent_id(error.pending_call_id),
+                    )
+                    trace.summarize(span, translated.results)
+                    raise translated from error
                 trace.summarize(span, error.results)
                 raise
+            except GatewayError as error:
+                if composite is not None:
+                    translated_error = GatewayError(
+                        str(error),
+                        composite.results(error.results, MAX_RESULT_BYTES, str(error)),
+                        decision=error.decision,
+                    )
+                    trace.summarize(span, translated_error.results)
+                    raise translated_error from error
+                trace.summarize(span, error.results)
+                raise
+            if composite is not None:
+                results = composite.results(results, MAX_RESULT_BYTES)
             trace.summarize(span, results)
         return results
 

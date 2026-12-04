@@ -6,6 +6,7 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from .composites.core import expand_core_plan
 from .contracts import (
     ActionEffect,
     ActionPlan,
@@ -124,6 +125,12 @@ class ProtectionPolicy:
 
     def assess(self, plan: ActionPlan, context: TargetContext) -> PlanAssessment:
         """Explain each action from local tool data, independently of model effect claims."""
+        try:
+            composite = expand_core_plan(plan, self._catalogue)
+        except ToolValidationError:
+            composite = None
+        if composite is not None:
+            plan = composite.expanded
         actions: list[ActionAssessment] = []
         for step in plan.steps:
             try:

@@ -36,14 +36,14 @@ class ToolValidationError(ValueError):
 @dataclass(frozen=True)
 class _Parameter:
     name: str
-    kind: Literal["string", "text", "integer", "number", "string_array", "address"]
+    kind: Literal["string", "text", "integer", "number", "boolean", "string_array", "address"]
     description: str
     required: bool = True
     minimum: int | float = 0
     maximum: int | float = 0
     max_length: int = MAX_COMMAND_CHARACTERS
     max_items: int = 0
-    default: int | float | None = None
+    default: int | float | bool | None = None
     choices: tuple[str, ...] = ()
 
     def schema(self) -> JsonObject:
@@ -78,7 +78,7 @@ class _Parameter:
             result["not"] = {"pattern": r"[\u0000-\u001f\u007f]"}
         elif self.kind == "text":
             result["maxLength"] = self.max_length
-        else:
+        elif self.kind != "boolean":
             result.update(minimum=self.minimum, maximum=self.maximum)
         if self.default is not None:
             result["default"] = self.default
@@ -115,6 +115,8 @@ class _Parameter:
                 valid = valid and len(set(strings)) == len(strings)
         elif self.kind == "text":
             valid = isinstance(value, str) and len(value) <= self.max_length
+        elif self.kind == "boolean":
+            valid = isinstance(value, bool)
         elif not isinstance(value, bool) and isinstance(value, (int, float)):
             valid = (
                 (self.kind == "number" or isinstance(value, int))
@@ -185,6 +187,25 @@ class _Tool:
 
 
 _UNKNOWN = (ActionEffect.UNKNOWN,)
+_COMPOSITE_TOOLS = (
+    _Tool(
+        "inspect_core",
+        "Inspect the selected core with optional register names and values.",
+        "local.composite.core",
+        parameters=(
+            _Parameter(
+                "include_register_names", "boolean", "Include register names.", False, default=True
+            ),
+            _Parameter(
+                "include_register_values",
+                "boolean",
+                "Include register values.",
+                False,
+                default=False,
+            ),
+        ),
+    ),
+)
 _TOOLS = (
     _Tool("target_context", "Read the versioned target context without probing.", "target.context"),
     _Tool("target_status", "Read execution state and selected thread/core.", "target.status"),
@@ -596,7 +617,9 @@ class ToolCatalogue:
             call = expand_call(call)
         except ValueError as error:
             raise ToolValidationError(str(error)) from error
-        tools: tuple[_Tool, ...] = self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS
+        tools: tuple[_Tool, ...] = (
+            self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS + _COMPOSITE_TOOLS
+        )
         if self._include_knowledge:
             tools += _KNOWLEDGE_TOOLS
         if self._include_skills:
