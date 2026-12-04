@@ -15,7 +15,7 @@ from typing import Self
 from uuid import uuid4
 
 from .context import parse_target_context
-from .contracts import JsonObject, JsonValue, TargetContext
+from .contracts import ContextFact, JsonObject, JsonValue, TargetContext
 
 _APPLICATION_ID = 0x5047444C
 _SCHEMA_VERSION = 2
@@ -358,7 +358,13 @@ class ContextStore:
                     (session_id, context.context_id, payload),
                 )
             elif row["payload"] != payload:
-                raise StoreError("target context ID already exists with different facts")
+                previous = json.loads(row["payload"])
+                if isinstance(previous, dict) and "cpuid" not in previous:
+                    previous["cpuid"] = asdict(
+                        ContextFact(None, "target.context", "server did not report CPUID")
+                    )
+                if _encode(previous) != payload:
+                    raise StoreError("target context ID already exists with different facts")
             self._connection.execute(
                 "UPDATE sessions SET context_id = ? WHERE session_id = ?",
                 (context.context_id, session_id),

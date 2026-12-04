@@ -28,6 +28,7 @@ GDB_FACTS: dict[str, Any] = {
     "revision": {"value": "r1p0", "source": "architecture-probe", "unavailable_reason": None},
     "architecture": {"value": "arm", "source": "architecture-probe", "unavailable_reason": None},
     "core": {"value": "rp2350.cm0 (id 0)", "source": "debug-server", "unavailable_reason": None},
+    "cpuid": {"value": "0x410FD214", "source": "architecture-probe", "unavailable_reason": None},
     "memory_map": {
         "regions": [{"start": 0, "end": 4096, "kind": "rom", "source": "gdb-server"}],
         "source": "toolkit-discovery",
@@ -96,7 +97,7 @@ def test_rpc_returns_versioned_snapshot_from_gdb_facts() -> None:
     result = response["result"]
     assert result["schema_version"] == 1
     assert result["context_id"].startswith("ctx-")
-    for name in ("mcu", "revision", "architecture", "core", "svd_file"):
+    for name in ("mcu", "revision", "architecture", "core", "cpuid", "svd_file"):
         assert result[name] == GDB_FACTS[name]
     assert result["memory_map"] == GDB_FACTS["memory_map"]
     assert result["debug_transport"] == {
@@ -125,7 +126,7 @@ def test_gdb_failure_still_returns_explained_snapshot(mi: ContextMiSession) -> N
         "unavailable_reason": None,
     }
     assert result["revision"]["value"] == "A2"
-    for name in ("architecture", "core", "svd_file"):
+    for name in ("architecture", "core", "cpuid", "svd_file"):
         assert result[name]["value"] is None
         assert result[name]["unavailable_reason"]
     assert result["memory_map"]["regions"] == []
@@ -175,6 +176,7 @@ def test_context_id_changes_with_core_svd_or_memory_map() -> None:
     )
     changes = (
         {"core": {"value": "rp2350.cm1 (id 1)", "source": "debug-server"}},
+        {"cpuid": {"value": "0x410FC240", "source": "architecture-probe"}},
         {"svd_file": {"value": "/srv/other.svd", "source": "svd"}},
         {"memory_map": dict(GDB_FACTS["memory_map"], regions=[])},
     )
@@ -183,6 +185,14 @@ def test_context_id_changes_with_core_svd_or_memory_map() -> None:
     assert build_target_context(_config(debug_transport="jtag"), GDB_FACTS)["context_id"] != (
         reference
     )
+
+
+def test_older_toolkit_reports_cpuid_unavailable() -> None:
+    """An older GDB toolkit cannot silently supply an invented identifier."""
+    facts = {name: value for name, value in GDB_FACTS.items() if name != "cpuid"}
+    result = build_target_context(_config(), facts)
+    assert result["cpuid"]["value"] is None
+    assert result["cpuid"]["unavailable_reason"] == "GDB did not report CPUID"
 
 
 @pytest.mark.parametrize(

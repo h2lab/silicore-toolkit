@@ -61,10 +61,29 @@ def collect_target_context(
     -------
     dict[str, Any]
         JSON-serializable facts: ``mcu``, ``svd_device``, ``revision``,
-        ``architecture``, ``core``, ``memory_map`` and ``svd_file``.
+        ``architecture``, ``core``, ``cpuid``, ``memory_map`` and ``svd_file``.
     """
     probe = session.cached_probe
     target = probe.target if probe is not None else None
+    bound_probe, bound_reason = session.context_bound_probe()
+    bound_target = bound_probe.target if bound_probe is not None else None
+    cpuid_value = (
+        next(
+            (value for name, value in bound_target.identification_registers if name == "CPUID"),
+            None,
+        )
+        if bound_target is not None
+        else None
+    )
+    cpuid = (
+        _known(f"0x{cpuid_value:08X}", "architecture-probe")
+        if cpuid_value is not None
+        else _unavailable(
+            "architecture-probe",
+            bound_reason
+            or _probe_reason(bound_probe, "CPUID not provided by the architecture probe"),
+        )
+    )
     fingerprint = session.target_info
     svd = session.state(SvdSessionState)
 
@@ -140,6 +159,7 @@ def collect_target_context(
         "revision": revision,
         "architecture": architecture,
         "core": core,
+        "cpuid": cpuid,
         "memory_map": memory_map,
         "svd_file": svd_file,
     }

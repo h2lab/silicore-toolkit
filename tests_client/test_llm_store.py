@@ -115,6 +115,25 @@ def test_snapshot_id_collision_fails_without_modifying_session(tmp_path: Path) -
         assert store.get_session("a").context_id == _context().context_id
 
 
+def test_legacy_context_without_cpuid_can_be_reselected(tmp_path: Path) -> None:
+    """Old snapshots remain usable, without allowing CPUID to change under the same ID."""
+    path = tmp_path / "history.db"
+    with ContextStore(path) as store:
+        store.create_session("a", "scripted", _context())
+    with closing(sqlite3.connect(path)) as connection, connection:
+        (payload,) = connection.execute("SELECT payload FROM contexts").fetchone()
+        document = json.loads(payload)
+        del document["cpuid"]
+        connection.execute("UPDATE contexts SET payload = ?", (json.dumps(document),))
+    with ContextStore(path) as store:
+        old_context = store.get_context("a")
+        store.save_context("a", old_context)
+        with pytest.raises(StoreError, match="different facts"):
+            store.save_context(
+                "a", replace(old_context, cpuid=ContextFact("0x410FC240", "architecture-probe"))
+            )
+
+
 def test_sessions_and_snapshots_are_isolated_and_deletion_cascades(tmp_path: Path) -> None:
     """Deleting one audit leaves no orphan rows and does not touch another audit."""
     path = tmp_path / "history.db"

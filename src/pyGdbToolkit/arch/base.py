@@ -29,6 +29,11 @@ class TargetDescription:
     core_name: str
     revision: str
 
+    @property
+    def identification_registers(self) -> tuple[tuple[str, int], ...]:
+        """Return identification registers already observed by the architecture probe."""
+        return ()
+
 
 @dataclass(frozen=True)
 class RegisterValue:

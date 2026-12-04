@@ -253,7 +253,10 @@ _COMPOSITE_TOOLS = (
     ),
     _Tool(
         "inspect_fault",
-        "Decode a fault using only explicitly selected memory ranges and CPU registers.",
+        "Decode a fault using only explicitly selected memory ranges and CPU registers. "
+        "A completed capture does not guarantee an available or complete diagnosis. "
+        "Check available, unavailable_reason, missing_memory and missing_registers; "
+        "do not infer missing values or fault flags.",
         "local.composite.fault",
         parameters=(
             _Parameter(

@@ -47,6 +47,8 @@ class FaultRequester(RecordingRequester):
         super().__init__()
         self.bad_memory = False
         self.bad_registers = False
+        self.pc = 16
+        self.decode_available = True
 
     async def request(
         self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
@@ -60,7 +62,7 @@ class FaultRequester(RecordingRequester):
                     [{"name": "other", "value": 1, "unavailable_reason": None}]
                     if self.bad_registers
                     else [
-                        {"name": "pc", "value": 16, "unavailable_reason": None},
+                        {"name": "pc", "value": self.pc, "unavailable_reason": None},
                         {"name": "lr", "value": None, "unavailable_reason": "unavailable"},
                     ]
                 )
@@ -76,10 +78,10 @@ class FaultRequester(RecordingRequester):
         if method == "diagnostics.decode_fault":
             assert params is not None
             assert params["memory"] == [{"address": 0xE000ED00, "bytes": "40c20f41"}]
-            assert params["registers"] == {"pc": 16}
+            assert params["registers"] == {"pc": self.pc}
             return {
-                "available": True,
-                "unavailable_reason": None,
+                "available": self.decode_available,
+                "unavailable_reason": None if self.decode_available else "CPUID unavailable",
                 "missing_memory": [],
                 "missing_registers": [["lr"]],
                 "input_byte_order": "little",
@@ -117,6 +119,42 @@ def test_complete_plan_is_approved_before_any_capture() -> None:
             "fault_decode",
         ]
         assert operations[-1]["observation"]["result"]["missing_registers"] == [["lr"]]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("value", "hex_value"),
+    (
+        (0, "0x00000000"),
+        (0x08001234, "0x08001234"),
+        (-1, "-0x00000001"),
+        (0x100000000, "0x100000000"),
+        (2**64 - 1, "0xffffffffffffffff"),
+    ),
+)
+def test_fault_registers_include_hex_without_changing_decoder_input(
+    value: int, hex_value: str
+) -> None:
+    async def run() -> None:
+        requester = FaultRequester()
+        requester.pc = value
+        requester.decode_available = False
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        (result,) = await ToolGateway(requester, ProtectionPolicy(), approver=approve).execute(
+            _plan(_fault()), _context()
+        )
+        document = json.loads(result.content)["result"]
+        assert document["complete"] is True
+        registers = document["operations"][0]["observation"]
+        assert registers["register_values_hex"] == {"pc": hex_value}
+        assert registers["result"]["registers"][1]["unavailable_reason"] == "unavailable"
+        decode = document["operations"][-1]["observation"]["result"]
+        assert decode["available"] is False
+        assert decode["unavailable_reason"] == "CPUID unavailable"
 
     asyncio.run(run())
 

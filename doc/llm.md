@@ -148,8 +148,16 @@ RPC. Collection is split in three layers:
    `target` configuration metadata, and derives `context_id` from the content.
 3. `silicore_dashboard.llm.context.fetch_target_context()` requests the snapshot and
    `parse_target_context()` decodes it strictly into `TargetContext`. A missing
-   field, a contradictory fact, an invalid region, or a schema version other
-   than 1 raises `TargetContextError`; unknown extra keys are ignored.
+   required field, a contradictory fact, an invalid region, or a schema version
+   other than 1 raises `TargetContextError`; unknown extra keys are ignored.
+   Older servers without `cpuid` produce an explicitly unavailable fact.
+
+When a Cortex-M architecture probe has already captured CPUID, the snapshot
+includes its hexadecimal value and source. It is unavailable if the GDB access
+context cannot be verified or has changed since the probe. This is a cached
+identity observation, not a new read, a unique device identifier, or evidence
+that fault-status registers were captured. The same disclosure masking applies
+as for other target facts.
 
 Memory regions keep their optional `name` and `protection` metadata.
 
@@ -407,6 +415,16 @@ it uses little-endian words without detecting target byte order. Register and
 MMIO reads may have effects even when a later operation fails. Results retain
 the original call ID, partial operations and the same disclosure limits as
 the other composites.
+
+For the register capture, `register_values_hex` provides hexadecimal strings
+for available values alongside the unchanged numeric RPC values. Negative
+values retain their sign; the display does not infer a register width.
+Unavailable registers remain in the original response with their reason and
+are omitted from `register_values_hex`. Composite `complete` indicates that
+the operations finished, not that a diagnosis is available or complete. Check
+the decoder's `available`, `unavailable_reason`, `missing_memory` and
+`missing_registers` fields; missing observations are not zero or evidence
+that a fault flag is clear.
 
 When `--knowledge-url` is configured, three read-only tools call pyGdbKnowledge
 over HTTP instead of pyGdbServer RPC. They are not advertised otherwise; the

@@ -169,6 +169,26 @@ def test_context_masks_descriptions_but_keeps_identity_and_addresses() -> None:
     assert Redactor().context(masked)[1] == 0
 
 
+def test_cpuid_is_masked_in_disclosed_context() -> None:
+    """Configured redaction applies to the CPUID before provider disclosure."""
+    fact = ContextFact("known", "configuration")
+    context = TargetContext(
+        "ctx-1",
+        fact,
+        fact,
+        fact,
+        fact,
+        fact,
+        fact,
+        MemoryMapContext((), "gdb"),
+        fact,
+        cpuid=ContextFact("0x410FC240", "architecture-probe"),
+    )
+    masked, count = Redactor.with_patterns(["0x410FC240"], defaults=False).context(context)
+    assert count == 1
+    assert masked.cpuid.value == "[REDACTED:custom-1]"
+
+
 def test_custom_patterns_extend_or_replace_defaults() -> None:
     redactor = Redactor.with_patterns([r"SN-\d{6}", "board-[a-z]+"])
     assert [rule.name for rule in redactor.rules][-2:] == ["custom-1", "custom-2"]

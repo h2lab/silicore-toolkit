@@ -11,6 +11,7 @@ import gdb
 import pytest
 
 from pyGdbToolkit.arch import Architecture, ProbeResult, TargetDescription
+from pyGdbToolkit.arch.arm.cortex_m import decode_cpuid
 from pyGdbToolkit.arch.memmap import MemoryRegion, TargetFingerprint
 from pyGdbToolkit.cmd_svd import SvdSessionState
 from pyGdbToolkit.memmap import MemoryMapReport
@@ -137,3 +138,53 @@ def test_failed_probe_reason_is_preserved() -> None:
     assert context["revision"]["unavailable_reason"] == "CPUID unreadable"
     assert context["architecture"]["value"] is None
     assert "no inferior" in context["architecture"]["unavailable_reason"]
+
+
+def test_cpuid_is_reused_only_for_the_probe_access_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Expose the cached value without target reads, and reject a changed GDB context."""
+    access = {"inferior": 1, "thread": 1}
+    monkeypatch.setattr("pyGdbToolkit.session.gdb_memory_context", lambda: dict(access))
+    session = ToolkitSession()
+    session._memory = object()  # type: ignore[assignment]
+    session._architecture_registry = SimpleNamespace(  # type: ignore[assignment]
+        probe=lambda reader: ProbeResult.detected(decode_cpuid(0x410FC240))
+    )
+    session.probe()
+    session._architecture_registry.probe = lambda reader: pytest.fail("unexpected target probe")
+
+    context = collect_target_context(session, _core, lambda: "unused")
+    assert context["cpuid"] == {
+        "value": "0x410FC240",
+        "source": "architecture-probe",
+        "unavailable_reason": None,
+    }
+
+    access["thread"] = 2
+    changed = collect_target_context(session, _core, lambda: "unused")
+    assert changed["cpuid"]["value"] is None
+    assert "changed" in changed["cpuid"]["unavailable_reason"]
+
+    access["thread"] = 1
+    assert collect_target_context(session, _core, lambda: "unused")["cpuid"]["value"] is None
+
+    session.invalidate()
+    invalidated = collect_target_context(session, _core, lambda: "arm")
+    assert invalidated["cpuid"]["value"] is None
+    assert "invalidated" in invalidated["cpuid"]["unavailable_reason"]
+
+
+def test_cpuid_is_unavailable_if_context_changes_during_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe cannot be attributed to a context if selection changes while it runs."""
+    contexts = iter(({"thread": 1}, {"thread": 2}))
+    monkeypatch.setattr("pyGdbToolkit.session.gdb_memory_context", lambda: next(contexts))
+    session = ToolkitSession()
+    session._memory = object()  # type: ignore[assignment]
+    session._architecture_registry = SimpleNamespace(  # type: ignore[assignment]
+        probe=lambda reader: ProbeResult.detected(decode_cpuid(0x410FC240))
+    )
+    session.probe()
+    context = collect_target_context(session, _core, lambda: "unused")
+    assert context["cpuid"]["value"] is None
+    assert "changed during probe" in context["cpuid"]["unavailable_reason"]

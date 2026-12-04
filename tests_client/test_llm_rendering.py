@@ -180,6 +180,7 @@ def test_context_description_lists_every_transmitted_fact() -> None:
         "  Debug transport: swd (ocd)",
         "  OCD: openocd (server)",
         "  Core: 0 (gdb)",
+        "  CPUID: unavailable: server did not report CPUID (target.context)",
         "  SVD: /srv/STM32U585.svd (svd)",
         "  Memory map: 1 region(s) (gdb)",
         "    0x08000000-0x08000FFF flash ro bank",
@@ -189,7 +190,7 @@ def test_context_description_lists_every_transmitted_fact() -> None:
 def test_context_description_bounds_regions_and_reports_missing_maps() -> None:
     lines = _plain(describe_context("s", _context(MAX_DISPLAYED_REGIONS + 2)))
     assert lines[-1] == "    … 2 more region(s)"
-    assert len(lines) == 9 + MAX_DISPLAYED_REGIONS + 1
+    assert len(lines) == 10 + MAX_DISPLAYED_REGIONS + 1
     fact = ContextFact("x", "y")
     missing = TargetContext(
         "ctx-2", fact, fact, fact, fact, fact, fact, MemoryMapContext((), "gdb", "no map"), fact

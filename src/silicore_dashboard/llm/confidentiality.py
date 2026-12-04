@@ -156,6 +156,7 @@ class Redactor:
             debug_transport=fact(context.debug_transport),
             ocd=fact(context.ocd),
             core=fact(context.core),
+            cpuid=fact(context.cpuid),
             svd_file=fact(context.svd_file),
             memory_map=MemoryMapContext(
                 tuple(region(item) for item in memory_map.regions),
