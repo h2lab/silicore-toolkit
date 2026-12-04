@@ -321,7 +321,7 @@ class CopilotProvider:
             )
             for name, tool in zip(names, tools, strict=True)
         ]
-        instructions = agent_instructions(context, audit)
+        instructions = agent_instructions(context, audit, tools=tools)
         sdk_session = await _rpc(
             client.create_session(
                 session_id=str(uuid4()),

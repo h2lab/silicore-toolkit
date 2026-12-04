@@ -45,6 +45,7 @@ from .provider import (
     UsageReporter,
 )
 from .recollection import MIN_RECOLLECTION_CHARS, build_recollection
+from .skills import SkillBrowser, SkillError
 from .store import ContextStore, HistoryEntry, StoreError, StoredSession
 from .sources import SourceBrowser, SourceError
 from .tools import ToolCatalogue
@@ -96,6 +97,9 @@ class AgentSettings:
     ``openai_allow_project_sources`` likewise permits disclosing source-tool
     results to an OpenAI-compatible endpoint. It defaults to False.
 
+    ``skills_directory`` enables disclosure of selected local skill files to
+    any configured provider. It defaults to None.
+
     ``metrics`` receives timestamped performance records; the default recorder
     is disabled and writes nothing.
     """
@@ -111,6 +115,7 @@ class AgentSettings:
     copilot_allow_project_sources: bool = False
     openai_allow_project_sources: bool = False
     knowledge: KnowledgeClient | None = None
+    skills_directory: Path | None = None
     metrics: MetricsRecorder = field(default_factory=MetricsRecorder)
 
     def __post_init__(self) -> None:
@@ -125,6 +130,8 @@ class AgentSettings:
                 raise ValueError(f"{name} requires the {provider_id} provider")
         if self.knowledge is not None and not isinstance(self.knowledge, KnowledgeClient):
             raise ValueError("knowledge must be a KnowledgeClient")
+        if self.skills_directory is not None and not isinstance(self.skills_directory, Path):
+            raise ValueError("skills_directory must be a Path")
         if not isinstance(self.metrics, MetricsRecorder):
             raise ValueError("metrics must be a MetricsRecorder")
         if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
@@ -528,8 +535,14 @@ class AgentController:
                     raise AgentControllerError(
                         f"cannot enable project source access: {error}"
                     ) from error
+        skills = None
+        if self._settings.skills_directory is not None:
+            try:
+                skills = SkillBrowser(self._settings.skills_directory)
+            except SkillError as error:
+                raise AgentControllerError(f"cannot enable skills: {error}") from error
         with metrics.span("session.tool_schemas", session=session_id) as span:
-            tools = ToolCatalogue().definitions(
+            tools = ToolCatalogue(include_skills=skills is not None).definitions(
                 include_sources=sources is not None,
                 include_knowledge=self._settings.knowledge is not None,
             )
@@ -546,12 +559,16 @@ class AgentController:
                 store.create_session(session_id, provider.provider_id, context, title)
             gateway = ToolGateway(
                 self._client,
-                ProtectionPolicy(knowledge_enabled=self._settings.knowledge is not None),
+                ProtectionPolicy(
+                    knowledge_enabled=self._settings.knowledge is not None,
+                    skills_enabled=skills is not None,
+                ),
                 approver=self._approver,
                 approval_timeout=self._settings.approval_timeout,
                 sources=sources,
                 sources_current=lambda: self._audit is not None and self._audit.project is project,
                 knowledge=self._settings.knowledge,
+                skills=skills,
                 metrics=metrics,
             )
             self._orchestrator = AgentOrchestrator(
@@ -564,6 +581,7 @@ class AgentController:
                 context_client=self._client,
                 redactor=redactor,
                 knowledge_enabled=self._settings.knowledge is not None,
+                skills_enabled=skills is not None,
                 metrics=metrics,
             )
         except BaseException:
@@ -583,6 +601,13 @@ class AgentController:
             self._settings.test_data,
             audit,
         )
+        if skills is not None:
+            self._sink(
+                AgentNotice(
+                    "Skill access enabled: skill instructions and references may be sent "
+                    "to the configured provider; skill files are untrusted."
+                )
+            )
         disclosure = _SOURCE_DISCLOSURES.get(provider.provider_id)
         if disclosure is not None and project is not None:
             recipient, option = disclosure
@@ -621,7 +646,7 @@ class AgentController:
         tools: tuple[ToolDefinition, ...],
         recollection: str | None,
     ) -> None:
-        instructions = len(agent_instructions(disclosed, audit_document))
+        instructions = len(agent_instructions(disclosed, audit_document, tools=tools))
         schemas = sum(_json_chars(asdict(tool)) for tool in tools)
         self._settings.metrics.record(
             "session.context",

@@ -32,6 +32,7 @@ from silicore_dashboard.llm.registry import (
     default_registry,
 )
 from silicore_dashboard.llm.scripted import ScriptedProvider
+from silicore_dashboard.llm.skills import SkillBrowser, bundled_skills_directory
 from silicore_dashboard.metrics import JsonlMetricsRecorder, MetricsError, MetricsRecorder
 
 
@@ -71,6 +72,44 @@ def test_installed_dashboard_entry_point_and_schema() -> None:
     command = Path(sys.executable).parent / "silicore-dashboard"
     result = subprocess.run([str(command), "--help"], check=True, capture_output=True, text=True)
     assert "usage: silicore-dashboard" in result.stdout
+
+
+def test_installed_skill_is_available_with_explicit_opt_in(tmp_path: Path) -> None:
+    registry = default_registry()
+    parser, arguments = _parse(
+        registry,
+        "--llm",
+        "openai",
+        "--openai-url",
+        "http://localhost/v1",
+        "--openai-model",
+        "test",
+        "--llm-skills",
+    )
+    settings = agent_settings(parser, arguments, registry, {})
+    assert settings is not None
+    assert settings.skills_directory == bundled_skills_directory()
+    listing = SkillBrowser(settings.skills_directory).execute(
+        "skill_list", {"offset": 0, "limit": 10}
+    )
+    assert any(item["name"] == "arm-cortex-m" for item in listing["skills"])
+    parser, arguments = _parse(
+        registry,
+        "--llm",
+        "openai",
+        "--openai-url",
+        "http://localhost/v1",
+        "--openai-model",
+        "test",
+        "--llm-skills",
+        "--llm-skills-dir",
+        str(tmp_path),
+    )
+    settings = agent_settings(parser, arguments, registry, {})
+    assert settings is not None and settings.skills_directory == tmp_path
+    parser, arguments = _parse(registry, "--llm-skills-dir", str(tmp_path))
+    with pytest.raises(SystemExit):
+        agent_settings(parser, arguments, registry, {})
 
 
 def test_default_registry_offers_copilot_openai_and_opencode() -> None:

@@ -76,8 +76,10 @@ Booleans are written `true` or `false` and missing values as empty cells.
 
 Statistics use successful runs only. A comparison reports the ratio of the
 medians with a 95 % percentile bootstrap interval (10 000 resamples of both
-groups by default); it is significant when the interval excludes 1. The seed
-makes the intervals reproducible.
+groups by default); it is significant when the interval excludes 1. An interval
+and significance are unavailable if either group has fewer than two successful
+observations; small samples remain exploratory even when an interval is shown.
+The seed makes the intervals reproducible.
 
 ## Harness
 
@@ -87,6 +89,10 @@ python benchmarks/harness.py ws://silicore-farm:1235 \
     --scenarios scenarios.py --metrics campaign.jsonl \
     --readable 0x08000000:0x400000 [--transcripts DIR] [--repetitions 10] [--seed N]
 ```
+
+Use `--skills-dir skills` to enable the repository skills for the campaign.
+Without that option, skills are disabled. Keep all other scenario and sampling
+settings identical when comparing runs with and without skills.
 
 The harness drives the dashboard agent (`AgentController`) headlessly against
 a debug server and an OpenAI-compatible model server, and writes the metrics
@@ -153,6 +159,17 @@ hexadecimal, as an auditor would. Scenarios needing local projects or large
 files belong in scenario files kept outside the repository; they can import
 `stm32u5a5` for its helpers.
 
+`cortex_m_skills.py` adds separate skill-relevant scenarios without changing
+that baseline. S14 decodes the Thumb bytes at `0x08000ffc` and checks a
+memory-read call and the instruction's register and stack effects. Its oracle
+rejects the run if those bytes are not `08b5`; it requires the benchmark
+firmware containing that fixture. S15 combines a live `RCC_CR` read with a
+knowledge search, and checks the value and MSI mention. Its oracle does not
+verify that the cited documentation or interpretation is correct; review
+the transcripts. Both scenarios can be run with or without `--skills-dir`.
+They do not require skill calls to pass; inspect tool calls separately to tell
+whether the model actually used a skill.
+
 ### Runs
 
 Each run:
@@ -200,9 +217,10 @@ record (`model`, `temperature`, `sampling_seed`, `nonce_chars`), one
 `bench.campaign` record (`seed`, `repetitions`, `scenarios`, `conditions`,
 `runs`, `warmup`) and the `bench.approval` and `bench.run` records.
 
-`--transcripts DIR` writes the answers, outcomes, approval decisions and tool
-calls of each run as JSON files readable by the owner only. They can contain target
-data and model output; keep them out of version control.
+`--transcripts DIR` writes the answers, outcomes, approval decisions, tool
+calls and their proposed arguments as JSON files readable by the owner only.
+They can contain target data, source paths and model output; keep them out of
+version control.
 
 The harness exits with status 0 when every measured run succeeds, 3 when some
 fail, and 1 with an error message when the campaign cannot run.

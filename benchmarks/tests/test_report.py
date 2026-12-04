@@ -176,6 +176,15 @@ def test_ratio_of_medians_has_a_bootstrap_interval() -> None:
     ) or (0.0, 0.0, 0.0)
     assert ratio == pytest.approx(0.5) and low <= ratio <= high < 1
     assert report.ratio_of_medians([0.0, 0.0], [1.0]) is None
+
+
+def test_comparison_with_one_observation_has_no_significance() -> None:
+    baseline = [{"scenario": "S01", "condition": "cold", "success": "true", "init_s": "10"}]
+    measured = [{"scenario": "S01", "condition": "cold", "success": "true", "init_s": "5"}]
+    (row,) = report.compare(baseline, measured, ["init_s"])
+    assert float(row["ratio"]) == 0.5
+    assert row["ci_low"] == row["ci_high"] == row["significant"] == ""
+    assert "| n/a | n/a |" in "\n".join(report._comparison_table([row], "Comparison"))
     assert report.ratio_of_medians([], [1.0]) is None
 
 

@@ -852,6 +852,40 @@ def _catalogue_batch(runtime: Runtime, *calls: ToolCall) -> list[tuple[str, dict
     return batch
 
 
+def test_copilot_skill_call_uses_the_shared_gateway(runtime: Runtime) -> None:
+    async def exercise() -> None:
+        names = [tool.name for tool in ToolCatalogue(include_skills=True).definitions()]
+        batch = runtime.tools()
+        tool_name = f"pygdb_{names.index('skill_list')}"
+        batch[0][1]["toolRequests"][0]["name"] = tool_name
+        batch[1][1]["toolName"] = tool_name
+        runtime.turns = [batch, _answer()]
+        backend = CopilotProvider(runtime.config)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            raise AssertionError("skill listing must not request target approval")
+
+        async with FakeRpcServer({"target.context": asdict(_context())}) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(backend, skills_directory=Path(__file__).resolve().parents[1] / "skills"),
+                client,
+                approver=approve,
+                sink=lambda event: None,
+            )
+            try:
+                assert (await controller.submit("List skills")).reason == "completed"
+                feedback = runtime.params("session.tools.handlePendingToolCall")
+                assert feedback[0]["result"]["resultType"] == "success"
+                assert "arm-cortex-m" in feedback[0]["result"]["textResultForLlm"]
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
 def _workspace_project(root: Path) -> LoadedProject:
     boundary, directory = root.parent.stat(), root.stat()
     workspace = SourceWorkspace(

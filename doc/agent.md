@@ -101,8 +101,28 @@ reference are in [LLM integration](llm.md).
    Without `--knowledge-url`, these tools are not advertised. The token file
    must contain one UTF-8 line; restrict its filesystem permissions.
 
+   To enable the bundled `arm-cortex-m` skill for any provider, add
+   `--llm-skills`. To use another skill directory, also add
+   `--llm-skills-dir DIR`. Selected skill files may be sent to the provider.
+   The agent discovers and reads only requested skills and references; see
+   [skills](llm.md#skills) for limits and trust boundaries.
+
 5. Type `/status` in the agent prompt (the second prompt, below the command
    prompt) to check readiness and authentication, then type a request.
+
+For binary analysis, ask the agent to read a small, specific target address
+range, load the relevant Arm skill reference, and explain the decoded
+instructions. GDB commands, including disassembly and source mapping, remain
+subject to explicit approval. When matching instructions to source, load the
+matching project and debug symbols first; verify the target bytes against the
+build, since local source revisions and the loaded ELF are not automatically
+proven to match the running firmware.
+
+For peripheral analysis, configure the knowledge service, identify the SoC
+and peripheral, and ask the agent to retrieve the relevant manual section,
+read the register values, and distinguish observed bits from interpretation.
+Review the cited document and section: retrieved text and model conclusions
+are not independently verified.
 
 The **LLM CREDITS** panel, below the OCD log, shows the used and remaining
 percentage of each provider quota and is refreshed after every request. When

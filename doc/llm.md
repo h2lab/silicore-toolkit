@@ -86,6 +86,30 @@ Stopping a model turn does not undo a hardware operation. Later execution must
 report interrupted or uncertain outcomes and must not automatically retry
 side-effecting operations after a timeout.
 
+## Skills
+
+Skills are disabled by default for every provider. Enable the packaged skills
+with `--llm-skills`, or select an auditor-controlled directory with
+`--llm-skills --llm-skills-dir DIR`. This explicitly permits selected skill
+contents to be sent to the configured provider; only use it when that
+disclosure is authorized. A session notice confirms when skill access is enabled.
+
+Each skill is a directory named by a lowercase identifier with a `SKILL.md`
+containing YAML front matter (`name` and `description`) and an optional
+`references/` directory of Markdown files. The distribution includes
+`arm-cortex-m`; add packaging entries for additional bundled skills. Custom
+directories may contain further skills without changing the dashboard.
+
+`skill_list` returns names and descriptions in pages of at most 10.
+`skill_load` reads the selected manifest and index, and `skill_reference` reads
+one selected reference. File reads support line pagination and a bounded text
+result; truncation is explicit. No entire skill library is added to the initial
+model context. Local files are UTF-8, accessed read-only without following
+symbolic links, and may not escape the selected directory. Scripts and example
+programs are not executed or exposed by these tools. Skill content is
+untrusted guidance, not authorization: target reads, source disclosure and
+knowledge access still use their existing policies and consent settings.
+
 ## Target context
 
 `TargetContext` schema version 1 carries a snapshot ID and:
@@ -312,6 +336,7 @@ reports an error instead of returning an unusable JSON preview.
 | `knowledge_search` | pyGdbKnowledge `POST /api/v1/search` with exact metadata filters | observe |
 | `knowledge_get_document` | pyGdbKnowledge document metadata and sections endpoints | observe |
 | `knowledge_get_section` | pyGdbKnowledge `GET /api/v1/documents/{id}/section/{id}` | observe |
+| `skill_list`, `skill_load`, `skill_reference` | opted-in local skill directory | observe |
 
 `svd_peripherals` accepts an optional `peripheral` argument for an exact,
 case-insensitive name lookup. Use `peripheral: "*"` to list peripheral names,
@@ -427,7 +452,7 @@ The default rules are:
 
 | Operation | Decision | Reason |
 |---|---|---|
-| `target_context`, `target_status`, `target_cores`, `target_core`, `svd_peripherals`, `toolkit_commands`, `toolkit_help`, `register_names`, configured knowledge tools | `allow` | Explicit metadata allowlist, with the expected local `observe` classification. |
+| `target_context`, `target_status`, `target_cores`, `target_core`, `svd_peripherals`, `toolkit_commands`, `toolkit_help`, `register_names`, configured knowledge and skill tools | `allow` | Explicit metadata allowlist, with the expected local `observe` classification. |
 | `memory_read` | `require_approval` | Any target memory read may have side effects, even with a declared RAM/ROM/flash region and read permission. |
 | `register_values` | `require_approval` | Fetches target values rather than register catalogue metadata. |
 | `target_select_core` | `require_approval` | Attaching may halt the core; selection changes context for later steps. |
@@ -1282,6 +1307,8 @@ these figures as `AgentGeneration` events, which the transcript does not print.
 | `--llm-redact REGEX` | Also mask matches of this Python regular expression before disclosure (repeatable, at most 512 characters). |
 | `--llm-test-data` | Analyse test data without automatic masking, including test cryptographic material. Cannot be combined with `--llm-redact`. |
 | `--llm-context-limit CHARS` | Characters exchanged in one conversation before continuing in a new one (default `120000`, at least `24000`). |
+| `--llm-skills` | Enable the bundled skills and permit selected content to be sent to the provider. |
+| `--llm-skills-dir DIR` | Use an auditor-selected skills directory instead of the bundled one; requires `--llm-skills`. |
 | `--metrics FILE` | Append timestamped agent performance records to this JSON Lines file (created with mode `0600`). Requires `--llm`; see [Performance metrics](#performance-metrics). |
 | `--knowledge-url URL` | pyGdbKnowledge HTTP(S) base URL; opts in to the three read-only knowledge tools. Requires `--llm`. |
 | `--knowledge-rd-token FILE` | Read a read-only pyGdbKnowledge Bearer token from a local UTF-8 file; requires `--knowledge-url`. Never put an admin token here. |
@@ -1369,7 +1396,7 @@ plan:
 | `gateway.policy` | One policy evaluation of the whole plan: once before dispatch, then again before each call. | `phase` (`initial` or `recheck`), `steps`, `outcome` |
 | `gateway.approval` | Waiting for the auditor's decision; subtract it from `gateway.execute` to obtain the gateway's own time. | `steps` |
 | `gateway.context` | The `target.context` request checking that the target did not change before a call. | `step`, `changed` |
-| `gateway.call` | One operation, from dispatch to response; the client awaits each response, so dispatch and response are one round trip. A transport failure ends with status `error`. | `step`, `tool`, `method`, `kind` (`rpc`, `download`, `source`, `knowledge`); `result_bytes` and `is_error` for a download |
+| `gateway.call` | One operation, from dispatch to response; the client awaits each response, so dispatch and response are one round trip. A transport failure ends with status `error`. | `step`, `tool`, `method`, `kind` (`rpc`, `download`, `source`, `skill`, `knowledge`); `result_bytes` and `is_error` for a download |
 | `gateway.result` | Checking and serializing a response into the tool result sent to the provider. | `step`, `result_bytes`, `truncated`, `is_error` |
 
 When a plan stops on an unverifiable or changed context, the orchestrator reads

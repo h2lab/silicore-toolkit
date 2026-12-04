@@ -308,7 +308,7 @@ class OpenAiProvider:
                 client,
                 self._config,
                 tools,
-                self._instructions_prefix + agent_instructions(context, audit),
+                self._instructions_prefix + agent_instructions(context, audit, tools=tools),
                 model=self._model,
             )
             self._sessions.append(session)

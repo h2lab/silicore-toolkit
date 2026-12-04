@@ -26,6 +26,7 @@ from harness import (
     load_scenarios,
     mi_field,
     schedule,
+    write_transcripts,
 )
 import report
 from silicore_dashboard.llm.approval import create_approval_request
@@ -239,6 +240,15 @@ def test_campaign_records_runs_readable_by_the_report(tmp_path: Path) -> None:
     assert {(r.scenario, r.success) for r in measured} == {("S13", True), ("S05", False)}
     assert all(r.transcript.decisions == [ApprovalDecision(True, "allowed")] for r in results)
     assert all(r.transcript.tool_calls == [["memory_read"]] for r in results)
+    assert all(
+        r.transcript.tool_arguments
+        == [[{"name": "memory_read", "arguments": {"address": 0x08000000, "length": 4}}]]
+        for r in results
+    )
+    transcripts = tmp_path / "transcripts"
+    write_transcripts(transcripts, results[:1])
+    saved = json.loads(next(transcripts.iterdir()).read_text())
+    assert saved["tool_arguments"] == results[0].transcript.tool_arguments
     nonces = [prefix.split()[2] for prefix in prefixes]
     assert len(nonces) == len(results)
     for index, result in enumerate(results):
