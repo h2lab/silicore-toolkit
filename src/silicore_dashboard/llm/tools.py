@@ -18,6 +18,7 @@ from silicore_dashboard.workspace import (
 )
 
 from .contracts import ActionEffect, JsonObject, JsonValue, ToolCall, ToolDefinition
+from .catalogue.blackbox import compact_catalogue, expand_call
 from .disassembly import MAX_THUMB_BYTES, available
 from .skills import SkillError, validate_skill_arguments
 from .sources import SourceError, validate_source_arguments
@@ -572,6 +573,7 @@ class ToolCatalogue:
         include_sources: bool = False,
         include_knowledge: bool | None = None,
         include_project: bool = False,
+        black_box: bool = False,
     ) -> tuple[ToolDefinition, ...]:
         """Return detached tool definitions without executable callbacks or a transport."""
         base = self._base_tools()
@@ -585,10 +587,15 @@ class ToolCatalogue:
             tools += _KNOWLEDGE_TOOLS
         if self._include_skills:
             tools += _SKILL_TOOLS
-        return tuple(tool.definition() for tool in tools)
+        definitions = tuple(tool.definition() for tool in tools)
+        return compact_catalogue(definitions) if black_box else definitions
 
     def prepare(self, call: ToolCall) -> PreparedCall:
         """Validate arguments, apply defaults and freeze the exact RPC invocation."""
+        try:
+            call = expand_call(call)
+        except ValueError as error:
+            raise ToolValidationError(str(error)) from error
         tools: tuple[_Tool, ...] = self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS
         if self._include_knowledge:
             tools += _KNOWLEDGE_TOOLS

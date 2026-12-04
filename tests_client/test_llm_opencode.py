@@ -378,7 +378,19 @@ def test_cancel_interrupts_the_local_generation_request() -> None:
 @pytest.mark.parametrize("approve", [True, False])
 def test_tool_proposals_pass_through_real_gateway_and_approval(approve: bool) -> None:
     async def run() -> None:
-        open_code = Server(calls(), answer("Done."))
+        proposal = json.dumps(
+            {
+                "type": "tool_calls",
+                "calls": [
+                    {
+                        "id": "c1",
+                        "name": "target_command",
+                        "arguments": {"operation": "gdb", "command": "continue"},
+                    }
+                ],
+            }
+        )
+        open_code = Server(proposal, answer("Done."))
         backend = provider(open_code)
         approvals: list[ApprovalRequest] = []
 

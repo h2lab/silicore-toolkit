@@ -892,7 +892,9 @@ def test_copilot_project_details_use_shared_gateway_without_source_consent(
 
 def test_copilot_skill_call_uses_the_shared_gateway(runtime: Runtime) -> None:
     async def exercise() -> None:
-        names = [tool.name for tool in ToolCatalogue(include_skills=True).definitions()]
+        names = [
+            tool.name for tool in ToolCatalogue(include_skills=True).definitions(black_box=True)
+        ]
         batch = runtime.tools()
         tool_name = f"pygdb_{names.index('skill_list')}"
         batch[0][1]["toolRequests"][0]["name"] = tool_name
@@ -917,6 +919,35 @@ def test_copilot_skill_call_uses_the_shared_gateway(runtime: Runtime) -> None:
                 feedback = runtime.params("session.tools.handlePendingToolCall")
                 assert feedback[0]["result"]["resultType"] == "success"
                 assert "arm-cortex-m" in feedback[0]["result"]["textResultForLlm"]
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
+def test_copilot_compact_catalogue_routes_grouped_calls(runtime: Runtime) -> None:
+    async def exercise() -> None:
+        names = [tool.name for tool in ToolCatalogue().definitions(black_box=True)]
+        name = f"pygdb_{names.index('target_observe')}"
+        batch = runtime.tools()
+        arguments = {"operation": "status"}
+        batch[0][1]["toolRequests"][0].update(name=name, arguments=arguments)
+        batch[1][1].update(toolName=name, arguments=arguments)
+        runtime.turns = [batch, _answer()]
+        provider = CopilotProvider(runtime.config)
+        async with FakeRpcServer(_responses() | {"target.context": asdict(_context())}) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider), client, approver=None, sink=lambda event: None
+            )
+            try:
+                outcome = await controller.submit("Inspect the target status")
+                assert outcome.reason == "completed" and outcome.tool_calls == 1
+                assert "target.status" in server.methods
+                feedback = runtime.params("session.tools.handlePendingToolCall")
+                assert feedback[0]["result"]["resultType"] == "success"
             finally:
                 await controller.close()
                 await client.close()
@@ -1088,7 +1119,7 @@ def test_copilot_does_not_expose_source_tools_without_consent_and_project(
                 assert not any(isinstance(event, AgentToolResults) for event in events)
                 create = runtime.params("session.create")[0]
                 assert len(create["tools"]) == len(
-                    ToolCatalogue().definitions(include_project=loaded)
+                    ToolCatalogue().definitions(include_project=loaded, black_box=not loaded)
                 )
                 if loaded:
                     assert any(

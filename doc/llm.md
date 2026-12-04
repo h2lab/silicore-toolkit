@@ -317,6 +317,30 @@ descriptors generate the schemas and validate primitive types, required fields
 and limits. `prepare()` rejects unknown tools/arguments and returns a detached
 `PreparedCall`: the normalized arguments, fixed RPC route, exact parameters,
 timeout and local effects. Preparing a call is **not authorization** to run it.
+
+When an agent session opens without a loaded project, the model receives a
+compact black-box catalogue. With a loaded project it receives the individual
+tool definitions shown below. This choice applies to every provider and remains
+fixed for the session; after loading or changing a project, use `/new` to open a
+session with the corresponding catalogue. Knowledge, skills and project source
+tools remain subject to their existing configuration and consent requirements.
+
+| Compact tool | Operation | Internal tool |
+|---|---|---|
+| `target_observe` | `context`, `status`, `cores`, `core` | `target_context`, `target_status`, `target_cores`, `target_core` |
+| `target_inspect` | `peripheral`, `register_names`, `register_values` | `svd_peripherals`, `register_names`, `register_values` |
+| `target_command` | `toolkit`, `gdb`, `ocd`, `mi` | `toolkit_command`, `gdb_command`, `ocd_command`, `mi_command` |
+
+These are individual operations, not composite queries. `target_inspect`
+requires a peripheral name or `*` for `peripheral`, and rejects that argument
+for register operations. SVD availability is not inferred from a failed status
+query: an unloaded SVD is reported when the operation is attempted.
+`memory_read` remains a separate tool. The gateway expands compact calls to
+their internal tools before validation, policy and approval; register values
+still require approval, and commands remain opaque and potentially dangerous.
+Approvals show the normalized internal calls. No grouped call performs an
+implicit memory or peripheral-register read.
+
 When `--knowledge-url` is configured, three read-only tools call pyGdbKnowledge
 over HTTP instead of pyGdbServer RPC. They are not advertised otherwise; the
 optional `--knowledge-rd-token` file is sent only as a read-only Bearer token.
@@ -339,6 +363,9 @@ or section retains its metadata and a text prefix, with `client_text_truncated`
 and `client_original_text_characters` indicating the local truncation. Server
 truncation indicators remain unchanged. If metadata alone cannot fit, the tool
 reports an error instead of returning an unusable JSON preview.
+
+The following table describes the internal tools and routes, including those
+advertised individually when a project is loaded:
 
 | Tool | RPC route, API endpoint or generated command | Local effects |
 |---|---|---|

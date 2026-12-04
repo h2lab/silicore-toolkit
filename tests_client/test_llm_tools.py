@@ -151,6 +151,73 @@ def test_definitions_and_prepared_calls_are_detached() -> None:
     assert prepared.tool_call().arguments == {"address": 0, "length": 4, "timeout": 30}
 
 
+def test_black_box_catalogue_reduces_schemas_without_removing_optional_tools() -> None:
+    catalogue = ToolCatalogue(include_knowledge=True, include_skills=True)
+    full = catalogue.definitions()
+    compact = catalogue.definitions(black_box=True)
+    names = {definition.name for definition in compact}
+    assert {"target_observe", "target_inspect", "target_command", "memory_read"} <= names
+    assert {"knowledge_search", "skill_list", "workspace_download"} <= names
+    assert "target_status" not in names and "register_values" not in names
+    assert len(compact) == len(full) - 8
+    assert len(json.dumps([item.input_schema for item in compact])) < len(
+        json.dumps([item.input_schema for item in full])
+    )
+    schemas = {item.name: item.input_schema for item in compact}
+    assert Draft202012Validator(schemas["target_inspect"]).is_valid(
+        {"operation": "peripheral", "peripheral": "RCC"}
+    )
+    assert not Draft202012Validator(schemas["target_inspect"]).is_valid(
+        {"operation": "peripheral"}
+    )
+    assert not Draft202012Validator(schemas["target_inspect"]).is_valid(
+        {"operation": "register_values", "peripheral": "RCC"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("group", "operation", "original", "arguments"),
+    [
+        ("target_observe", "context", "target_context", {}),
+        ("target_observe", "status", "target_status", {}),
+        ("target_observe", "cores", "target_cores", {}),
+        ("target_observe", "core", "target_core", {}),
+        ("target_inspect", "peripheral", "svd_peripherals", {"peripheral": "RCC"}),
+        ("target_inspect", "register_names", "register_names", {}),
+        ("target_inspect", "register_values", "register_values", {}),
+        ("target_command", "toolkit", "toolkit_command", {"command": "help"}),
+        ("target_command", "gdb", "gdb_command", {"command": "info registers"}),
+        ("target_command", "ocd", "ocd_command", {"command": "halt"}),
+        ("target_command", "mi", "mi_command", {"command": "-exec-interrupt"}),
+    ],
+)
+def test_grouped_calls_normalize_to_original_tools(
+    group: str, operation: str, original: str, arguments: dict[str, Any]
+) -> None:
+    catalogue = ToolCatalogue()
+    grouped = catalogue.prepare(ToolCall("call", group, {"operation": operation, **arguments}))
+    expected = catalogue.prepare(ToolCall("call", original, arguments))
+    assert grouped == expected
+
+
+@pytest.mark.parametrize(
+    ("group", "arguments"),
+    [
+        ("target_observe", {}),
+        ("target_observe", {"operation": "unknown"}),
+        ("target_inspect", {"operation": "peripheral"}),
+        ("target_inspect", {"operation": "register_values", "peripheral": "RCC"}),
+        ("target_command", {"operation": "mi", "command": "continue"}),
+        ("target_command", {"operation": "gdb", "command": "info", "method": "mi.execute"}),
+    ],
+)
+def test_grouped_calls_reject_invalid_or_ambiguous_arguments(
+    group: str, arguments: dict[str, Any]
+) -> None:
+    with pytest.raises(ToolValidationError):
+        ToolCatalogue().prepare(ToolCall("call", group, arguments))
+
+
 def test_knowledge_tools_are_opt_in_and_use_fixed_local_routes() -> None:
     """The read-only RAG tools appear only when configured and cannot name their own route."""
     definitions = ToolCatalogue(include_knowledge=True).definitions()

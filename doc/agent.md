@@ -151,10 +151,14 @@ console lists what is transmitted to the provider:
 - memory map regions;
 - the loaded SVD file, when one exists.
 
-Each fact shows its source, or why it is unavailable. The agent then works
-through a fixed tool catalogue: target status and cores, SVD peripherals,
-memory and register reads, and toolkit, GDB, OCD and MI commands. It never
-receives the RPC connection, the approval decision or the local store.
+Each fact shows its source, or why it is unavailable. With no project loaded,
+the session presents compact `target_observe`, `target_inspect` and
+`target_command` tools alongside `memory_read` and the other available tools.
+With a project loaded, the individual target tools are presented instead.
+This catalogue stays fixed until a new session is opened with `/new`. Grouped
+operations retain the same local policy and approval checks as the individual
+tools; they do not implicitly read memory. The agent never receives the RPC
+connection, the approval decision or the local store.
 
 ## Loading and inspecting the project context
 

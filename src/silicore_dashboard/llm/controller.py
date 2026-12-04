@@ -554,6 +554,7 @@ class AgentController:
                 include_sources=sources is not None,
                 include_knowledge=self._settings.knowledge is not None,
                 include_project=project is not None,
+                black_box=project is None,
             )
             span.set(tools=len(tools))
         if metrics.enabled:

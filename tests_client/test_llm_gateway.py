@@ -211,6 +211,51 @@ def test_project_details_obey_local_policy_and_require_a_project() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("call", "internal"),
+    [
+        (ToolCall("r", "target_inspect", {"operation": "register_values"}), "register_values"),
+        (
+            ToolCall("c", "target_command", {"operation": "gdb", "command": "continue"}),
+            "gdb_command",
+        ),
+    ],
+)
+def test_grouped_sensitive_operations_require_approval_and_obey_denials(
+    call: ToolCall, internal: str
+) -> None:
+    requester = RecordingRequester()
+    requests: list[ApprovalRequest] = []
+
+    async def reject(request: ApprovalRequest) -> ApprovalResponse:
+        requests.append(request)
+        return request.respond(approved=False)
+
+    context = _context()
+    plan = _plan(call)
+    assert ProtectionPolicy().evaluate(plan, context).outcome is PolicyOutcome.REQUIRE_APPROVAL
+    assert (
+        ProtectionPolicy(denied_tools=(internal,)).evaluate(plan, context).outcome
+        is PolicyOutcome.DENY
+    )
+    with pytest.raises(GatewayError):
+        asyncio.run(
+            ToolGateway(requester, ProtectionPolicy(), approver=reject).execute(plan, context)
+        )
+    assert len(requests) == 1
+    payload = json.loads(requests[0].payload_json)
+    assert payload["plan"]["steps"][0]["call"]["name"] == internal
+    expected_command = (
+        "-data-list-register-values x" if internal == "register_values" else "gdb continue"
+    )
+    expected_method = "mi.execute" if internal == "register_values" else "command.execute"
+    assert payload["rpc_calls"][0]["method"] == expected_method
+    assert payload["rpc_calls"][0]["params"] == {"command": expected_command, "timeout": 30}
+    assert not any(
+        method in ("mi.execute", "command.execute") for method, _, _ in requester.requests
+    )
+
+
 def test_execution_records_each_stage_without_arguments_or_results(tmp_path: Path) -> None:
     """Approval wait, snapshot checks, dispatch and serialization are measured apart."""
     path = tmp_path / "metrics.jsonl"
@@ -431,13 +476,18 @@ def test_missing_policy_denial_and_required_approval_block_all_rpc(
     assert requester.requests == []
 
 
-def test_entire_plan_is_validated_before_policy_or_transport() -> None:
+@pytest.mark.parametrize("grouped", [False, True])
+def test_entire_plan_is_validated_before_policy_or_transport(grouped: bool) -> None:
     """A later invalid proposal prevents even earlier valid actions from running."""
     requester = RecordingRequester()
     policy = RecordingPolicy()
     plan = _plan(
-        ToolCall("ok", "target_core", {}),
-        ToolCall("bad", "memory_read", {"address": 0, "length": 4097}),
+        ToolCall("ok", "target_observe", {"operation": "core"})
+        if grouped
+        else ToolCall("ok", "target_core", {}),
+        ToolCall("bad", "target_inspect", {"operation": "peripheral"})
+        if grouped
+        else ToolCall("bad", "memory_read", {"address": 0, "length": 4097}),
     )
     with pytest.raises(ToolValidationError):
         asyncio.run(ToolGateway(requester, policy).execute(plan, _context()))
