@@ -167,6 +167,7 @@ def test_unobtainable_parts_are_explicitly_unavailable(
         "source": f"pyGdbServer {method}",
         "unavailable_reason": observation.unavailable_reason,
     }
+    assert audit.to_agent_json()[part] == audit.to_json()[part]
     assert audit.to_json()["project"] == {
         "unavailable_reason": "no project is loaded; use the project command"
     }

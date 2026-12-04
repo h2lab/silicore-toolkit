@@ -256,6 +256,18 @@ def test_protected_range_at_upper_64_bit_boundary_is_checked_without_overflow() 
 
 
 @pytest.mark.parametrize(
+    ("address", "outcome"),
+    [("0x0fff", PolicyOutcome.REQUIRE_APPROVAL), ("0x1000", PolicyOutcome.DENY)],
+)
+def test_hex_memory_addresses_use_the_same_protected_ranges(
+    address: str, outcome: PolicyOutcome
+) -> None:
+    call = ToolCall("read", "memory_read", {"address": address, "length": 1})
+    policy = ProtectionPolicy(denied_memory=(_prohibited(),))
+    assert policy.evaluate(_plan(call), _context()).outcome is outcome
+
+
+@pytest.mark.parametrize(
     "name,arguments",
     [
         ("target_context", {}),

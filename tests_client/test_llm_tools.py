@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any
 
+from jsonschema import Draft202012Validator
 import pytest
 
 from silicore_dashboard.llm.contracts import ActionEffect, ToolCall
@@ -47,6 +48,13 @@ from silicore_dashboard.llm.tools import (
             (ActionEffect.EXECUTION_CONTROL, ActionEffect.UNKNOWN),
         ),
         ("svd_peripherals", {}, "svd.peripherals", {}, (ActionEffect.OBSERVE,)),
+        (
+            "svd_peripherals",
+            {"peripheral": "RCC"},
+            "svd.peripherals",
+            {},
+            (ActionEffect.OBSERVE,),
+        ),
         ("toolkit_commands", {}, "toolkit.commands", {}, (ActionEffect.OBSERVE,)),
         ("toolkit_help", {}, "toolkit.help", {}, (ActionEffect.OBSERVE,)),
         (
@@ -206,7 +214,15 @@ def test_knowledge_tools_are_opt_in_and_use_fixed_local_routes() -> None:
         ("target_select_core", {"core": -1}),
         ("target_select_core", {"core": True}),
         ("target_select_core", {"core": 1.0}),
-        ("memory_read", {"address": "0x20000000", "length": 4}),
+        ("memory_read", {"address": "20000000", "length": 4}),
+        ("memory_read", {"address": "0x", "length": 4}),
+        ("memory_read", {"address": "0x10000000000000000", "length": 1}),
+        ("memory_read", {"address": "0xffffffffffffffff", "length": 2}),
+        ("memory_read", {"address": "0x0\n", "length": 1}),
+        ("memory_read", {"address": "0x0\r", "length": 1}),
+        ("memory_read", {"address": "-0x1", "length": 1}),
+        ("memory_read", {"address": "0x+1", "length": 1}),
+        ("memory_read", {"address": " 0x10", "length": 1}),
         ("memory_read", {"address": -1, "length": 4}),
         ("memory_read", {"address": True, "length": 4}),
         ("memory_read", {"address": 0, "length": 0}),
@@ -255,6 +271,45 @@ def test_exact_numeric_and_command_boundaries() -> None:
         assert json.loads(prepared.params_json)["timeout"] == timeout
 
 
+@pytest.mark.parametrize(
+    ("address", "expected"),
+    [("0x08000000", 0x08000000), ("0XfF", 255), ("0xffffffffffffffff", 2**64 - 1)],
+)
+def test_hex_memory_addresses_are_normalized_before_policy_and_rpc(
+    address: str, expected: int
+) -> None:
+    call = ToolCall("read", "memory_read", {"address": address, "length": 1})
+    prepared = ToolCatalogue().prepare(call)
+    assert prepared.tool_call().arguments["address"] == expected
+    assert json.loads(prepared.params_json)["command"] == (
+        f"-data-read-memory-bytes {expected:#x} 1"
+    )
+    assert call.arguments["address"] == address
+
+
+@pytest.mark.parametrize(
+    ("address", "valid"),
+    [
+        ("0x08000000", True),
+        ("0XfF", True),
+        ("0xffffffffffffffff", True),
+        (0, True),
+        (2**64 - 1, True),
+        ("0x0\n", False),
+        ("0x0\r", False),
+        ("0x", False),
+        ("0x10000000000000000", False),
+        ("42", False),
+        (True, False),
+        (-1, False),
+    ],
+)
+def test_memory_address_schema_accepts_only_supported_values(address: Any, valid: bool) -> None:
+    definition = next(tool for tool in ToolCatalogue().definitions() if tool.name == "memory_read")
+    validator = Draft202012Validator(definition.input_schema)
+    assert validator.is_valid({"address": address, "length": 1}) is valid
+
+
 def test_schema_describes_bounds_and_rejects_control_characters() -> None:
     """Advertised schemas contain the same primitive bounds and additional-field prohibition."""
     schemas = {
@@ -265,7 +320,8 @@ def test_schema_describes_bounds_and_rejects_control_characters() -> None:
     assert schema["required"] == ["address", "length"]
     properties: Any = schema["properties"]
     assert properties["length"]["maximum"] == MAX_MEMORY_READ_BYTES
-    assert properties["address"]["maximum"] == 2**64 - 1
+    assert properties["address"]["anyOf"][0]["maximum"] == 2**64 - 1
+    assert re.fullmatch(properties["address"]["anyOf"][1]["pattern"], "0x08000000")
     assert properties["timeout"]["minimum"] == 0.001
     assert properties["timeout"]["maximum"] == 300
     properties = schemas["gdb_command"]["properties"]

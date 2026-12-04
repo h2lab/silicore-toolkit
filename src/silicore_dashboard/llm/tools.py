@@ -23,6 +23,7 @@ from .sources import SourceError, validate_source_arguments
 MAX_MEMORY_READ_BYTES = 4096
 MAX_COMMAND_CHARACTERS = 4096
 MAX_AGENT_UPLOAD_BYTES = 16 * 1024
+_HEX_ADDRESS_PATTERN = r"^0[xX][0-9a-fA-F]{1,16}$"
 
 
 class ToolValidationError(ValueError):
@@ -32,7 +33,7 @@ class ToolValidationError(ValueError):
 @dataclass(frozen=True)
 class _Parameter:
     name: str
-    kind: Literal["string", "text", "integer", "number", "string_array"]
+    kind: Literal["string", "text", "integer", "number", "string_array", "address"]
     description: str
     required: bool = True
     minimum: int | float = 0
@@ -42,6 +43,19 @@ class _Parameter:
     default: int | float | None = None
 
     def schema(self) -> JsonObject:
+        if self.kind == "address":
+            return {
+                "description": self.description,
+                "anyOf": [
+                    {"type": "integer", "minimum": self.minimum, "maximum": self.maximum},
+                    {
+                        "type": "string",
+                        "pattern": _HEX_ADDRESS_PATTERN,
+                        "maxLength": 18,
+                        "not": {"pattern": "[^0-9a-fA-FxX]"},
+                    },
+                ],
+            }
         if self.kind == "string_array":
             return {
                 "type": "array",
@@ -73,7 +87,15 @@ class _Parameter:
 
     def validate(self, value: JsonValue) -> None:
         valid = False
-        if self.kind == "string":
+        if self.kind == "address":
+            valid = (
+                isinstance(value, str) and re.fullmatch(_HEX_ADDRESS_PATTERN, value) is not None
+            ) or (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and self.minimum <= value <= self.maximum
+            )
+        elif self.kind == "string":
             valid = (
                 isinstance(value, str)
                 and bool(value.strip())
@@ -174,8 +196,18 @@ _TOOLS = (
     ),
     _Tool(
         "svd_peripherals",
-        "Read loaded SVD metadata; no peripheral memory is read.",
+        "Read loaded SVD metadata; no peripheral memory is read. Use peripheral='*' to list "
+        "names and addresses, or specify an exact peripheral name to retrieve its registers.",
         "svd.peripherals",
+        parameters=(
+            _Parameter(
+                "peripheral",
+                "string",
+                "Exact peripheral name, case-insensitive, or * to list.",
+                False,
+                max_length=128,
+            ),
+        ),
     ),
     _Tool("toolkit_commands", "List the loaded toolkit commands.", "toolkit.commands"),
     _Tool(
@@ -190,12 +222,18 @@ _TOOLS = (
     _Tool("register_values", "Read GDB register values in hexadecimal.", "mi.execute"),
     _Tool(
         "memory_read",
-        "Read a bounded byte range. MMIO reads may change target state; not a safety guarantee.",
+        "Read a bounded byte range. Results include 32-bit words in both byte orders; "
+        "use the known target byte order, never assume it. "
+        "MMIO reads may change target state; not a safety guarantee.",
         "mi.execute",
         (ActionEffect.READ_MEMORY,),
         (
             _Parameter(
-                "address", "integer", "Start address, as a JSON integer.", maximum=2**64 - 1
+                "address",
+                "address",
+                "Start address. Prefer a hexadecimal string, e.g. '0x08000000'; "
+                "integers are also accepted.",
+                maximum=2**64 - 1,
             ),
             _Parameter(
                 "length",
@@ -445,6 +483,8 @@ class ToolCatalogue:
         if tool is None:
             raise ToolValidationError(f"unknown tool: {call.name}")
         arguments = tool.arguments(call.arguments)
+        if tool.name == "memory_read" and isinstance(arguments["address"], str):
+            arguments["address"] = int(arguments["address"], 16)
         params = dict(arguments)
         if tool.name in ("read", "glob", "grep"):
             try:
@@ -453,6 +493,8 @@ class ToolCatalogue:
                 raise ToolValidationError(str(error)) from error
         elif tool.name.startswith("workspace_"):
             params = _workspace_params(tool.name, arguments)
+        elif tool.name == "svd_peripherals":
+            params.pop("peripheral", None)
         elif tool.name == "memory_read":
             address, length = arguments["address"], arguments["length"]
             if not isinstance(address, int) or not isinstance(length, int):

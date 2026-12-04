@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
 from tempfile import mkdtemp
 import time
 
@@ -23,6 +24,7 @@ from .approval import AuditorApprover, create_approval_request
 from .context import RpcRequester, TargetContextError, fetch_target_context
 from .contracts import (
     ActionPlan,
+    JsonObject,
     PlannedAction,
     PolicyDecision,
     PolicyOutcome,
@@ -36,6 +38,10 @@ from .sources import SourceBrowser, SourceError
 
 MAX_RESULT_BYTES = 64 * 1024
 _TRUNCATED = '"truncated": true}'
+_MEMORY_BLOCK = re.compile(
+    r'begin="(0x[0-9a-fA-F]+)",offset="(0x[0-9a-fA-F]+)",'
+    r'end="(0x[0-9a-fA-F]+)",contents="([0-9a-fA-F]*)"'
+)
 
 
 class GatewayError(RuntimeError):
@@ -76,7 +82,9 @@ def _failure(call_id: str, message: str) -> ToolResult:
     return ToolResult(call_id, content, is_error=True)
 
 
-def _result(call_id: str, response: object, command_result: bool) -> ToolResult:
+def _result(
+    call_id: str, response: object, command_result: bool, words: JsonObject | None = None
+) -> ToolResult:
     if not isinstance(response, dict):
         return _failure(call_id, "RPC result must be an object; target outcome is unknown")
     if command_result and (
@@ -90,7 +98,10 @@ def _result(call_id: str, response: object, command_result: bool) -> ToolResult:
         serialized = json.dumps(response, ensure_ascii=True, allow_nan=False)
     except (TypeError, ValueError):
         return _failure(call_id, "RPC result is not valid JSON; target outcome is unknown")
-    content = json.dumps({"result": response, "truncated": False}, ensure_ascii=True)
+    envelope: dict[str, object] = {"result": response, "truncated": False}
+    if words is not None:
+        envelope["words_32"] = words
+    content = json.dumps(envelope, ensure_ascii=True)
     if len(content) > MAX_RESULT_BYTES:
         content = json.dumps(
             {
@@ -101,6 +112,83 @@ def _result(call_id: str, response: object, command_result: bool) -> ToolResult:
             ensure_ascii=True,
         )
     return ToolResult(call_id, content, is_error=response.get("class") == "error")
+
+
+def _memory_words(response: object, call: PreparedCall) -> JsonObject | None:
+    if not isinstance(response, dict) or response.get("class") != "done":
+        return None
+    record = response.get("record")
+    prefix = "done,memory=[{"
+    if (
+        not isinstance(record, str)
+        or len(record) > MAX_RESULT_BYTES
+        or not record.startswith(prefix)
+        or not record.endswith("}]")
+    ):
+        return {"unavailable_reason": "unrecognized memory result"}
+    arguments = call.tool_call().arguments
+    address, length = arguments["address"], arguments["length"]
+    if not isinstance(address, int) or not isinstance(length, int):
+        raise ValueError("validated memory read lacks integer address or length")
+    data = bytearray()
+    for block in record[len(prefix) : -2].split("},{"):
+        match = _MEMORY_BLOCK.fullmatch(block)
+        if match is None or len(match[4]) % 2:
+            return {"unavailable_reason": "unrecognized memory result"}
+        start, offset, end = (int(match[index], 16) for index in (1, 2, 3))
+        chunk = bytes.fromhex(match[4])
+        if (
+            start != address + len(data)
+            or offset != len(data)
+            or end != start + len(chunk)
+            or len(data) + len(chunk) > length
+        ):
+            return {"unavailable_reason": "memory result does not cover the requested range"}
+        data.extend(chunk)
+    if len(data) != length:
+        return {"unavailable_reason": "memory result does not cover the requested range"}
+    complete = len(data) // 4 * 4
+    chunks = [data[index : index + 4] for index in range(0, complete, 4)]
+    return {
+        "start_address": f"{address:#x}",
+        "little_endian": [f"0x{int.from_bytes(chunk, 'little'):08x}" for chunk in chunks],
+        "big_endian": [f"0x{int.from_bytes(chunk, 'big'):08x}" for chunk in chunks],
+        "trailing_bytes": data[complete:].hex(),
+    }
+
+
+def _filter_svd(response: object, peripheral: str) -> dict[str, object]:
+    if not isinstance(response, dict) or not isinstance(response.get("loaded"), bool):
+        raise ValueError("malformed SVD metadata response")
+    if response["loaded"] is False:
+        raise ValueError("no SVD device is loaded")
+    peripherals = response.get("peripherals")
+    if not isinstance(peripherals, list) or not all(
+        isinstance(item, dict) and isinstance(item.get("name"), str) for item in peripherals
+    ):
+        raise ValueError("malformed SVD peripheral list")
+    if peripheral == "*":
+        if not all(
+            isinstance(item.get("registers"), list)
+            and isinstance(item.get("base_address"), int)
+            and not isinstance(item["base_address"], bool)
+            and item["base_address"] >= 0
+            for item in peripherals
+        ):
+            raise ValueError("malformed SVD peripheral metadata")
+        summaries = [
+            {
+                "name": item["name"],
+                "base_address": item["base_address"],
+                "register_count": len(item["registers"]),
+            }
+            for item in peripherals
+        ]
+        return {**response, "peripherals": summaries}
+    selected = [item for item in peripherals if item["name"].casefold() == peripheral.casefold()]
+    if not selected:
+        raise ValueError(f"SVD peripheral not found: {peripheral}")
+    return {**response, "peripherals": selected}
 
 
 @dataclass
@@ -131,9 +219,18 @@ class _Trace:
             self.outcome = decision.outcome
         return decision
 
-    def result(self, step: int, call_id: str, response: object, *, command: bool) -> ToolResult:
+    def result(
+        self,
+        step: int,
+        call_id: str,
+        response: object,
+        *,
+        command: bool,
+        memory_call: PreparedCall | None = None,
+    ) -> ToolResult:
         with self.span("gateway.result", step=step) as span:
-            result = _result(call_id, response, command)
+            words = _memory_words(response, memory_call) if memory_call is not None else None
+            result = _result(call_id, response, command, words)
             span.set(
                 result_bytes=len(result.content),
                 truncated=result.content.endswith(_TRUNCATED),
@@ -390,11 +487,25 @@ class ToolGateway:
                             )
                         )
                         break
+                    peripheral = call.tool_call().arguments.get("peripheral")
+                    if call.name == "svd_peripherals" and isinstance(peripheral, str):
+                        try:
+                            response = _filter_svd(response, peripheral)
+                        except ValueError as error:
+                            results.append(
+                                ToolResult(
+                                    call.call_id,
+                                    json.dumps({"error": str(error)}, ensure_ascii=True),
+                                    is_error=True,
+                                )
+                            )
+                            break
                     result = trace.result(
                         step,
                         call.call_id,
                         response,
                         command=call.method in ("command.execute", "mi.execute"),
+                        memory_call=call if call.name == "memory_read" else None,
                     )
                     results.append(result)
                     pending_call_id = None

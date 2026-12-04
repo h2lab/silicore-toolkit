@@ -504,7 +504,7 @@ class AgentController:
                 span.set(entries=len(history), chars=len(recollection or ""))
         redactor = None if self._settings.test_data else self._settings.redactor
         with metrics.span("session.masking", session=session_id) as span:
-            audit_document: JsonObject | None = None if audit is None else audit.to_json()
+            audit_document: JsonObject | None = None if audit is None else audit.to_agent_json()
             if redactor is None:
                 self._sink(AgentNotice(TEST_DATA_WARNING))
                 disclosed, redactions = context, 0

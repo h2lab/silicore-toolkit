@@ -695,6 +695,41 @@ def test_provider_receives_a_masked_audit_context() -> None:
     asyncio.run(exercise())
 
 
+def test_agent_receives_svd_summary_without_discarding_full_audit() -> None:
+    async def exercise() -> None:
+        responses = _responses()
+        responses["svd.peripherals"] = {
+            "loaded": True,
+            "device": "STM32U5A5",
+            "peripherals": [
+                {"name": "RCC", "base_address": 0x46020C00, "registers": []},
+                {"name": "GPIOA", "base_address": 0x42020000, "registers": []},
+            ],
+        }
+        provider = TrackedProvider(_answer("ok"))
+        audit = AuditContextManager(clock=lambda: "2026-01-01T00:00:00+00:00")
+        async with FakeRpcServer(responses) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider), client, approver=Recorder().approver,
+                sink=lambda event: None, audit=audit
+            )
+            opened = await controller.new_session()
+            (session,) = provider.sessions
+            assert opened.audit is not None
+            assert opened.audit.svd.data is not None
+            assert len(opened.audit.svd.data["peripherals"]) == 2
+            assert session.audit is not None
+            assert session.audit["svd"] == {
+                "source": "pyGdbServer svd.peripherals",
+                "data": {"device": "STM32U5A5", "peripheral_count": 2, "truncated": False},
+            }
+            await controller.close()
+
+    asyncio.run(exercise())
+
+
 def test_existing_store_files_keep_their_permissions(tmp_path: Path) -> None:
     async def exercise() -> None:
         path = tmp_path / "agent.sqlite3"

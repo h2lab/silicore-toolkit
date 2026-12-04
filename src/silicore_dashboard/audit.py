@@ -222,6 +222,23 @@ class AuditContext:
             "server": self.server.to_json(),
         }
 
+    def to_agent_json(self) -> JsonObject:
+        """Return the audit context without the initial SVD peripheral inventory.
+
+        Returns
+        -------
+        JsonObject
+            Audit data with SVD device and count, but without peripheral details.
+        """
+        document = self.to_json()
+        svd = self.svd.to_json()
+        if self.svd.data is not None:
+            svd["data"] = {
+                key: value for key, value in self.svd.data.items() if key != "peripherals"
+            }
+        document["svd"] = svd
+        return document
+
 
 def _rtos(data: JsonObject) -> JsonObject:
     if data.get("schema_version") != 1:
