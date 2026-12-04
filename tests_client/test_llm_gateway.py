@@ -282,6 +282,7 @@ def test_allow_routes_through_real_rpc_and_replaces_model_effect_claims() -> Non
                 assert not any(result.is_error for result in results)
                 assert json.loads(results[0].content) == {
                     "result": _mi_result(),
+                    "words_32": {"unavailable_reason": "unrecognized memory result"},
                     "truncated": False,
                 }
                 assert server.requests == [
@@ -559,7 +560,13 @@ def test_output_and_error_content_are_bounded_in_encoded_bytes(text: str) -> Non
 @pytest.mark.parametrize("extra_byte", [0, 1])
 def test_result_limit_is_applied_to_the_complete_json_envelope(extra_byte: int) -> None:
     """Exactly 64 KiB is retained; one additional byte triggers explicit truncation."""
-    base = json.dumps({"result": _mi_result(output=[""]), "truncated": False})
+    base = json.dumps(
+        {
+            "result": _mi_result(output=[""]),
+            "truncated": False,
+            "words_32": {"unavailable_reason": "unrecognized memory result"},
+        }
+    )
     text = "x" * (MAX_RESULT_BYTES - len(base) + extra_byte)
     requester = RecordingRequester(response=_mi_result(output=[text]))
     result = asyncio.run(ToolGateway(requester, RecordingPolicy()).execute(_plan(), _context()))[0]
@@ -613,6 +620,101 @@ def test_hex_memory_address_is_normalized_before_approval_and_dispatch(approved:
         (result,) = await gateway.execute(plan, _context())
         assert not result.is_error
         assert requester.requests[-1][1]["command"] == "-data-read-memory-bytes 0x8000000 4"
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("record", "length", "expected"),
+    [
+        (
+            'done,memory=[{begin="0x08000000",offset="0x0",end="0x08000008",'
+            'contents="18180020f90f0008"}]',
+            8,
+            {
+                "start_address": "0x8000000",
+                "little_endian": ["0x20001818", "0x08000ff9"],
+                "big_endian": ["0x18180020", "0xf90f0008"],
+                "trailing_bytes": "",
+            },
+        ),
+        (
+            'done,memory=[{begin="0x08000000",offset="0x0",end="0x08000005",'
+            'contents="0102030405"}]',
+            5,
+            {
+                "start_address": "0x8000000",
+                "little_endian": ["0x04030201"],
+                "big_endian": ["0x01020304"],
+                "trailing_bytes": "05",
+            },
+        ),
+        (
+            'done,memory=[{begin="0x08000000",offset="0x0",end="0x08000002",'
+            'contents="0102"},{begin="0x08000002",offset="0x2",end="0x08000004",'
+            'contents="0304"}]',
+            4,
+            {
+                "start_address": "0x8000000",
+                "little_endian": ["0x04030201"],
+                "big_endian": ["0x01020304"],
+                "trailing_bytes": "",
+            },
+        ),
+        (
+            'done,memory=[{begin="0x08000001",offset="0x1",end="0x08000005",'
+            'contents="01020304"}]',
+            4,
+            {"unavailable_reason": "memory result does not cover the requested range"},
+        ),
+        (
+            'done,memory=[{begin="0x08000000",offset="0x0",end="0x08000004",'
+            'contents="0102030z"}]',
+            4,
+            {"unavailable_reason": "unrecognized memory result"},
+        ),
+        (
+            'done,memory=[{begin="0x08000000",offset="0x0",end="0x08000003",'
+            'contents="010203"}]',
+            4,
+            {"unavailable_reason": "memory result does not cover the requested range"},
+        ),
+    ],
+)
+def test_memory_words_preserve_raw_result_and_never_assume_endianness(
+    record: str, length: int, expected: dict[str, Any]
+) -> None:
+    response = _mi_result(record=record)
+    requester = RecordingRequester(response=response)
+
+    async def exercise() -> None:
+        plan = _plan(ToolCall("read", "memory_read", {"address": 0x08000000, "length": length}))
+        (result,) = await ToolGateway(requester, RecordingPolicy()).execute(plan, _context())
+        assert not result.is_error
+        envelope = json.loads(result.content)
+        assert envelope["result"]["record"] == record
+        assert envelope["words_32"] == expected
+
+    asyncio.run(exercise())
+
+
+def test_maximum_memory_read_keeps_all_words_without_truncation() -> None:
+    record = (
+        'done,memory=[{begin="0x08000000",offset="0x0",end="0x08001000",contents="'
+        + "01020304" * 1024
+        + '"}]'
+    )
+    requester = RecordingRequester(response=_mi_result(record=record))
+
+    async def exercise() -> None:
+        plan = _plan(ToolCall("read", "memory_read", {"address": 0x08000000, "length": 4096}))
+        (result,) = await ToolGateway(requester, RecordingPolicy()).execute(plan, _context())
+        envelope = json.loads(result.content)
+        assert not result.is_error and not envelope["truncated"]
+        assert envelope["result"]["record"] == record
+        assert envelope["words_32"]["little_endian"] == ["0x04030201"] * 1024
+        assert envelope["words_32"]["big_endian"] == ["0x01020304"] * 1024
+        assert len(result.content.encode("utf-8")) <= MAX_RESULT_BYTES
 
     asyncio.run(exercise())
 

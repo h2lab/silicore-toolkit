@@ -327,7 +327,15 @@ be truncated.
 `"0x08000000"`, with 1-16 hexadecimal digits) and an integer length. It
 normalizes the address to an integer before policy checks and approval, rejects
 booleans and floats, and limits each read to 1-4096 bytes without overflowing
-the 64-bit address domain. This limit is not permission to read MMIO. All tools have an
+the 64-bit address domain. For a successfully decoded, complete GDB/MI memory
+result, the gateway preserves the raw result and adds `words_32` to its
+envelope: consecutive four-byte groups beginning at the requested address in
+both `little_endian` and `big_endian`, plus any `trailing_bytes`. It does not
+determine the target's byte order. If the record cannot be decoded or does not
+cover the requested range, `words_32.unavailable_reason` explains why; the raw
+result remains available. The added word arrays increase the size of large
+results and may contribute to the gateway result size limit. This limit is not
+permission to read MMIO. All tools have an
 optional `timeout` in seconds (0.001-300, default 30); the client waits five
 additional seconds for the response. The parameter is forwarded to existing
 RPC methods; methods without server-side timeout support still use their

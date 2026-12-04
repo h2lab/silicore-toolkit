@@ -222,7 +222,9 @@ _TOOLS = (
     _Tool("register_values", "Read GDB register values in hexadecimal.", "mi.execute"),
     _Tool(
         "memory_read",
-        "Read a bounded byte range. MMIO reads may change target state; not a safety guarantee.",
+        "Read a bounded byte range. Results include 32-bit words in both byte orders; "
+        "use the known target byte order, never assume it. "
+        "MMIO reads may change target state; not a safety guarantee.",
         "mi.execute",
         (ActionEffect.READ_MEMORY,),
         (
