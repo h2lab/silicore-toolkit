@@ -22,6 +22,7 @@ from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_work
 from .approval import AuditorApprover, create_approval_request
 from .context import RpcRequester, TargetContextError, fetch_target_context
 from .contracts import (
+    ActionEffect,
     ActionPlan,
     JsonObject,
     PlannedAction,
@@ -40,6 +41,9 @@ from .sources import SourceBrowser, SourceError
 
 MAX_RESULT_BYTES = 64 * 1024
 _TRUNCATED = '"truncated": true}'
+_CONTEXT_BARRIER_EFFECTS = frozenset(
+    (ActionEffect.EXECUTION_CONTROL, ActionEffect.WRITE_MEMORY, ActionEffect.UNKNOWN)
+)
 
 
 class GatewayError(RuntimeError):
@@ -173,6 +177,39 @@ def _filter_svd(response: object, peripheral: str) -> dict[str, object]:
     return {**response, "peripherals": selected}
 
 
+@dataclass(frozen=True)
+class _PreparedPlan:
+    """Validated, detached plan data; it does not confer authorization."""
+
+    plan_id: str
+    context_id: str
+    rationale: str
+    calls: tuple[PreparedCall, ...]
+    purposes: tuple[str, ...]
+
+    def normalized(self) -> ActionPlan:
+        """Build a fresh policy/approval view without exposing prepared arguments."""
+        return ActionPlan(
+            self.plan_id,
+            self.context_id,
+            self.rationale,
+            tuple(
+                PlannedAction(call.tool_call(), purpose, call.effects)
+                for call, purpose in zip(self.calls, self.purposes)
+            ),
+        )
+
+
+def _prepare_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> _PreparedPlan:
+    return _PreparedPlan(
+        plan.plan_id,
+        plan.target_context_id,
+        plan.rationale,
+        tuple(catalogue.prepare(step.call) for step in plan.steps),
+        tuple(step.purpose for step in plan.steps),
+    )
+
+
 @dataclass
 class _Trace:
     """Metrics labels and counters of one plan execution."""
@@ -299,6 +336,7 @@ class ToolGateway:
             include_knowledge=knowledge is not None, include_skills=skills is not None
         )
         self._lock = asyncio.Lock()
+        self._target_epoch = 0
         self._metrics = MetricsRecorder() if metrics is None else metrics
 
     async def execute(
@@ -330,29 +368,22 @@ class ToolGateway:
         self, plan: ActionPlan, context: TargetContext, trace: _Trace
     ) -> tuple[ToolResult, ...]:
         with trace.span("gateway.validate", steps=len(plan.steps)):
-            calls = tuple(self._catalogue.prepare(step.call) for step in plan.steps)
-        plan_id, context_id, rationale = plan.plan_id, plan.target_context_id, plan.rationale
-        purposes = tuple(step.purpose for step in plan.steps)
-
-        def normalized() -> ActionPlan:
-            return ActionPlan(
-                plan_id,
-                context_id,
-                rationale,
-                tuple(
-                    PlannedAction(call.tool_call(), purpose, call.effects)
-                    for call, purpose in zip(calls, purposes)
-                ),
-            )
-
-        if context_id != context.context_id:
+            prepared = _prepare_plan(plan, self._catalogue)
+        calls = prepared.calls
+        if prepared.context_id != context.context_id:
             raise GatewayError("plan does not match the supplied target context")
         if self._policy is None:
             raise GatewayError("no target policy configured; execution is disabled")
         policy = self._policy
         results: list[ToolResult] = []
+        target_epoch = self._target_epoch
         async with self._lock:
-            decision = trace.evaluate(policy, normalized(), context, "initial")
+            if target_epoch != self._target_epoch:
+                raise GatewayError(
+                    "target may have changed while the plan was waiting; "
+                    "a fresh plan and assessment are required"
+                )
+            decision = trace.evaluate(policy, prepared.normalized(), context, "initial")
             if decision.outcome not in (PolicyOutcome.ALLOW, PolicyOutcome.REQUIRE_APPROVAL) or (
                 decision.outcome is PolicyOutcome.REQUIRE_APPROVAL and self._approver is None
             ):
@@ -361,12 +392,13 @@ class ToolGateway:
                     decision=decision,
                 )
             pending_call_id = None
+            changed_target = False
             try:
                 if decision.outcome is PolicyOutcome.REQUIRE_APPROVAL:
                     started = time.perf_counter()
                     try:
                         with trace.span("gateway.approval", steps=len(calls)):
-                            await self._approve(normalized(), context, decision)
+                            await self._approve(prepared.normalized(), context, decision)
                     finally:
                         trace.approval_s = time.perf_counter() - started
                 for step, call in enumerate(calls):
@@ -383,13 +415,22 @@ class ToolGateway:
                         raise GatewayError(
                             "target context changed; replan before dispatch", tuple(results)
                         )
-                    current = trace.evaluate(policy, normalized(), context, "recheck")
+                    if step and not _CONTEXT_BARRIER_EFFECTS.isdisjoint(calls[step - 1].effects):
+                        raise GatewayError(
+                            "previous operation may have changed the target; "
+                            "a fresh plan and assessment are required",
+                            tuple(results),
+                        )
+                    current = trace.evaluate(policy, prepared.normalized(), context, "recheck")
                     if current != decision:
                         raise GatewayError(
                             "target policy changed; a fresh assessment is required",
                             tuple(results),
                             decision=current,
                         )
+                    if not _CONTEXT_BARRIER_EFFECTS.isdisjoint(call.effects):
+                        self._target_epoch += 1
+                        changed_target = True
                     labels: dict[str, MetricValue] = {
                         "step": step,
                         "tool": call.name,
@@ -603,6 +644,9 @@ class ToolGateway:
                         break
             except asyncio.CancelledError as error:
                 raise GatewayCancelledError(tuple(results), pending_call_id) from error
+            finally:
+                if changed_target:
+                    self._target_epoch += 1
         return tuple(results)
 
     async def _download(self, call: PreparedCall) -> ToolResult:

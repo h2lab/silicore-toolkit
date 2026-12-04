@@ -487,6 +487,19 @@ are not exposed by the catalogue.
    by mutating the original proposal after validation. The first failed
    operation stops the chain, with no automatic retry.
 
+Preparation produces detached invocation data and is not an authorization;
+policy, approval and dispatch still run on every execution. If an operation
+has locally classified execution-control, memory-write or unknown effects,
+the gateway checks the context again but stops before the next step, even if
+the snapshot appears unchanged. The caller must submit a fresh plan, assessed
+and approved as required. In particular, opaque commands always have unknown
+effects; their text is not used to infer that they are safe. The agent refreshes
+its context after this interruption. A change-capable call also invalidates
+plans already waiting on the same gateway, including when that call is cancelled
+or fails with an uncertain outcome. This local guard is not a cross-client
+lock. The current snapshot does not contain execution state and cannot detect
+every change made by other clients.
+
 Effects describe operation classes, not an unconditional safe-read policy.
 The [deterministic policy](#deterministic-protection-policy) is available in
 `silicore_dashboard.llm.policy`; the auditor callback is described below.

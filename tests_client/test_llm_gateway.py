@@ -31,9 +31,10 @@ from silicore_dashboard.llm.gateway import (
     GatewayError,
     MAX_RESULT_BYTES,
     ToolGateway,
+    _prepare_plan,
 )
 from silicore_dashboard.llm.policy import ProtectionPolicy
-from silicore_dashboard.llm.tools import ToolValidationError
+from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
 from silicore_dashboard.metrics import JsonlMetricsRecorder
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
@@ -361,12 +362,12 @@ def test_allow_routes_through_real_rpc_and_replaces_model_effect_claims() -> Non
                 results = await ToolGateway(client, policy).execute(
                     _plan(
                         ToolCall("read", "memory_read", {"address": 0, "length": 16, "timeout": 2}),
-                        ToolCall("cmd", "ocd_command", {"command": "reset halt"}),
                         ToolCall("svd", "svd_peripherals", {}),
+                        ToolCall("cmd", "ocd_command", {"command": "reset halt"}),
                     ),
                     _context(),
                 )
-                assert [result.call_id for result in results] == ["read", "cmd", "svd"]
+                assert [result.call_id for result in results] == ["read", "svd", "cmd"]
                 assert not any(result.is_error for result in results)
                 assert json.loads(results[0].content) == {
                     "result": _mi_result(),
@@ -377,9 +378,9 @@ def test_allow_routes_through_real_rpc_and_replaces_model_effect_claims() -> Non
                     ("target.context", {"timeout": 30.0}),
                     ("mi.execute", {"command": "-data-read-memory-bytes 0x0 16", "timeout": 2}),
                     ("target.context", {"timeout": 30.0}),
-                    ("command.execute", {"command": "monitor reset halt", "timeout": 30}),
-                    ("target.context", {"timeout": 30.0}),
                     ("svd.peripherals", {"timeout": 30}),
+                    ("target.context", {"timeout": 30.0}),
+                    ("command.execute", {"command": "monitor reset halt", "timeout": 30}),
                 ]
             finally:
                 await client.close()
@@ -389,10 +390,10 @@ def test_allow_routes_through_real_rpc_and_replaces_model_effect_claims() -> Non
     assert all(plan == policy.plans[0] for plan in policy.plans)
     assert [step.effects for step in policy.plans[0].steps] == [
         (ActionEffect.READ_MEMORY,),
-        (ActionEffect.UNKNOWN,),
         (ActionEffect.OBSERVE,),
+        (ActionEffect.UNKNOWN,),
     ]
-    assert policy.plans[0].steps[1].call.arguments == {"command": "reset halt", "timeout": 30}
+    assert policy.plans[0].steps[2].call.arguments == {"command": "reset halt", "timeout": 30}
 
 
 def test_svd_peripheral_filter_runs_before_result_truncation() -> None:
@@ -500,6 +501,81 @@ def test_entire_plan_is_validated_before_policy_or_transport(grouped: bool) -> N
             )
         )
     assert requester.requests == []
+
+
+def test_prepared_plan_views_are_detached_and_use_local_effects() -> None:
+    call = ToolCall("command", "target_command", {"operation": "gdb", "command": "continue"})
+    prepared = _prepare_plan(_plan(call), ToolCatalogue())
+    call.arguments["command"] = "quit"
+    first = prepared.normalized()
+    assert first.steps[0].call.name == "gdb_command"
+    assert first.steps[0].effects == (ActionEffect.UNKNOWN,)
+    first.steps[0].call.arguments["command"] = "quit"
+    assert prepared.normalized().steps[0].call.arguments["command"] == "continue"
+    assert json.loads(prepared.calls[0].params_json)["command"] == "gdb continue"
+
+
+@pytest.mark.parametrize(
+    ("call", "method"),
+    [
+        (ToolCall("change", "target_select_core", {"core": 0}), "target.select_core"),
+        (
+            ToolCall("change", "target_command", {"operation": "gdb", "command": "continue"}),
+            "command.execute",
+        ),
+        (
+            ToolCall("change", "target_command", {"operation": "ocd", "command": "reset halt"}),
+            "command.execute",
+        ),
+        (
+            ToolCall("change", "target_command", {"operation": "mi", "command": "-exec-continue"}),
+            "mi.execute",
+        ),
+        (
+            ToolCall("change", "target_command", {"operation": "toolkit", "command": "help"}),
+            "command.execute",
+        ),
+    ],
+)
+def test_potential_target_change_stops_chain_even_if_snapshot_is_unchanged(
+    call: ToolCall, method: str
+) -> None:
+    requester = RecordingRequester()
+    policy = RecordingPolicy()
+    plan = _plan(call, ToolCall("next", "target_status", {}))
+    with pytest.raises(GatewayError, match="fresh plan") as failure:
+        asyncio.run(ToolGateway(requester, policy).execute(plan, _context()))
+    assert [result.call_id for result in failure.value.results] == ["change"]
+    assert [method for method, _, _ in requester.requests] == [
+        "target.context",
+        method,
+        "target.context",
+    ]
+    assert len(policy.plans) == 2
+
+
+def test_replanned_sensitive_operation_requires_fresh_approval() -> None:
+    async def exercise() -> None:
+        requester = RecordingRequester()
+        approvals: list[ApprovalRequest] = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            approvals.append(request)
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(requester, ProtectionPolicy(), approver=approve)
+        change = ToolCall("select", "target_select_core", {"core": 0})
+        read = ToolCall("registers", "register_values", {})
+        with pytest.raises(GatewayError, match="fresh plan") as failure:
+            await gateway.execute(_plan(change, read), _context())
+        assert [result.call_id for result in failure.value.results] == ["select"]
+        assert not any(method == "mi.execute" for method, _, _ in requester.requests)
+        (result,) = await gateway.execute(_plan(read), _context())
+        assert not result.is_error
+        assert len(approvals) == 2 and approvals[0].request_id != approvals[1].request_id
+        assert [method for method, _, _ in requester.requests].count("mi.execute") == 1
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("change", ["id", "facts"])
@@ -882,18 +958,72 @@ def test_concurrent_plans_do_not_interleave_in_one_gateway() -> None:
         plans = [
             _plan(
                 *(
-                    ToolCall(f"{prefix}-{i}", "gdb_command", {"command": f"{prefix}-{i}"})
+                    ToolCall(
+                        f"{prefix}-{i}",
+                        "memory_read",
+                        {"address": offset + i, "length": 1},
+                    )
                     for i in range(2)
                 )
             )
-            for prefix in ("a", "b")
+            for prefix, offset in (("a", 0), ("b", 2))
         ]
         results = await asyncio.gather(*(gateway.execute(plan, _context()) for plan in plans))
         assert [len(result) for result in results] == [2, 2]
         assert [
-            params["command"]
-            for method, params, _ in requester.requests
-            if method == "command.execute"
-        ] == ["gdb a-0", "gdb a-1", "gdb b-0", "gdb b-1"]
+            params["command"] for method, params, _ in requester.requests if method == "mi.execute"
+        ] == [
+            "-data-read-memory-bytes 0x0 1",
+            "-data-read-memory-bytes 0x1 1",
+            "-data-read-memory-bytes 0x2 1",
+            "-data-read-memory-bytes 0x3 1",
+        ]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+def test_target_change_invalidates_plans_waiting_on_the_same_gateway(outcome: str) -> None:
+    class BlockingRequester(RecordingRequester):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release = asyncio.Event()
+
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "command.execute":
+                self.started.set()
+                await self.release.wait()
+            return await super().request(method, params, timeout)
+
+    async def exercise() -> None:
+        requester = BlockingRequester()
+        gateway = ToolGateway(requester, RecordingPolicy())
+        first = asyncio.create_task(
+            gateway.execute(
+                _plan(ToolCall("cmd", "gdb_command", {"command": "continue"})), _context()
+            )
+        )
+        await asyncio.wait_for(requester.started.wait(), 1)
+        waiting = asyncio.create_task(
+            gateway.execute(_plan(ToolCall("status", "target_status", {})), _context())
+        )
+        await asyncio.sleep(0)
+        if outcome == "cancel":
+            first.cancel()
+            with pytest.raises(GatewayCancelledError):
+                await first
+        else:
+            if outcome == "failure":
+                requester.failure = RpcError(-32000, "connection lost")
+            requester.release.set()
+            assert (await first)[0].is_error is (outcome == "failure")
+        with pytest.raises(GatewayError, match="while the plan was waiting"):
+            await waiting
+        assert not any(method == "target.status" for method, _, _ in requester.requests)
+        requester.failure = None
+        (result,) = await gateway.execute(_plan(ToolCall("new", "target_status", {})), _context())
+        assert not result.is_error
 
     asyncio.run(exercise())

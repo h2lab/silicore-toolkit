@@ -338,6 +338,35 @@ def test_failed_operation_marks_remaining_calls_not_executed() -> None:
     asyncio.run(exercise())
 
 
+def test_target_change_requires_fresh_plan_and_approval_in_later_round() -> None:
+    async def exercise() -> None:
+        select = ToolCall("select", "target_select_core", {"core": 0})
+        registers = ToolCall("registers", "register_values", {})
+        session = FakeSession(_tools(select, registers), _tools(registers), _answer())
+        harness = Harness(session, approve=True)
+        harness.client.responses["mi.execute"] = _mi()
+        assert (await harness.agent.submit("Inspect")).reason == "completed"
+        first = session.inputs[1]
+        assert isinstance(first, ToolResults)
+        assert not first.results[0].is_error
+        assert first.results[1].is_error
+        assert "fresh plan" in json.loads(first.results[1].content)["error"]
+        second = session.inputs[2]
+        assert isinstance(second, ToolResults) and not second.results[0].is_error
+        assert len(harness.requests) == 2
+        assert harness.requests[0].request_id != harness.requests[1].request_id
+        assert harness.client.calls == [
+            "target.context",
+            "target.select_core",
+            "target.context",
+            "target.context",
+            "target.context",
+            "mi.execute",
+        ]
+
+    asyncio.run(exercise())
+
+
 def test_context_change_blocks_chain_and_rebinds_later_plans(tmp_path: Path) -> None:
     async def exercise() -> None:
         with ContextStore(tmp_path / "agent.db") as store:
