@@ -577,13 +577,16 @@ model's claimed effects. Shell/file/MI escape routes must never be treated as
 safe by string matching. Arbitrary RPC methods, shutdown and log subscriptions
 are not exposed by the catalogue.
 
-`silicore_dashboard.llm.gateway.ToolGateway.execute(plan, context)`:
+`silicore_dashboard.llm.gateway.ToolGateway.execute(plan, context)` separates
+preparation, assessment, approval and dispatch:
 
 1. Validates **every** proposed call before any RPC or policy evaluation.
 2. Builds a detached normalized plan, replacing model-supplied effect labels
    with catalogue-owned classifications and making default arguments explicit.
 3. Rejects a plan bound to a different supplied target-context ID.
-4. Asks the application-owned `TargetPolicy` to assess the **whole** plan.
+4. Under the per-gateway lock, verifies that no earlier gateway operation has
+   invalidated the waiting plan, then asks the application-owned
+   `TargetPolicy` to assess the **whole** plan.
    No configured policy and `deny` always block dispatch. `require_approval`
    blocks unless an application-owned auditor callback returns matching,
    explicit consent before its deadline.
@@ -591,7 +594,7 @@ are not exposed by the catalogue.
    both its ID and facts equal the supplied snapshot. A mismatch or unavailable
    context blocks the remaining steps. It also reassesses the entire plan and
    blocks if the policy decision or explanation changed since review.
-6. Dispatches sequentially under a per-gateway lock. Arguments cannot be changed
+6. Dispatches sequentially while holding the same lock. Arguments cannot be changed
    by mutating the original proposal after validation. The first failed
    operation stops the chain, with no automatic retry.
 
@@ -600,9 +603,12 @@ before the final expanded-plan assessment, as described above; no hardware
 read is performed during that preparation. Other plans retain the ordering
 described here.
 
-Preparation produces detached invocation data and is not an authorization;
-policy, approval and dispatch still run on every execution. If an operation
-has locally classified execution-control, memory-write or unknown effects,
+Preparation and the initial assessment do not themselves authorize later
+dispatches: approval applies to the exact plan, and context and policy are
+rechecked for every operation. The lock serializes dispatch and SVD metadata
+preparation on the same gateway, but is released between SVD preparation and
+the final plan execution. If an operation has locally classified
+execution-control, memory-write or unknown effects,
 the gateway checks the context again but stops before the next step, even if
 the snapshot appears unchanged. The caller must submit a fresh plan, assessed
 and approved as required. In particular, opaque commands always have unknown
