@@ -212,6 +212,18 @@ class _PreparedPlan:
         )
 
 
+@dataclass(frozen=True)
+class _ExecutionAssessment:
+    """Initial policy decisions for one execution, not an authorization to dispatch."""
+
+    prepared: _PreparedPlan
+    policy: TargetPolicy
+    expanded_decision: PolicyDecision
+    decision: PolicyDecision
+    fault_policy_plan: ActionPlan | None
+    fault_policy_decision: PolicyDecision | None
+
+
 def _prepare_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> _PreparedPlan:
     return _PreparedPlan(
         plan.plan_id,
@@ -622,6 +634,127 @@ class ToolGateway:
             partial.append(ToolResult(parent, content, is_error=True))
         return tuple(partial)
 
+    def _prepare_execution(
+        self,
+        plan: ActionPlan,
+        context: TargetContext,
+        trace: _Trace,
+        *,
+        prepared_reads: frozenset[str],
+        fault_calls: frozenset[str],
+    ) -> _PreparedPlan:
+        with trace.span("gateway.validate", steps=len(plan.steps)):
+            prepared = _prepare_plan(plan, self._catalogue)
+        for call in prepared.calls:
+            if call.name == "fault_decode" and call.tool_call().arguments["use_cached_cpuid"]:
+                try:
+                    cached_cpuid(context)
+                except ValueError as error:
+                    raise GatewayError(str(error)) from error
+        if any(
+            call.name == "svd_read_register" and call.call_id not in prepared_reads
+            for call in prepared.calls
+        ):
+            raise GatewayError("SVD register reads require a prepared peripheral inspection")
+        if any(
+            call.name in ("diagnostic_registers", "fault_decode")
+            and call.call_id not in fault_calls
+            for call in prepared.calls
+        ):
+            raise GatewayError("diagnostic operations require a prepared fault inspection")
+        if prepared.context_id != context.context_id:
+            raise GatewayError("plan does not match the supplied target context")
+        return prepared
+
+    def _assess_execution(
+        self,
+        prepared: _PreparedPlan,
+        policy: TargetPolicy,
+        context: TargetContext,
+        trace: _Trace,
+        fault_policy_plan: ActionPlan | None,
+        fault_policy_decision: PolicyDecision | None,
+    ) -> _ExecutionAssessment:
+        expanded_decision = trace.evaluate(policy, prepared.normalized(), context, "initial")
+        decision = expanded_decision
+        if (
+            fault_policy_decision is not None
+            and fault_policy_decision.outcome is PolicyOutcome.REQUIRE_APPROVAL
+            and decision.outcome is PolicyOutcome.ALLOW
+        ):
+            decision = PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (*decision.reasons, *fault_policy_decision.reasons),
+            )
+        if decision.outcome not in (PolicyOutcome.ALLOW, PolicyOutcome.REQUIRE_APPROVAL) or (
+            decision.outcome is PolicyOutcome.REQUIRE_APPROVAL and self._approver is None
+        ):
+            raise GatewayError(
+                f"plan blocked ({decision.outcome}): {'; '.join(decision.reasons)}",
+                decision=decision,
+            )
+        return _ExecutionAssessment(
+            prepared, policy, expanded_decision, decision, fault_policy_plan, fault_policy_decision
+        )
+
+    async def _approve_execution(
+        self, assessment: _ExecutionAssessment, context: TargetContext, trace: _Trace
+    ) -> None:
+        if assessment.decision.outcome is not PolicyOutcome.REQUIRE_APPROVAL:
+            return
+        started = time.perf_counter()
+        try:
+            with trace.span("gateway.approval", steps=len(assessment.prepared.calls)):
+                await self._approve(assessment.prepared.normalized(), context, assessment.decision)
+        finally:
+            trace.approval_s = (trace.approval_s or 0) + (time.perf_counter() - started)
+
+    async def _check_dispatch(
+        self,
+        assessment: _ExecutionAssessment,
+        context: TargetContext,
+        trace: _Trace,
+        step: int,
+        results: list[ToolResult],
+    ) -> None:
+        trace.context_fetches += 1
+        try:
+            with trace.span("gateway.context", step=step) as span:
+                live = await fetch_target_context(self._client)
+                span.set(changed=live != context)
+        except (RpcError, OSError, ConnectionClosed, TargetContextError) as error:
+            raise GatewayError(
+                f"cannot verify live target context: {error}", tuple(results)
+            ) from error
+        if live != context:
+            raise GatewayError("target context changed; replan before dispatch", tuple(results))
+        calls = assessment.prepared.calls
+        if step and not _CONTEXT_BARRIER_EFFECTS.isdisjoint(calls[step - 1].effects):
+            raise GatewayError(
+                "previous operation may have changed the target; "
+                "a fresh plan and assessment are required",
+                tuple(results),
+            )
+        current = trace.evaluate(
+            assessment.policy, assessment.prepared.normalized(), context, "recheck"
+        )
+        if current != assessment.expanded_decision:
+            raise GatewayError(
+                "target policy changed; a fresh assessment is required",
+                tuple(results),
+                decision=current,
+            )
+        if assessment.fault_policy_plan is not None:
+            composite_decision = trace.evaluate(
+                assessment.policy, assessment.fault_policy_plan, context, "composite-recheck"
+            )
+            if composite_decision != assessment.fault_policy_decision:
+                raise GatewayError(
+                    "target policy changed; a fresh assessment is required",
+                    tuple(results),
+                    decision=composite_decision,
+                )
+
     async def _execute(
         self,
         plan: ActionPlan,
@@ -635,31 +768,13 @@ class ToolGateway:
         fault_policy_plan: ActionPlan | None = None,
         fault_policy_decision: PolicyDecision | None = None,
     ) -> tuple[ToolResult, ...]:
-        with trace.span("gateway.validate", steps=len(plan.steps)):
-            prepared = _prepare_plan(plan, self._catalogue)
-        calls = prepared.calls
-        for call in calls:
-            if call.name == "fault_decode" and call.tool_call().arguments["use_cached_cpuid"]:
-                try:
-                    cached_cpuid(context)
-                except ValueError as error:
-                    raise GatewayError(str(error)) from error
-        if any(
-            call.name == "svd_read_register" and call.call_id not in prepared_reads
-            for call in calls
-        ):
-            raise GatewayError("SVD register reads require a prepared peripheral inspection")
-        if any(
-            call.name in ("diagnostic_registers", "fault_decode")
-            and call.call_id not in fault_calls
-            for call in calls
-        ):
-            raise GatewayError("diagnostic operations require a prepared fault inspection")
-        if prepared.context_id != context.context_id:
-            raise GatewayError("plan does not match the supplied target context")
-        if self._policy is None:
-            raise GatewayError("no target policy configured; execution is disabled")
+        prepared = self._prepare_execution(
+            plan, context, trace, prepared_reads=prepared_reads, fault_calls=fault_calls
+        )
         policy = self._policy
+        if policy is None:
+            raise GatewayError("no target policy configured; execution is disabled")
+        calls = prepared.calls
         results: list[ToolResult] = []
         target_epoch = self._target_epoch if expected_epoch is None else expected_epoch
         async with self._lock:
@@ -668,71 +783,15 @@ class ToolGateway:
                     "target may have changed while the plan was waiting; "
                     "a fresh plan and assessment are required"
                 )
-            expanded_decision = trace.evaluate(policy, prepared.normalized(), context, "initial")
-            decision = expanded_decision
-            if (
-                fault_policy_decision is not None
-                and fault_policy_decision.outcome is PolicyOutcome.REQUIRE_APPROVAL
-                and decision.outcome is PolicyOutcome.ALLOW
-            ):
-                decision = PolicyDecision(
-                    PolicyOutcome.REQUIRE_APPROVAL,
-                    (*decision.reasons, *fault_policy_decision.reasons),
-                )
-            if decision.outcome not in (PolicyOutcome.ALLOW, PolicyOutcome.REQUIRE_APPROVAL) or (
-                decision.outcome is PolicyOutcome.REQUIRE_APPROVAL and self._approver is None
-            ):
-                raise GatewayError(
-                    f"plan blocked ({decision.outcome}): {'; '.join(decision.reasons)}",
-                    decision=decision,
-                )
+            assessment = self._assess_execution(
+                prepared, policy, context, trace, fault_policy_plan, fault_policy_decision
+            )
             pending_call_id = None
             changed_target = False
             try:
-                if decision.outcome is PolicyOutcome.REQUIRE_APPROVAL:
-                    started = time.perf_counter()
-                    try:
-                        with trace.span("gateway.approval", steps=len(calls)):
-                            await self._approve(prepared.normalized(), context, decision)
-                    finally:
-                        trace.approval_s = (trace.approval_s or 0) + (time.perf_counter() - started)
+                await self._approve_execution(assessment, context, trace)
                 for step, call in enumerate(calls):
-                    trace.context_fetches += 1
-                    try:
-                        with trace.span("gateway.context", step=step) as span:
-                            live = await fetch_target_context(self._client)
-                            span.set(changed=live != context)
-                    except (RpcError, OSError, ConnectionClosed, TargetContextError) as error:
-                        raise GatewayError(
-                            f"cannot verify live target context: {error}", tuple(results)
-                        ) from error
-                    if live != context:
-                        raise GatewayError(
-                            "target context changed; replan before dispatch", tuple(results)
-                        )
-                    if step and not _CONTEXT_BARRIER_EFFECTS.isdisjoint(calls[step - 1].effects):
-                        raise GatewayError(
-                            "previous operation may have changed the target; "
-                            "a fresh plan and assessment are required",
-                            tuple(results),
-                        )
-                    current = trace.evaluate(policy, prepared.normalized(), context, "recheck")
-                    if current != expanded_decision:
-                        raise GatewayError(
-                            "target policy changed; a fresh assessment is required",
-                            tuple(results),
-                            decision=current,
-                        )
-                    if fault_policy_plan is not None:
-                        composite_decision = trace.evaluate(
-                            policy, fault_policy_plan, context, "composite-recheck"
-                        )
-                        if composite_decision != fault_policy_decision:
-                            raise GatewayError(
-                                "target policy changed; a fresh assessment is required",
-                                tuple(results),
-                                decision=composite_decision,
-                            )
+                    await self._check_dispatch(assessment, context, trace, step, results)
                     if cached is not None and call.call_id in cached:
                         results.append(cached[call.call_id])
                         continue
