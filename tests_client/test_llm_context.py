@@ -126,6 +126,13 @@ def test_documentary_evidence_guidance_requires_knowledge_tools() -> None:
     assert "Identify incomplete or missing evidence" in enabled
 
 
+def test_instructions_distinguish_independent_and_dependent_calls() -> None:
+    instructions = agent_instructions(parse_target_context(SNAPSHOT))
+    assert "propose independent calls with known arguments together" in instructions
+    assert "do not guess arguments that depend on earlier results" in instructions
+    assert "entire plan remains subject to local validation and approval" in instructions
+
+
 @pytest.mark.parametrize("order", ["little", "big"])
 def test_gdb_byte_order_is_disclosed_with_provenance(order: str) -> None:
     context = parse_target_context({**SNAPSHOT, "gdb_byte_order": _fact(order, "gdb")})

@@ -165,7 +165,10 @@ async def _sau(client: RpcRequester, transcript: Transcript) -> bool:
 async def _independent(client: RpcRequester, transcript: Transcript) -> bool:
     stack, reset = await read_words(client, FLASH, 2)
     values = (stack, reset, await _word(client, RCC), await _word(client, GPIOA))
-    return _answered(transcript, 0, *values, await _word(client, FLASH + 0x3C))
+    answers = transcript.final_answers or transcript.answers
+    return bool(answers) and set((*values, await _word(client, FLASH + 0x3C))) <= hex_values(
+        answers[0]
+    )
 
 
 async def _dependent(client: RpcRequester, transcript: Transcript) -> bool:
@@ -216,7 +219,7 @@ async def _continuation(client: RpcRequester, transcript: Transcript) -> bool:
         _answered(transcript, 0, stack)
         and _answered(transcript, 1, reset)
         and _answered(transcript, 2, code)
-        and (_answered(transcript, 3, handler - FLASH) or _answered(transcript, 3, reset - FLASH))
+        and _answered(transcript, 3, handler - FLASH)
     )
 
 

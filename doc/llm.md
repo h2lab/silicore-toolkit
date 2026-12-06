@@ -868,8 +868,9 @@ callback and store stay local. For each request the orchestrator:
 After at least one tool call, a final response ending in an unfenced JSON
 tool-call envelope, including one followed by an unmatched closing fence, or a
 malformed envelope with the same recognizable shape, is treated as an
-unexecuted textual request, not a native tool proposal. The
-orchestrator reports it and requests one corrected response; the model must use
+unexecuted textual request, not a native tool proposal. The same applies when a
+complete envelope is followed by another envelope prefix. The orchestrator
+reports it and requests one corrected response; the model must use
 native tool calls, which remain subject to normal checks. Repeated textual
 envelopes produce `provider_error`. This bounded heuristic cannot recognize
 every malformed envelope and may also identify a literal unfenced example; use
@@ -894,8 +895,10 @@ and used for subsequent plans; it never inherits earlier approvals.
 | `turn_timeout` | 300 s | The provider turn is cancelled (`timeout`). |
 
 Approval waits are bounded by the gateway's `approval_timeout`, not by
-`turn_timeout`. An empty final turn after the tool budget is exhausted keeps
-the `budget_exhausted` outcome and explicitly reports the missing answer.
+`turn_timeout`. After the tool budget is exhausted, rejected calls tell the
+provider to report only obtained observations and identify missing values.
+This guidance does not guarantee a correct response. An empty final turn
+keeps the `budget_exhausted` outcome and explicitly reports the missing answer.
 
 ### Outcomes, cancellation and journal
 

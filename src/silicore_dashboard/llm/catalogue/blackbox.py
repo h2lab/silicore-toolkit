@@ -75,10 +75,12 @@ def compact_catalogue(definitions: tuple[ToolDefinition, ...]) -> tuple[ToolDefi
         ),
         "target_inspect": schema(
             "target_inspect",
-            "Inspect SVD peripheral metadata or GDB register names or values. "
-            "Use core for the selected core and optional register names and values. "
-            "Use peripheral_inspect for bounded SVD details and explicitly selected register "
-            "values. Value reads require approval and can have side effects. "
+            "Inspect SVD peripheral metadata or CPU registers. register_names, register_values "
+            "and core refer to CPU registers, not peripheral registers; include_register_names "
+            "and include_register_values apply only to core. Use peripheral to find exact SVD "
+            "register names. Use peripheral_inspect with registers and include_values=true to "
+            "read selected peripheral registers; set include_fields=false if only values are "
+            "needed. Value reads require approval and can have side effects. "
             "SVD metadata does not read peripheral memory. Peripheral register results include "
             "values in both byte orders; use the reported GDB byte order if available. "
             "It does not prove hardware byte order; otherwise report both interpretations.",
@@ -110,12 +112,12 @@ def compact_catalogue(definitions: tuple[ToolDefinition, ...]) -> tuple[ToolDefi
                 },
                 "include_register_names": {
                     "type": "boolean",
-                    "description": "Include register names for core; defaults to true.",
+                    "description": "Include CPU register names; only for core.",
                     "default": True,
                 },
                 "include_register_values": {
                     "type": "boolean",
-                    "description": "Include register values for core; requires approval.",
+                    "description": "Include CPU register values; only for core, requires approval.",
                     "default": False,
                 },
             },

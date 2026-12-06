@@ -245,7 +245,10 @@ def _textual_tool_envelope(text: str) -> bool:
             ):
                 return True
             continue
-        if text[end:].strip() not in ("", "```") or not isinstance(value, dict):
+        if not isinstance(value, dict):
+            continue
+        remainder = text[end:].strip()
+        if remainder not in ("", "```") and _TEXTUAL_TOOL_START.match(remainder) is None:
             continue
         calls = value.get("tool_calls")
         if (
@@ -257,8 +260,8 @@ def _textual_tool_envelope(text: str) -> bool:
                 isinstance(call, dict)
                 and isinstance(call.get("id"), str)
                 and bool(call["id"])
-                and isinstance(call.get("name"), str)
-                and bool(call["name"])
+                and isinstance(call.get("name", call.get("name=")), str)
+                and bool(call.get("name", call.get("name=")))
                 and isinstance(call.get("arguments"), dict)
                 for call in calls
             )
@@ -466,7 +469,11 @@ class AgentOrchestrator:
                 or usage.tool_calls + len(calls) > self._budget.max_tool_calls
             ):
                 final_turn = True
-                reason = "tool budget exhausted; conclude without further tool calls"
+                reason = (
+                    "tool budget exhausted; conclude without further tool calls. "
+                    "Report only observations already obtained and identify missing values; "
+                    "do not guess values for calls that were not executed."
+                )
                 results = tuple(_not_executed(call.call_id, reason) for call in calls)
                 self._sink(AgentNotice("Tool budget exhausted; requesting a final answer", True))
             elif len(calls) > self._budget.max_calls_per_round:

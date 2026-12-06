@@ -186,6 +186,13 @@ def test_black_box_catalogue_reduces_schemas_without_removing_optional_tools() -
     assert not Draft202012Validator(schemas["target_inspect"]).is_valid(
         {"operation": "register_values", "peripheral": "RCC"}
     )
+    description = next(tool.description for tool in compact if tool.name == "target_inspect")
+    assert "CPU registers, not peripheral registers" in description
+    assert "include_values=true" in description
+    assert "include_fields=false" in description
+    assert not Draft202012Validator(schemas["target_inspect"]).is_valid(
+        {"operation": "peripheral_inspect", "peripheral": "RCC", "include_register_values": True}
+    )
 
 
 @pytest.mark.parametrize(

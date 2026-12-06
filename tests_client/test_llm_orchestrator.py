@@ -270,6 +270,40 @@ def test_malformed_textual_tool_envelope_is_retried_without_execution() -> None:
     asyncio.run(exercise())
 
 
+def test_textual_tool_envelope_followed_by_partial_envelope_is_retried() -> None:
+    async def exercise() -> None:
+        envelope = (
+            '{"tool_calls":[{"id":"x","name":"memory_read","arguments":{}}],"content":""}'
+            '{\n  "tool_calls": [\n    {\n      "name">'
+        )
+        session = FakeSession(_tools(_status()), _answer(envelope), _answer("No read was made."))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "completed"
+        assert "mi.execute" not in harness.client.calls
+        assert len(session.inputs) == 3
+        assert isinstance(session.inputs[2], UserPrompt)
+
+    asyncio.run(exercise())
+
+
+def test_textual_tool_envelope_with_misspelled_name_is_retried() -> None:
+    async def exercise() -> None:
+        envelope = (
+            '{"tool_calls":[{"id":"x","name=":"memory_read",'
+            '"arguments":{"address":0,"length":4}}],"content":""}'
+        )
+        session = FakeSession(_tools(_status()), _answer(envelope), _answer("No read was made."))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "completed"
+        assert "mi.execute" not in harness.client.calls
+        assert len(session.inputs) == 3
+        assert isinstance(session.inputs[2], UserPrompt)
+
+    asyncio.run(exercise())
+
+
 def test_textual_tool_envelope_with_unmatched_closing_fence_is_retried() -> None:
     async def exercise() -> None:
         envelope = (
@@ -593,7 +627,10 @@ def test_round_budget_requests_final_answer_without_tools() -> None:
         assert outcome.reason == "budget_exhausted"
         assert (outcome.rounds, outcome.tool_calls) == (2, 1)
         assert harness.client.calls.count("target.status") == 1
-        assert "budget exhausted" in _errors(session.inputs[2])[0]["error"]
+        error = _errors(session.inputs[2])[0]["error"]
+        assert "budget exhausted" in error
+        assert "identify missing values" in error
+        assert "do not guess values" in error
         assert not harness.agent.requires_new_session
 
     asyncio.run(exercise())

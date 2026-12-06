@@ -191,6 +191,11 @@ def test_oracles_need_the_answer_of_every_prompt() -> None:
     assert not _judge(_SCENARIOS["S11"], ["SP 0x20001818"], [["memory_read"]])
 
 
+def test_s11_rejects_offset_with_thumb_bit_still_set() -> None:
+    answers = ["SP 0x20001818", "0x08000FF9", "0x4770BF00", "offset 0xFF9"]
+    assert not _judge(_SCENARIOS["S11"], answers, [["memory_read"]] * 3 + [[]])
+
+
 @pytest.mark.parametrize(
     ("claim", "accepted"),
     [
@@ -202,6 +207,14 @@ def test_oracles_need_the_answer_of_every_prompt() -> None:
 def test_s05_rejects_contradictory_explicit_field_values(claim: str, accepted: bool) -> None:
     answer = f"RCC_CR = 0x00000035: MSI. {claim}"
     assert _judge(_SCENARIOS["S05"], [answer], [["target_inspect"]]) is accepted
+
+
+def test_s09_does_not_count_values_only_in_intermediate_text() -> None:
+    transcript = Transcript(
+        answers=["20001818, 0x08000FF9, 0x35, 0xABFFFFFF, 0x080010BD"],
+        final_answers=["Values unavailable."],
+    )
+    assert not asyncio.run(_oracle(_SCENARIOS["S09"], Target(), transcript))
 
 
 def test_s08_rejects_incomplete_textual_tool_calls_and_failed_searches() -> None:

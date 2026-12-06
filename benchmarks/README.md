@@ -155,7 +155,7 @@ python benchmarks/harness.py ws://silicore-farm:1235 ... \
 | `S08` | Explain SAU and IDAU from the documentation. | A successful nonempty `knowledge_search`, both terms and non-secure attribution in the answer, without a textual tool-call envelope. |
 | `S09` | Five independent reads (flash, `RCC_CR`, `GPIOA_MODER`). | Every value. |
 | `S10` | Five dependent reads, each address derived from the previous word. | Five successful reads at the expected addresses and all five values in order. |
-| `S11` | Four-turn continuation from the vector table. | The value of each turn. |
+| `S11` | Four-turn continuation from the vector table. | The value of each turn, with the Thumb bit cleared for the handler offset. |
 | `S12` | Explicit compaction, then resume of the compacted session. | The recalled value, without `memory_read`. |
 | `S13` | First eight bytes of flash. | Initial stack pointer and reset vector. |
 
@@ -167,6 +167,11 @@ S05's field check recognizes explicit numeric assignments such as
 `PLL3RDY (bit 29): Set to 1`; it does not understand arbitrary prose or prove
 the full oscillator interpretation. Its stricter result is not directly
 comparable to campaigns using the earlier oracle.
+S09 checks the final completed response when available, not values mentioned
+only in intermediate text. It still does not verify address/value associations
+or peripheral interpretations.
+S11 no longer accepts an offset calculated with the Thumb bit still set;
+its results are therefore not directly comparable to the earlier oracle.
 S08's lexical checks do not verify that the answer accurately reflects the
 retrieved documents. Review citations, search results and the explanation;
 its stricter acceptance is not directly comparable to the earlier oracle.
