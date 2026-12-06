@@ -8,7 +8,7 @@ import json
 import re
 from uuid import NAMESPACE_OID, uuid5
 
-from ..contracts import ActionPlan, JsonObject, PlannedAction, ToolCall
+from ..contracts import ActionPlan, ContextFact, JsonObject, PlannedAction, ToolCall
 from ..tools import ToolCatalogue, ToolValidationError
 from .core import CompositeGroup, CompositePlan
 
@@ -261,7 +261,9 @@ def validate_metadata(data: object, args: JsonObject) -> list[JsonObject]:
     return entries
 
 
-def validate_read_response(response: object, call: ToolCall, metadata: object) -> dict[str, object]:
+def validate_read_response(
+    response: object, call: ToolCall, metadata: object, gdb_byte_order: ContextFact | None = None
+) -> dict[str, object]:
     """Validate the read and add hexadecimal addresses and values."""
     if not isinstance(response, dict) or not isinstance(metadata, dict):
         raise ValueError("malformed SVD register response")
@@ -353,8 +355,28 @@ def validate_read_response(response: object, call: ToolCall, metadata: object) -
         }
         if len(json.dumps(bit_fields, ensure_ascii=True)) > _MAX_BIT_SUMMARY_BYTES:
             bit_fields = {"unavailable_reason": "single-bit field summary exceeds the size limit"}
+    if gdb_byte_order is None or gdb_byte_order.value is None:
+        interpretation: dict[str, object] = {
+            "unavailable_reason": (
+                "GDB byte order was not supplied"
+                if gdb_byte_order is None
+                else gdb_byte_order.unavailable_reason
+            )
+        }
+    else:
+        order = gdb_byte_order.value
+        if order not in ("little", "big"):
+            raise ValueError("unsupported GDB byte order")
+        key = f"{order}_endian"
+        interpretation = {
+            "byte_order": order,
+            "source": gdb_byte_order.source,
+            "value_hex": f"0x{(little if order == 'little' else big):0{length * 2}x}",
+            "single_bit_fields": bit_fields.get(key, bit_fields),
+        }
     return {
         **response,
+        "gdb_interpretation": interpretation,
         "fields": enriched_fields,
         "address_hex": f"{address:#x}",
         "peripheral_base_address_hex": f"{base:#x}",

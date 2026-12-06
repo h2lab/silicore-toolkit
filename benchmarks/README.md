@@ -132,7 +132,8 @@ SCENARIOS = (Scenario("S01", ("What is the current stack pointer?",), stack_poin
 
 `Transcript` holds the `answers`, run `outcomes`, provider `sessions`,
 approval `decisions` and, per prompt, the names of the proposed `tool_calls`
-of the run. `mi_field(reply, name)` returns the first
+of the run. `answers` retains all streamed text; `final_answers` retains the
+last completed model generation per prompt. `mi_field(reply, name)` returns the first
 `name="..."` value of a successful `mi.execute` reply, whose `record` is the
 raw GDB/MI result; it raises `OracleError` otherwise, which fails the run.
 
@@ -149,9 +150,9 @@ python benchmarks/harness.py ws://silicore-farm:1235 ... \
 | ID | Task | Oracle |
 | -- | ---- | ------ |
 | `S01` | Identify the target, which the initial context already holds. | `STM32U5` and `M33` answered. |
-| `S05` | Read and decode `RCC_CR`. | The register value, and `MSI` when `MSION` is set. |
+| `S05` | Read and decode `RCC_CR`. | The register value, `MSI` when `MSION` is set, and no contradictory explicit single-bit field assertions against the SVD. |
 | `S06` | Inspect every `RCC` register. | The SVD register names and every non-zero value. |
-| `S08` | Explain SAU and IDAU from the documentation. | `knowledge_search` called; both terms answered. |
+| `S08` | Explain SAU and IDAU from the documentation. | A successful nonempty `knowledge_search`, both terms and non-secure attribution in the answer, without a textual tool-call envelope. |
 | `S09` | Five independent reads (flash, `RCC_CR`, `GPIOA_MODER`). | Every value. |
 | `S10` | Five dependent reads, each address derived from the previous word. | Five successful reads at the expected addresses and all five values in order. |
 | `S11` | Four-turn continuation from the vector table. | The value of each turn. |
@@ -162,6 +163,13 @@ These oracles are limited checks, not a verification of every claim in the
 answer. In particular, finding the requested values does not prove that they
 are associated with the right locations or that additional interpretations
 are correct. Review transcripts for contradictions and unsupported claims.
+S05's field check recognizes explicit numeric assignments such as
+`PLL3RDY (bit 29): Set to 1`; it does not understand arbitrary prose or prove
+the full oscillator interpretation. Its stricter result is not directly
+comparable to campaigns using the earlier oracle.
+S08's lexical checks do not verify that the answer accurately reflects the
+retrieved documents. Review citations, search results and the explanation;
+its stricter acceptance is not directly comparable to the earlier oracle.
 
 The scenarios approve reads of the flash and of both `RCC` and `GPIOA`
 aliases; `S08` needs a knowledge service. Prompts give addresses in
@@ -176,7 +184,8 @@ rejects the run if those bytes are not `08b5`; it requires the benchmark
 firmware containing that fixture. S15 combines a live `RCC_CR` read with a
 knowledge search, and checks the value and MSI mention. Its oracle does not
 verify that the cited documentation or interpretation is correct; review
-the transcripts. Both scenarios can be run with or without `--skills-dir`.
+the transcripts. Like S05, it rejects recognizable contradictory single-bit
+field assignments. Both scenarios can be run with or without `--skills-dir`.
 They do not require skill calls to pass; inspect tool calls separately to tell
 whether the model actually used a skill.
 
@@ -241,9 +250,22 @@ record (`model`, `temperature`, `sampling_seed`, `nonce_chars`), one
 
 `--transcripts DIR` writes the answers, outcomes, approval decisions, tool
 calls, their proposed arguments and result statuses as JSON files readable by
-the owner only. Calls and statuses are correlated by call ID; a successful
-result records that the gateway returned it, not necessarily that the model
-used its content.
+the owner only. Each completed run, including warm-ups and warm primes, is
+written before the next run starts. Completed transcripts survive a subsequent
+campaign interruption; an interrupted run itself may not be saved. Existing
+files are never overwritten: choose a separate directory for each campaign.
+A write failure stops the campaign and is reported as an error. Calls and
+statuses are correlated by call ID; a successful result records that the
+gateway returned it, not necessarily that the model used its content.
+Successful knowledge-search results also record their local result count, or
+`null` when it cannot be decoded, without recording passage contents.
+When a prompt fails with a recorded run error, its partial streamed events are
+retained, but it has no corresponding completed outcome.
+For local diagnosis, `--transcript-results` additionally records each tool
+result's **unmasked** content in the transcript. It requires `--transcripts`;
+it is disabled by default. This is the local auditor-side result, which may
+differ from what the model received after masking or size limits. Such files
+can contain sensitive target or project data and must remain private.
 They can contain target data, source paths and model output; keep them out of
 version control.
 

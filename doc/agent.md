@@ -170,6 +170,11 @@ read. The approval reports missing SVD access information as unknown, and the
 server verifies the selected SVD metadata immediately before each read. Reads
 can have side effects. The reported little- and big-endian interpretations
 include hexadecimal register values, but do not establish the target byte order.
+The target context can report GDB's effective byte order for choosing a
+consistent interpretation; this debugger setting does not prove the hardware
+configuration. Peripheral reads group the value and single-bit fields matching
+that setting in `gdb_interpretation`; when it is unavailable, neither byte
+order is selected.
 
 Fault inspection likewise requires explicit memory ranges and register names.
 The approval shows every target read before execution; the decoder can only

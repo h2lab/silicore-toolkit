@@ -59,6 +59,7 @@ def describe_context(session_id: str, context: TargetContext) -> list[Text]:
         f"  Debug transport: {_fact(context.debug_transport)}",
         f"  OCD: {_fact(context.ocd)}",
         f"  Core: {_fact(context.core)}",
+        f"  Core model: {_fact(context.core_model)}",
         f"  CPUID: {_fact(context.cpuid)}",
         f"  SVD: {_fact(context.svd_file)}",
     ]

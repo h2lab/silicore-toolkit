@@ -683,7 +683,8 @@ _KNOWLEDGE_TOOLS = (
             _Parameter(
                 "document_types",
                 "string_array",
-                "Document type filters, e.g. reference_manual or errata.",
+                "Exact document type filters, e.g. reference-manual or errata; "
+                "values depend on the indexed corpus.",
                 False,
                 max_length=64,
                 max_items=8,

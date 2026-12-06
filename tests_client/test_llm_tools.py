@@ -224,6 +224,8 @@ def test_knowledge_tools_are_opt_in_and_use_fixed_local_routes() -> None:
     schemas = {definition.name: definition.input_schema for definition in definitions}
     assert {"knowledge_search", "knowledge_get_document", "knowledge_get_section"} <= set(schemas)
     assert schemas["knowledge_search"]["properties"]["document_types"]["maxItems"] == 8
+    description = schemas["knowledge_search"]["properties"]["document_types"]["description"]
+    assert "reference-manual" in description and "reference_manual" not in description
     with pytest.raises(ToolValidationError, match="unknown tool"):
         ToolCatalogue().prepare(ToolCall("knowledge", "knowledge_search", {"query": "USART"}))
     with pytest.raises(ToolValidationError, match="invalid document_id"):

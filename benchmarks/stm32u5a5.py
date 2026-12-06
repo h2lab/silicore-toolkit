@@ -19,8 +19,9 @@ Scenario S08 needs the knowledge service (``--knowledge-url``).
 import re
 
 from harness import AddressRange, OracleError, Scenario, Transcript, mi_field
+from silicore_dashboard.llm.composites.peripheral import validate_metadata
 from silicore_dashboard.llm.context import RpcRequester
-from silicore_dashboard.llm.contracts import ToolCall
+from silicore_dashboard.llm.contracts import JsonObject, ToolCall
 from silicore_dashboard.llm.controller import AgentController
 from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
 
@@ -79,7 +80,46 @@ async def identity(client: RpcRequester, transcript: Transcript) -> bool:
 async def _rcc_cr(client: RpcRequester, transcript: Transcript) -> bool:
     value = await _word(client, RCC)
     msi = "msi" in transcript.answers[0].lower() if transcript.answers else False
-    return _answered(transcript, 0, value) and (msi or not value & 1)
+    if not _answered(transcript, 0, value) or (value & 1 and not msi):
+        return False
+    arguments: JsonObject = {
+        "peripheral": "RCC",
+        "registers": ["RCC_CR"],
+        "include_fields": True,
+    }
+    metadata = await client.request("svd.inspect", arguments)
+    try:
+        registers = validate_metadata(metadata, arguments)
+    except ValueError as error:
+        raise OracleError(f"S05 cannot validate RCC metadata: {error}") from error
+    register = registers[0]
+    fields = register["fields"]
+    if (
+        not isinstance(metadata, dict)
+        or metadata["address_unit_bits"] != 8
+        or metadata["base_address"] + register["address_offset"] != RCC
+        or register["size"] != 32
+        or not isinstance(fields, list)
+        or not fields
+    ):
+        raise OracleError("S05 requires RCC_CR field metadata matching the read address")
+    answer = transcript.answers[0]
+    for field in fields:
+        if not isinstance(field, dict):
+            raise OracleError("S05 received invalid RCC_CR field metadata")
+        if field["bit_width"] != 1 or field["access"] in ("write-only", "writeOnce"):
+            continue
+        name, offset = field["name"], field["bit_offset"]
+        if not isinstance(name, str) or not isinstance(offset, int) or isinstance(offset, bool):
+            raise OracleError("S05 received invalid RCC_CR field metadata")
+        pattern = (
+            rf"(?<!\w){re.escape(name)}[`*]*\s*(?:\(bit\s+\d+\)[`*]*\s*)?"
+            r"(?:=|:)\s*(?:set\s+to\s*)?([01])(?!\w)"
+        )
+        for match in re.finditer(pattern, answer, re.IGNORECASE):
+            if int(match.group(1)) != (value >> offset) & 1:
+                return False
+    return True
 
 
 async def _rcc(client: RpcRequester, transcript: Transcript) -> bool:
@@ -96,9 +136,30 @@ async def _rcc(client: RpcRequester, transcript: Transcript) -> bool:
 
 
 async def _sau(client: RpcRequester, transcript: Transcript) -> bool:
-    answer = transcript.answers[0] if transcript.answers else ""
-    searched = bool(transcript.tool_calls) and "knowledge_search" in transcript.tool_calls[0]
-    return searched and "SAU" in answer and "IDAU" in answer
+    answers = transcript.final_answers or transcript.answers
+    answer = answers[0] if answers else ""
+    if not transcript.tool_arguments or not transcript.tool_results:
+        return False
+    searched = {
+        call.get("call_id")
+        for call in transcript.tool_arguments[0]
+        if call.get("name") == "knowledge_search" and isinstance(call.get("call_id"), str)
+    }
+    succeeded = any(
+        result.get("call_id") in searched
+        and result.get("is_error") is False
+        and isinstance(count := result.get("knowledge_result_count"), int)
+        and not isinstance(count, bool)
+        and count > 0
+        for result in transcript.tool_results[0]
+    )
+    return (
+        succeeded
+        and "SAU" in answer.upper()
+        and "IDAU" in answer.upper()
+        and re.search(r"\bnon[- ]?secure\b", answer, re.IGNORECASE) is not None
+        and re.search(r'"tool_calls"\s*:', answer) is None
+    )
 
 
 async def _independent(client: RpcRequester, transcript: Transcript) -> bool:

@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 import json
 import math
+import re
 import time
 from typing import Any, Literal
 from uuid import uuid4
@@ -40,6 +41,7 @@ from .store import ContextStore, EntryKind
 from .tools import ToolCatalogue, ToolValidationError
 
 MAX_RATIONALE_CHARS = 4000
+_TEXTUAL_TOOL_START = re.compile(r'\{\s*"tool_calls"\s*:\s*\[')
 
 type RunReason = Literal["completed", "cancelled", "budget_exhausted", "timeout", "provider_error"]
 
@@ -223,6 +225,48 @@ def _not_executed(call_id: str, reason: str) -> ToolResult:
     return ToolResult(call_id, content, is_error=True)
 
 
+def _textual_tool_envelope(text: str) -> bool:
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"(?m)^[ \t]*\{", text):
+        if text[: match.start()].count("```") % 2:
+            continue
+        start = text.index("{", match.start(), match.end())
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            if not _TEXTUAL_TOOL_START.match(text, start):
+                continue
+            candidate = text[start:].strip()
+            if (
+                re.search(r'"name"\s*:\s*"[^"\r\n]+"', candidate)
+                and re.search(r'"arguments"\s*:\s*\{', candidate)
+                and re.search(r'\]\s*,\s*"content"\s*:', candidate)
+                and candidate.endswith("}")
+            ):
+                return True
+            continue
+        if text[end:].strip() not in ("", "```") or not isinstance(value, dict):
+            continue
+        calls = value.get("tool_calls")
+        if (
+            set(value) == {"tool_calls", "content"}
+            and isinstance(value["content"], str)
+            and isinstance(calls, list)
+            and calls
+            and all(
+                isinstance(call, dict)
+                and isinstance(call.get("id"), str)
+                and bool(call["id"])
+                and isinstance(call.get("name"), str)
+                and bool(call["name"])
+                and isinstance(call.get("arguments"), dict)
+                for call in calls
+            )
+        ):
+            return True
+    return False
+
+
 class AgentOrchestrator:
     """Run auditor requests one at a time, never executing tools outside the gateway.
 
@@ -381,10 +425,31 @@ class AgentOrchestrator:
         self._record(EntryKind.USER, {"text": text})
         message: ProviderInput = UserPrompt(self._disclose_text(text_to_send))
         final_turn = False
+        retried_textual_call = False
         while True:
             self._record_input(message, usage.rounds, len(recollection or ""))
             turn = await self._stream_turn(message, usage)
             if turn.reason == "completed":
+                if usage.tool_calls and _textual_tool_envelope(turn.text):
+                    notice = (
+                        "The provider printed a tool-call envelope as text; it was not executed."
+                    )
+                    if final_turn:
+                        return "budget_exhausted", notice
+                    if retried_textual_call:
+                        return "provider_error", notice
+                    retried_textual_call = True
+                    self._sink(AgentNotice(notice + " Requesting one corrected response.", True))
+                    self._record(
+                        EntryKind.ERROR, {"reason": "textual_tool_call", "message": notice}
+                    )
+                    message = UserPrompt(
+                        "Your last response contained a textual tool-call JSON envelope. "
+                        "No call in that text was executed. If a tool is needed, propose it "
+                        "through the native tool-calling interface; otherwise provide the final "
+                        "answer. Do not output tool-call JSON as text."
+                    )
+                    continue
                 if final_turn:
                     if not turn.text.strip():
                         return "budget_exhausted", "tool budget exhausted; no final answer"

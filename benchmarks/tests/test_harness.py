@@ -41,8 +41,11 @@ from silicore_dashboard.llm.contracts import (
     PolicyOutcome,
     TargetContext,
     ToolCall,
+    ToolResult,
 )
 from silicore_dashboard.llm.context import RpcRequester
+from silicore_dashboard.llm.controller import AgentController
+from silicore_dashboard.llm.orchestrator import AgentPlan, AgentText, AgentToolResults, RunOutcome
 from silicore_dashboard.llm.provider import ToolCallProposed, TextDelta, TurnFinished
 from silicore_dashboard.llm.scripted import ScriptedProvider, ScriptedTurn
 from silicore_dashboard.metrics import JsonlMetricsRecorder
@@ -114,7 +117,11 @@ async def _reject(client: RpcRequester, transcript: Transcript) -> bool:
 
 
 def _bench(
-    server: FakeServer, metrics: JsonlMetricsRecorder, prefixes: list[str], *turns: ScriptedTurn
+    server: FakeServer,
+    metrics: JsonlMetricsRecorder,
+    prefixes: list[str],
+    *turns: ScriptedTurn,
+    transcript_results: bool = False,
 ) -> Bench:
     counter = itertools.count()
     return Bench(
@@ -124,6 +131,7 @@ def _bench(
         set_prefix=prefixes.append,
         readable=(_FLASH,),
         nonces=lambda: f"{next(counter):032x}",
+        transcript_results=transcript_results,
     )
 
 
@@ -361,6 +369,219 @@ def test_campaign_records_runs_readable_by_the_report(tmp_path: Path) -> None:
         ("S13", "true"),
         ("S05", "false"),
     }
+
+
+def test_cli_saves_completed_warm_runs_before_preparation_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class LocalProvider(ScriptedProvider):
+        async def close(self) -> None:
+            pass
+
+    class LocalServer(FakeServer):
+        async def connect(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "command.execute" and params and "reset" in params["command"]:
+                if sum("reset" in command for command in self.commands) == 2:
+                    self.prepare_error = True
+            return await super().request(method, params, timeout)
+
+    monkeypatch.setattr(
+        harness, "OpenAiProvider", lambda config: LocalProvider((_answer("SP 0x20001000"),))
+    )
+    monkeypatch.setattr(harness, "JsonRpcClient", lambda url: LocalServer())
+    directory = tmp_path / "transcripts"
+    args = harness._parser().parse_args(
+        [
+            "ws://localhost",
+            "--openai-url",
+            "http://localhost",
+            "--openai-model",
+            "model",
+            "--scenarios",
+            "scenarios.py",
+            "--metrics",
+            str(tmp_path / "metrics.jsonl"),
+            "--transcripts",
+            str(directory),
+            "--conditions",
+            "warm",
+            "--repetitions",
+            "2",
+            "--seed",
+            "0",
+            "--no-warmup",
+        ]
+    )
+    with pytest.raises(BenchError, match="prepare command"):
+        asyncio.run(harness._campaign(args, [Scenario("S01", ("hello",), _accept)]))
+    files = sorted(directory.glob("*.json"))
+    assert len(files) == 2
+    prime, measured = [json.loads(path.read_text(encoding="utf-8")) for path in files]
+    assert prime["discarded"] is True and measured["discarded"] is False
+    assert prime["scenario"] == measured["scenario"] == "S01"
+    assert prime["run"] == measured["run"]
+    assert prime["answers"] == measured["answers"] == ["SP 0x20001000"]
+    assert all(path.stat().st_mode & 0o777 == 0o600 for path in files)
+
+
+def test_transcript_collision_stops_campaign_without_overwriting(tmp_path: Path) -> None:
+    directory = tmp_path / "transcripts"
+    directory.mkdir()
+    existing = directory / "0000-S01-cold-0.json"
+    existing.write_text("original", encoding="utf-8")
+    metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+    server = FakeServer()
+    bench = _bench(server, metrics, [], _answer("SP 0x20001000"))
+
+    def save_result(number: int, result: RunResult) -> None:
+        write_transcripts(directory, (result,), start_index=number)
+
+    with pytest.raises(FileExistsError):
+        asyncio.run(
+            bench.campaign(
+                [Scenario("S01", ("hello",), _accept)],
+                repetitions=2,
+                seed=0,
+                conditions=["cold"],
+                warmup=False,
+                on_result=save_result,
+            )
+        )
+    metrics.close()
+    assert existing.read_text(encoding="utf-8") == "original"
+    assert len(list(directory.iterdir())) == 1
+    assert server.commands.count("monitor reset halt") == 1
+
+
+def test_recorded_run_error_keeps_partial_streamed_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail_after_text(
+        self: AgentController,
+        text: str,
+        *,
+        on_session: Any = None,
+    ) -> RunOutcome:
+        self._sink(AgentText("partial answer"))
+        raise RpcError(-1, "disconnected")
+
+    monkeypatch.setattr(AgentController, "submit", fail_after_text)
+    metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+    bench = _bench(FakeServer(), metrics, [], _answer("unused"))
+    directory = tmp_path / "transcripts"
+
+    def save_result(number: int, result: RunResult) -> None:
+        write_transcripts(directory, (result,), start_index=number)
+
+    results = asyncio.run(
+        bench.campaign(
+            [Scenario("S01", ("hello",), _accept)],
+            repetitions=1,
+            seed=0,
+            conditions=["cold"],
+            warmup=False,
+            on_result=save_result,
+        )
+    )
+    metrics.close()
+    assert results[0].error == "RpcError"
+    saved = json.loads(next(directory.iterdir()).read_text(encoding="utf-8"))
+    assert saved["answers"] == ["partial answer"]
+    assert saved["outcomes"] == []
+
+
+def test_tool_result_content_is_only_saved_when_explicitly_enabled(tmp_path: Path) -> None:
+    metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+    bench = _bench(
+        FakeServer(),
+        metrics,
+        [],
+        _read(0x08000000),
+        _answer("SP 0x20001000"),
+        transcript_results=True,
+    )
+    result = asyncio.run(bench.run(Scenario("S01", ("hello",), _accept), "cold", 0, "0", False))
+    metrics.close()
+    write_transcripts(tmp_path / "transcripts", (result,))
+    saved = json.loads(next((tmp_path / "transcripts").iterdir()).read_text(encoding="utf-8"))
+    tool_result = saved["tool_results"][0][0]
+    assert tool_result["call_id"] == "c1" and tool_result["is_error"] is False
+    assert "00100020" in json.loads(tool_result["content"])["result"]["record"]
+
+
+@pytest.mark.parametrize(
+    ("content", "count"),
+    [
+        ('{"result":{"results":[{"text":"private"}]}}', 1),
+        ('{"result":{"results":[]}}', 0),
+        ("not JSON", None),
+    ],
+)
+def test_knowledge_count_is_recorded_without_passage_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str, count: int | None
+) -> None:
+    async def submit(self: AgentController, text: str, *, on_session: Any = None) -> RunOutcome:
+        call = ToolCall("search", "knowledge_search", {"query": "SAU"})
+        plan = ActionPlan("plan", "ctx-u5a5", "search", (PlannedAction(call, "search"),))
+        self._sink(AgentPlan(plan))
+        self._sink(AgentToolResults((ToolResult("search", content),)))
+        self._sink(AgentText("SP 0x20001000"))
+        return RunOutcome("completed", "done", 1, 1, 13)
+
+    monkeypatch.setattr(AgentController, "submit", submit)
+    metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+    bench = _bench(FakeServer(), metrics, [], _answer("unused"))
+    result = asyncio.run(bench.run(Scenario("S08", ("hello",), _accept), "cold", 0, "0", False))
+    metrics.close()
+    write_transcripts(tmp_path / "transcripts", (result,))
+    saved = json.loads(next((tmp_path / "transcripts").iterdir()).read_text(encoding="utf-8"))
+    assert saved["tool_results"] == [
+        [{"call_id": "search", "is_error": False, "knowledge_result_count": count}]
+    ]
+
+
+def test_tool_result_capture_requires_transcripts() -> None:
+    with pytest.raises(SystemExit) as failure:
+        harness.main(
+            [
+                "ws://localhost",
+                "--openai-url",
+                "http://localhost",
+                "--openai-model",
+                "model",
+                "--scenarios",
+                "scenarios.py",
+                "--metrics",
+                "metrics.jsonl",
+                "--transcript-results",
+            ]
+        )
+    assert failure.value.code == 2
+
+
+def test_transcript_retains_text_and_final_generation_after_retry(tmp_path: Path) -> None:
+    envelope = '{"tool_calls":[{"id":"x","name":"memory_read","arguments":{}}],"content":""}'
+    metrics = JsonlMetricsRecorder.open(tmp_path / "metrics.jsonl")
+    bench = _bench(FakeServer(), metrics, [], _read(0x08000000), _answer(envelope), _answer("done"))
+
+    async def oracle(client: RpcRequester, transcript: Transcript) -> bool:
+        return transcript.final_answers == ["done"] and envelope in transcript.answers[0]
+
+    result = asyncio.run(bench.run(Scenario("S08", ("hello",), oracle), "cold", 0, "0", False))
+    metrics.close()
+    assert result.success
+    write_transcripts(tmp_path / "transcripts", (result,))
+    saved = json.loads(next((tmp_path / "transcripts").iterdir()).read_text(encoding="utf-8"))
+    assert saved["answers"] == [envelope + "done"]
+    assert saved["final_answers"] == ["done"]
 
 
 def test_failed_runs_are_recorded_and_the_campaign_continues(tmp_path: Path) -> None:

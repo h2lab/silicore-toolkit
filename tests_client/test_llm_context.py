@@ -104,6 +104,28 @@ def test_cpuid_is_disclosed_and_older_server_is_explicitly_unavailable() -> None
     assert older.cpuid == ContextFact(None, "target.context", "server did not report CPUID")
 
 
+def test_core_model_is_disclosed_and_older_server_is_explicitly_unavailable() -> None:
+    context = parse_target_context(
+        {**SNAPSHOT, "core_model": _fact("Cortex-M33", "architecture-probe")}
+    )
+    assert context.core_model == ContextFact("Cortex-M33", "architecture-probe")
+    assert '"core_model": {"value": "Cortex-M33"' in agent_instructions(context)
+    assert parse_target_context(SNAPSHOT).core_model == ContextFact(
+        None, "target.context", "server did not report core model"
+    )
+
+
+@pytest.mark.parametrize("order", ["little", "big"])
+def test_gdb_byte_order_is_disclosed_with_provenance(order: str) -> None:
+    context = parse_target_context({**SNAPSHOT, "gdb_byte_order": _fact(order, "gdb")})
+    assert context.gdb_byte_order == ContextFact(order, "gdb")
+    assert f'"gdb_byte_order": {{"value": "{order}"' in agent_instructions(context)
+    older = parse_target_context(SNAPSHOT)
+    assert older.gdb_byte_order == ContextFact(
+        None, "target.context", "server did not report GDB byte order"
+    )
+
+
 @pytest.mark.parametrize(
     "payload,message",
     [
@@ -118,6 +140,9 @@ def test_cpuid_is_disclosed_and_older_server_is_explicitly_unavailable() -> None
         (_mutated(("ocd", "value"), 7), "ocd.value"),
         (_mutated(("core", "unavailable_reason"), "contradiction"), "core"),
         ({**SNAPSHOT, "cpuid": {"value": "0x410FC240"}}, "cpuid"),
+        ({**SNAPSHOT, "core_model": {"value": "Cortex-M33"}}, "core_model"),
+        ({**SNAPSHOT, "gdb_byte_order": _fact("middle", "gdb")}, "GDB byte order"),
+        ({**SNAPSHOT, "gdb_byte_order": {"value": "little"}}, "gdb_byte_order"),
         (_mutated(("memory_map",), None), "memory_map must be an object"),
         (_mutated(("memory_map", "regions"), {}), "regions must be an array"),
         (_mutated(("memory_map", "regions", 0, "start"), True), "start"),

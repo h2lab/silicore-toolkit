@@ -130,10 +130,20 @@ def parse_target_context(payload: object) -> TargetContext:
             debug_transport=_fact(data.get("debug_transport"), "debug_transport"),
             ocd=_fact(data.get("ocd"), "ocd"),
             core=_fact(data.get("core"), "core"),
+            core_model=(
+                _fact(data["core_model"], "core_model")
+                if "core_model" in data
+                else ContextFact(None, "target.context", "server did not report core model")
+            ),
             cpuid=(
                 _fact(data["cpuid"], "cpuid")
                 if "cpuid" in data
                 else ContextFact(None, "target.context", "server did not report CPUID")
+            ),
+            gdb_byte_order=(
+                _fact(data["gdb_byte_order"], "gdb_byte_order")
+                if "gdb_byte_order" in data
+                else ContextFact(None, "target.context", "server did not report GDB byte order")
             ),
             memory_map=_memory_map(data.get("memory_map")),
             svd_file=_fact(data.get("svd_file"), "svd_file"),

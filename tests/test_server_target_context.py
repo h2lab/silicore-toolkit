@@ -27,7 +27,13 @@ GDB_FACTS: dict[str, Any] = {
     "svd_device": {"value": "RP2350", "source": "svd", "unavailable_reason": None},
     "revision": {"value": "r1p0", "source": "architecture-probe", "unavailable_reason": None},
     "architecture": {"value": "arm", "source": "architecture-probe", "unavailable_reason": None},
+    "gdb_byte_order": {"value": "little", "source": "gdb", "unavailable_reason": None},
     "core": {"value": "rp2350.cm0 (id 0)", "source": "debug-server", "unavailable_reason": None},
+    "core_model": {
+        "value": "Cortex-M33",
+        "source": "architecture-probe",
+        "unavailable_reason": None,
+    },
     "cpuid": {"value": "0x410FD214", "source": "architecture-probe", "unavailable_reason": None},
     "memory_map": {
         "regions": [{"start": 0, "end": 4096, "kind": "rom", "source": "gdb-server"}],
@@ -97,7 +103,16 @@ def test_rpc_returns_versioned_snapshot_from_gdb_facts() -> None:
     result = response["result"]
     assert result["schema_version"] == 1
     assert result["context_id"].startswith("ctx-")
-    for name in ("mcu", "revision", "architecture", "core", "cpuid", "svd_file"):
+    for name in (
+        "mcu",
+        "revision",
+        "architecture",
+        "gdb_byte_order",
+        "core",
+        "core_model",
+        "cpuid",
+        "svd_file",
+    ):
         assert result[name] == GDB_FACTS[name]
     assert result["memory_map"] == GDB_FACTS["memory_map"]
     assert result["debug_transport"] == {
@@ -126,7 +141,7 @@ def test_gdb_failure_still_returns_explained_snapshot(mi: ContextMiSession) -> N
         "unavailable_reason": None,
     }
     assert result["revision"]["value"] == "A2"
-    for name in ("architecture", "core", "cpuid", "svd_file"):
+    for name in ("architecture", "gdb_byte_order", "core", "core_model", "cpuid", "svd_file"):
         assert result[name]["value"] is None
         assert result[name]["unavailable_reason"]
     assert result["memory_map"]["regions"] == []
@@ -176,7 +191,9 @@ def test_context_id_changes_with_core_svd_or_memory_map() -> None:
     )
     changes = (
         {"core": {"value": "rp2350.cm1 (id 1)", "source": "debug-server"}},
+        {"core_model": {"value": "Cortex-M4", "source": "architecture-probe"}},
         {"cpuid": {"value": "0x410FC240", "source": "architecture-probe"}},
+        {"gdb_byte_order": {"value": "big", "source": "gdb", "unavailable_reason": None}},
         {"svd_file": {"value": "/srv/other.svd", "source": "svd"}},
         {"memory_map": dict(GDB_FACTS["memory_map"], regions=[])},
     )
@@ -193,6 +210,23 @@ def test_older_toolkit_reports_cpuid_unavailable() -> None:
     result = build_target_context(_config(), facts)
     assert result["cpuid"]["value"] is None
     assert result["cpuid"]["unavailable_reason"] == "GDB did not report CPUID"
+
+
+def test_older_toolkit_reports_core_model_unavailable() -> None:
+    facts = {name: value for name, value in GDB_FACTS.items() if name != "core_model"}
+    model = build_target_context(_config(), facts)["core_model"]
+    assert model["value"] is None
+    assert model["unavailable_reason"] == "GDB did not report core model"
+
+
+def test_older_toolkit_reports_gdb_byte_order_unavailable() -> None:
+    facts = {name: value for name, value in GDB_FACTS.items() if name != "gdb_byte_order"}
+    result = build_target_context(_config(), facts)
+    assert result["gdb_byte_order"] == {
+        "value": None,
+        "source": "gdb",
+        "unavailable_reason": "GDB did not report byte order",
+    }
 
 
 @pytest.mark.parametrize(

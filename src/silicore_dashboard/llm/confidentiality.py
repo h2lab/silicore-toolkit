@@ -156,6 +156,7 @@ class Redactor:
             debug_transport=fact(context.debug_transport),
             ocd=fact(context.ocd),
             core=fact(context.core),
+            core_model=fact(context.core_model),
             cpuid=fact(context.cpuid),
             svd_file=fact(context.svd_file),
             memory_map=MemoryMapContext(

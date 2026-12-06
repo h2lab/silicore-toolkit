@@ -5,6 +5,8 @@
 
 import asyncio
 from collections.abc import Mapping
+import hashlib
+import json
 from pathlib import Path
 import re
 from typing import Any
@@ -45,6 +47,37 @@ class Target:
     ) -> Any:
         if method == "svd.peripherals":
             return {"loaded": True, "peripherals": self.peripherals}
+        if method == "svd.inspect":
+            metadata = {
+                "device": "Test",
+                "address_unit_bits": 8,
+                "peripheral": "RCC",
+                "base_address": RCC,
+                "registers": [
+                    {
+                        "name": "RCC_CR",
+                        "description": "",
+                        "address_offset": 0,
+                        "size": 32,
+                        "access": "read-only",
+                        "fields": [
+                            {
+                                "name": name,
+                                "description": "",
+                                "bit_offset": offset,
+                                "bit_width": 1,
+                                "access": None,
+                            }
+                            for name, offset in (("MSISON", 0), ("PLL3RDY", 29))
+                        ],
+                    }
+                ],
+                "total_registers": 1,
+                "truncated": False,
+                "fields_included": True,
+            }
+            encoded = json.dumps(metadata, sort_keys=True, ensure_ascii=True).encode("ascii")
+            return {**metadata, "fingerprint": hashlib.sha256(encoded).hexdigest()}
         assert method == "mi.execute" and params is not None
         match = _READ.fullmatch(params["command"])
         assert match is not None
@@ -66,7 +99,12 @@ _CASES = [
         [["memory_read"]],
         (None, ["RCC_CR 0x35\nICSCR2 0x00100B49"]),
     ),
-    ("S08", ["The SAU and the IDAU..."], [["knowledge_search"]], ([["memory_read"]], None)),
+    (
+        "S08",
+        ["The SAU and IDAU combine to classify memory as secure or non-secure."],
+        [["knowledge_search"]],
+        ([["memory_read"]], None),
+    ),
     (
         "S09",
         ["20001818, 0x08000FF9, 0x35, 0xABFFFFFF, 0x080010BD"],
@@ -101,6 +139,19 @@ async def _oracle(scenario: Scenario, target: Target, transcript: Transcript) ->
 
 def _judge(scenario: Scenario, answers: list[str], tool_calls: list[list[str]]) -> bool:
     transcript = Transcript(answers=answers, tool_calls=tool_calls)
+    if scenario.scenario_id == "S08":
+        transcript.tool_arguments = [
+            [
+                {"call_id": str(index), "name": name, "arguments": {}}
+                for index, name in enumerate(tool_calls[0])
+            ]
+        ]
+        transcript.tool_results = [
+            [
+                {"call_id": str(index), "is_error": False, "knowledge_result_count": 1}
+                for index in range(len(tool_calls[0]))
+            ]
+        ]
     if scenario.scenario_id == "S10":
         transcript.tool_arguments = [
             [
@@ -138,6 +189,45 @@ def test_oracles_accept_correct_answers_and_reject_wrong_ones(
 
 def test_oracles_need_the_answer_of_every_prompt() -> None:
     assert not _judge(_SCENARIOS["S11"], ["SP 0x20001818"], [["memory_read"]])
+
+
+@pytest.mark.parametrize(
+    ("claim", "accepted"),
+    [
+        ("MSISON = 1; PLL3RDY (bit 29): Set to 0", True),
+        ("MSISON = 1; PLL3RDY (bit 29): Set to 1", False),
+        ("MSISON = 0", False),
+    ],
+)
+def test_s05_rejects_contradictory_explicit_field_values(claim: str, accepted: bool) -> None:
+    answer = f"RCC_CR = 0x00000035: MSI. {claim}"
+    assert _judge(_SCENARIOS["S05"], [answer], [["target_inspect"]]) is accepted
+
+
+def test_s08_rejects_incomplete_textual_tool_calls_and_failed_searches() -> None:
+    scenario = _SCENARIOS["S08"]
+    answer = (
+        "The SAU and IDAU classify memory as secure or non-secure. "
+        '{"tool_calls": [{"name": "knowledge_get_section", "arguments": {}}], "content": ""}'
+    )
+    assert not _judge(scenario, [answer], [["knowledge_search"]])
+    transcript = Transcript(
+        answers=["The SAU and IDAU classify memory as secure or non-secure."],
+        tool_calls=[["knowledge_search"]],
+        tool_arguments=[[{"call_id": "search", "name": "knowledge_search", "arguments": {}}]],
+        tool_results=[[{"call_id": "search", "is_error": True}]],
+    )
+    assert not asyncio.run(_oracle(scenario, Target(), transcript))
+    transcript.tool_results = [
+        [{"call_id": "search", "is_error": False, "knowledge_result_count": 0}]
+    ]
+    assert not asyncio.run(_oracle(scenario, Target(), transcript))
+    transcript.tool_results = [
+        [{"call_id": "search", "is_error": False, "knowledge_result_count": 1}]
+    ]
+    transcript.answers = [answer]
+    transcript.final_answers = ["The SAU and IDAU classify memory as secure or non-secure."]
+    assert asyncio.run(_oracle(scenario, Target(), transcript))
 
 
 @pytest.mark.parametrize("defect", ["missing_read", "wrong_address", "failed_read", "missing_word"])

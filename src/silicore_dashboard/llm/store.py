@@ -363,6 +363,14 @@ class ContextStore:
                     previous["cpuid"] = asdict(
                         ContextFact(None, "target.context", "server did not report CPUID")
                     )
+                if isinstance(previous, dict) and "core_model" not in previous:
+                    previous["core_model"] = asdict(
+                        ContextFact(None, "target.context", "server did not report core model")
+                    )
+                if isinstance(previous, dict) and "gdb_byte_order" not in previous:
+                    previous["gdb_byte_order"] = asdict(
+                        ContextFact(None, "target.context", "server did not report GDB byte order")
+                    )
                 if _encode(previous) != payload:
                     raise StoreError("target context ID already exists with different facts")
             self._connection.execute(
