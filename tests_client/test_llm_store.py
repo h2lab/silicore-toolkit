@@ -134,6 +134,44 @@ def test_legacy_context_without_cpuid_can_be_reselected(tmp_path: Path) -> None:
             )
 
 
+def test_legacy_context_without_byte_order_can_be_reselected(tmp_path: Path) -> None:
+    """Old snapshots remain usable, without allowing byte order to change under the same ID."""
+    path = tmp_path / "history.db"
+    with ContextStore(path) as store:
+        store.create_session("a", "scripted", _context())
+    with closing(sqlite3.connect(path)) as connection, connection:
+        (payload,) = connection.execute("SELECT payload FROM contexts").fetchone()
+        document = json.loads(payload)
+        del document["gdb_byte_order"]
+        connection.execute("UPDATE contexts SET payload = ?", (json.dumps(document),))
+    with ContextStore(path) as store:
+        old_context = store.get_context("a")
+        store.save_context("a", old_context)
+        with pytest.raises(StoreError, match="different facts"):
+            store.save_context(
+                "a", replace(old_context, gdb_byte_order=ContextFact("little", "gdb"))
+            )
+
+
+def test_legacy_context_without_core_model_can_be_reselected(tmp_path: Path) -> None:
+    path = tmp_path / "history.db"
+    with ContextStore(path) as store:
+        store.create_session("a", "scripted", _context())
+    with closing(sqlite3.connect(path)) as connection, connection:
+        (payload,) = connection.execute("SELECT payload FROM contexts").fetchone()
+        document = json.loads(payload)
+        del document["core_model"]
+        connection.execute("UPDATE contexts SET payload = ?", (json.dumps(document),))
+    with ContextStore(path) as store:
+        old_context = store.get_context("a")
+        store.save_context("a", old_context)
+        with pytest.raises(StoreError, match="different facts"):
+            store.save_context(
+                "a",
+                replace(old_context, core_model=ContextFact("Cortex-M33", "architecture-probe")),
+            )
+
+
 def test_sessions_and_snapshots_are_isolated_and_deletion_cascades(tmp_path: Path) -> None:
     """Deleting one audit leaves no orphan rows and does not touch another audit."""
     path = tmp_path / "history.db"

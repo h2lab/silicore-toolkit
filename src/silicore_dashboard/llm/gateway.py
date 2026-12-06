@@ -292,7 +292,6 @@ class _Trace:
                         result = _failure(call_id, f"code disassembly failed: {error}")
                         span.set(result_bytes=len(result.content), truncated=False, is_error=True)
                         return result
-                    words = None
             register_values_hex = (
                 {
                     name: f"{'-' if value < 0 else ''}0x{abs(value):08x}"
@@ -1058,7 +1057,9 @@ class ToolGateway:
                                 metadata = candidate
                                 break
                         try:
-                            response = validate_read_response(response, call.tool_call(), metadata)
+                            response = validate_read_response(
+                                response, call.tool_call(), metadata, context.gdb_byte_order
+                            )
                         except ValueError as error:
                             results.append(
                                 _failure(call.call_id, f"SVD register read failed: {error}")

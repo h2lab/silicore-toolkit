@@ -189,6 +189,25 @@ def test_cpuid_is_masked_in_disclosed_context() -> None:
     assert masked.cpuid.value == "[REDACTED:custom-1]"
 
 
+def test_core_model_is_masked_in_disclosed_context() -> None:
+    fact = ContextFact("known", "configuration")
+    context = TargetContext(
+        "ctx-1",
+        fact,
+        fact,
+        fact,
+        fact,
+        fact,
+        fact,
+        MemoryMapContext((), "gdb"),
+        fact,
+        core_model=ContextFact("Cortex-M33", "architecture-probe"),
+    )
+    masked, count = Redactor.with_patterns(["Cortex-M33"], defaults=False).context(context)
+    assert count == 1
+    assert masked.core_model.value == "[REDACTED:custom-1]"
+
+
 def test_custom_patterns_extend_or_replace_defaults() -> None:
     redactor = Redactor.with_patterns([r"SN-\d{6}", "board-[a-z]+"])
     assert [rule.name for rule in redactor.rules][-2:] == ["custom-1", "custom-2"]

@@ -52,6 +52,7 @@ from silicore_dashboard.llm.openai_compat import OpenAiConfig, OpenAiProvider
 from silicore_dashboard.llm.orchestrator import (
     AgentBudget,
     AgentEvent,
+    AgentGeneration,
     AgentPlan,
     AgentText,
     AgentToolResults,
@@ -233,8 +234,10 @@ class BenchApprover:
 class Transcript:
     """What one run produced, given to steps and oracles; never written to metrics.
 
-    ``answers`` and ``tool_calls`` have one entry per auditor prompt: its
-    streamed text and the names of the tools the model proposed for it.
+    ``answers`` and ``tool_calls`` have one entry per attempted auditor prompt:
+    its streamed text and the names of the tools the model proposed for it.
+    ``final_answers`` holds the last completed model generation per prompt.
+    A prompt that raises may have no corresponding entry in ``outcomes``.
     """
 
     answers: list[str] = field(default_factory=list)
@@ -244,6 +247,7 @@ class Transcript:
     outcomes: list[RunOutcome] = field(default_factory=list)
     sessions: list[str] = field(default_factory=list)
     decisions: list[ApprovalDecision] = field(default_factory=list)
+    final_answers: list[str] = field(default_factory=list)
 
 
 type Step = str | Callable[[AgentController, Transcript], Awaitable[None]]
@@ -349,6 +353,7 @@ class Bench:
         budget: AgentBudget | None = None,
         nonces: Callable[[], str] = lambda: uuid4().hex,
         progress: Callable[[str], None] = lambda line: None,
+        transcript_results: bool = False,
     ) -> None:
         """Bind the campaign resources.
 
@@ -378,6 +383,8 @@ class Bench:
             Source of fixed-length unique run identifiers.
         progress : Callable[[str], None]
             Receives one line per finished run.
+        transcript_results : bool
+            Include local, unmasked tool result content in transcripts.
         """
         self._client = client
         self._provider = _SharedProvider(provider)
@@ -391,6 +398,7 @@ class Bench:
         self._budget = budget or AgentBudget()
         self._nonces = nonces
         self._progress = progress
+        self._transcript_results = transcript_results
         self._audit = AuditContextManager()
         self._configured: str | None = None
 
@@ -402,8 +410,12 @@ class Bench:
         seed: int,
         conditions: Sequence[str] = CONDITIONS,
         warmup: bool = True,
+        on_result: Callable[[int, RunResult], None] | None = None,
     ) -> list[RunResult]:
         """Run every scenario ``repetitions`` times per condition, in shuffled order.
+
+        ``on_result``, when provided, receives each completed run and its
+        zero-based position before the next run starts, including discarded runs.
 
         Raises
         ------
@@ -434,16 +446,22 @@ class Bench:
             warmup=warmup,
         )
         results: list[RunResult] = []
+
+        def append(result: RunResult) -> None:
+            if on_result is not None:
+                on_result(len(results), result)
+            results.append(result)
+
         if warmup:
             first, _, _ = order[0]
-            results.append(await self.run(by_id[first], "cold", -1, self._nonces(), True))
+            append(await self.run(by_id[first], "cold", -1, self._nonces(), True))
         for position, (scenario_id, condition, index) in enumerate(order, 1):
             scenario = by_id[scenario_id]
             nonce = self._nonces()
             if condition == "warm":
-                results.append(await self.run(scenario, condition, index, nonce, True))
+                append(await self.run(scenario, condition, index, nonce, True))
             result = await self.run(scenario, condition, index, nonce, False)
-            results.append(result)
+            append(result)
             status = "ok" if result.success else f"failed ({result.error or 'oracle'})"
             self._progress(
                 f"[{position}/{len(order)}] {scenario_id} {condition} #{index}: {status}"
@@ -467,13 +485,20 @@ class Bench:
         approver = BenchApprover(self._readable + scenario.readable, self._metrics)
         transcript.decisions = approver.decisions
         texts: list[str] = []
+        generation_text: list[str] = []
+        last_generation: str | None = None
         tools: list[str] = []
         arguments: list[JsonObject] = []
         results: list[JsonObject] = []
 
         def sink(event: AgentEvent) -> None:
+            nonlocal last_generation
             if isinstance(event, AgentText):
                 texts.append(event.text)
+                generation_text.append(event.text)
+            elif isinstance(event, AgentGeneration):
+                last_generation = "".join(generation_text)
+                generation_text.clear()
             elif isinstance(event, AgentPlan):
                 tools.extend(step.call.name for step in event.plan.steps)
                 arguments.extend(
@@ -485,10 +510,29 @@ class Bench:
                     for step in event.plan.steps
                 )
             elif isinstance(event, AgentToolResults):
-                results.extend(
-                    {"call_id": result.call_id, "is_error": result.is_error}
-                    for result in event.results
-                )
+                for result in event.results:
+                    item: JsonObject = {"call_id": result.call_id, "is_error": result.is_error}
+                    if (
+                        any(
+                            call["call_id"] == result.call_id and call["name"] == "knowledge_search"
+                            for call in arguments
+                        )
+                        and not result.is_error
+                    ):
+                        try:
+                            document = json.loads(result.content)
+                        except json.JSONDecodeError:
+                            document = None
+                        observation = document.get("result") if isinstance(document, dict) else None
+                        matches = (
+                            observation.get("results") if isinstance(observation, dict) else None
+                        )
+                        item["knowledge_result_count"] = (
+                            len(matches) if isinstance(matches, list) else None
+                        )
+                    if self._transcript_results:
+                        item["content"] = result.content
+                    results.append(item)
 
         def opened(session: OpenedSession) -> None:
             transcript.sessions.append(session.session_id)
@@ -520,15 +564,22 @@ class Bench:
                 for step in scenario.steps:
                     if isinstance(step, str):
                         texts.clear()
+                        generation_text.clear()
+                        last_generation = None
                         tools.clear()
                         arguments.clear()
                         results.clear()
-                        outcome = await controller.submit(step, on_session=opened)
+                        try:
+                            outcome = await controller.submit(step, on_session=opened)
+                        finally:
+                            transcript.answers.append("".join(texts))
+                            transcript.final_answers.append(
+                                last_generation if last_generation is not None else "".join(texts)
+                            )
+                            transcript.tool_calls.append(list(tools))
+                            transcript.tool_arguments.append(list(arguments))
+                            transcript.tool_results.append(list(results))
                         transcript.outcomes.append(outcome)
-                        transcript.answers.append("".join(texts))
-                        transcript.tool_calls.append(list(tools))
-                        transcript.tool_arguments.append(list(arguments))
-                        transcript.tool_results.append(list(results))
                     else:
                         await step(controller, transcript)
                 completed = all(outcome.reason == "completed" for outcome in transcript.outcomes)
@@ -603,10 +654,16 @@ def load_scenarios(paths: Sequence[Path]) -> list[Scenario]:
     return scenarios
 
 
-def write_transcripts(directory: Path, results: Sequence[RunResult]) -> None:
-    """Write the answers and approval decisions of every run, readable by the owner only."""
+def write_transcripts(
+    directory: Path, results: Sequence[RunResult], *, start_index: int = 0
+) -> None:
+    """Write run transcripts without overwriting existing files.
+
+    Files are created with owner-only permissions; ``start_index`` preserves
+    campaign ordering when runs are saved incrementally.
+    """
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for number, result in enumerate(results):
+    for number, result in enumerate(results, start_index):
         name = f"{number:04d}-{result.scenario}-{result.condition}-{result.run}.json"
         document: dict[str, Any] = {
             "scenario": result.scenario,
@@ -617,6 +674,7 @@ def write_transcripts(directory: Path, results: Sequence[RunResult]) -> None:
             "error": result.error,
             "sessions": result.transcript.sessions,
             "answers": result.transcript.answers,
+            "final_answers": result.transcript.final_answers,
             "tool_calls": result.transcript.tool_calls,
             "tool_arguments": result.transcript.tool_arguments,
             "tool_results": result.transcript.tool_results,
@@ -627,7 +685,7 @@ def write_transcripts(directory: Path, results: Sequence[RunResult]) -> None:
             ],
         }
         path = directory / name
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(document, stream, indent=2)
 
@@ -664,6 +722,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--metrics", type=Path, required=True, metavar="FILE")
     parser.add_argument("--transcripts", type=Path, metavar="DIR")
+    parser.add_argument(
+        "--transcript-results",
+        action="store_true",
+        help="Include unmasked tool result content in local transcripts (requires --transcripts)",
+    )
     parser.add_argument("--repetitions", type=int, default=10)
     parser.add_argument("--seed", type=int, help="Shuffle seed (default: random, recorded)")
     parser.add_argument("--conditions", default="cold,warm", help="Comma-separated conditions")
@@ -741,6 +804,7 @@ async def _campaign(arguments: argparse.Namespace, scenarios: list[Scenario]) ->
             setup=DEFAULT_SETUP if arguments.setup is None else arguments.setup,
             prepare=DEFAULT_PREPARE if arguments.prepare is None else arguments.prepare,
             progress=print,
+            transcript_results=arguments.transcript_results,
         )
         metrics.record(
             "bench.config",
@@ -753,22 +817,25 @@ async def _campaign(arguments: argparse.Namespace, scenarios: list[Scenario]) ->
         )
         print(f"seed {seed}")
         started = time.monotonic()
+        transcripts = None if arguments.transcripts is None else arguments.transcripts.expanduser()
+
+        def save_result(number: int, result: RunResult) -> None:
+            if transcripts is not None:
+                write_transcripts(transcripts, (result,), start_index=number)
+
         results = await bench.campaign(
             scenarios,
             repetitions=arguments.repetitions,
             seed=seed,
             conditions=[c.strip() for c in arguments.conditions.split(",") if c.strip()],
             warmup=not arguments.no_warmup,
+            on_result=save_result if transcripts is not None else None,
         )
         print(f"campaign finished in {time.monotonic() - started:.0f} s")
     finally:
-        try:
-            if arguments.transcripts is not None and results:
-                write_transcripts(arguments.transcripts.expanduser(), results)
-        finally:
-            await client.close()
-            await provider.close()
-            metrics.close()
+        await client.close()
+        await provider.close()
+        metrics.close()
     measured = [result for result in results if not result.discarded]
     return 0 if all(result.success for result in measured) else 3
 
@@ -783,6 +850,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     if arguments.repetitions < 1:
         parser.error("--repetitions must be positive")
+    if arguments.transcript_results and arguments.transcripts is None:
+        parser.error("--transcript-results requires --transcripts")
     try:
         scenarios = load_scenarios(arguments.scenarios)
         if arguments.only:

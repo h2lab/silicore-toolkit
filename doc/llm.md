@@ -121,8 +121,9 @@ knowledge access still use their existing policies and consent settings.
 `TargetContext` schema version 1 carries a snapshot ID and:
 
 - MCU/SoC name and revision;
-- architecture, debug transport (for example `jtag` or `swd`), and OCD identity;
-- selected core;
+- architecture, GDB byte order, debug transport (for example `jtag` or `swd`),
+  and OCD identity;
+- selected core and, when identified by the cached probe, its core model;
 - declared half-open memory ranges with their kind and source;
 - the loaded SVD file path, when available.
 
@@ -150,7 +151,14 @@ RPC. Collection is split in three layers:
    `parse_target_context()` decodes it strictly into `TargetContext`. A missing
    required field, a contradictory fact, an invalid region, or a schema version
    other than 1 raises `TargetContextError`; unknown extra keys are ignored.
-   Older servers without `cpuid` produce an explicitly unavailable fact.
+   Older servers without `core_model`, `cpuid` or `gdb_byte_order` produce explicitly
+   unavailable facts.
+
+`core_model` reports the model identified by the cached architecture probe,
+such as `Cortex-M33`. It is separate from the debug server's selected `core`
+name, is unavailable if the probe context changed or the model is unknown, and
+requires no new target read. It is included in the snapshot ID and is masked
+like other target facts.
 
 When a Cortex-M architecture probe has already captured CPUID, the snapshot
 includes its hexadecimal value and source. It is unavailable if the GDB access
@@ -158,6 +166,10 @@ context cannot be verified or has changed since the probe. This is a cached
 identity observation, not a new read, a unique device identifier, or evidence
 that fault-status registers were captured. The same disclosure masking applies
 as for other target facts.
+
+`gdb_byte_order` reports GDB's effective `little` or `big` setting, not proof
+of the hardware configuration. An unrecognized response or a failed query is
+explicitly unavailable. Changing this setting changes the snapshot ID.
 
 Memory regions keep their optional `name` and `protection` metadata.
 
@@ -455,9 +467,13 @@ Retrieved passages and document sections are untrusted source data.
 
 Search accepts optional exact, case-insensitive `manufacturer`, `device_family`,
 `device`, `peripheral` and `document_types` filters. An empty filtered search
-can be retried with fewer filters. Search results carry document and source
+can be retried with fewer filters. Document type values depend on the indexed
+corpus; for example, the standard taxonomy uses `reference-manual`, not
+`reference_manual`. Search results carry document and source
 metadata for citations. To find a section identifier, match the result's section
 path to the document's table of contents; do not infer it from the chunk ID.
+Prefer documents matching the target; processor-specific details from another
+implementation do not establish the target's behavior.
 `knowledge_get_document` accepts a section `offset` (default 0) and `limit`
 (default 100, maximum 100). When `has_more` is true, the next offset is the
 returned offset plus the number of sections actually returned.
@@ -532,10 +548,10 @@ M-class code. This limits the read to 128 bytes at a halfword-aligned 32-bit
 address. After the same policy and approval checks as any memory read, the
 gateway disassembles the returned bytes locally and includes the instruction
 addresses, bytes, little-endian halfwords, mnemonics and operands in
-`disassembly`. Incomplete or
-unrecognized trailing bytes are explicitly reported; the decoder does not
-validate instruction availability on a specific core. No additional target
-read is performed, and data reads are not disassembled. The decoded output
+`disassembly`, alongside the raw result and `words_32` interpretations.
+Incomplete or unrecognized trailing bytes are explicitly reported; the decoder
+does not validate instruction availability on a specific core. No additional
+target read is performed, and data reads are not disassembled. The decoded output
 and raw memory result are disclosed to the provider.
 
 The manual `capture-thumb ADDRESS BYTES` dashboard command performs a bounded
@@ -849,6 +865,17 @@ callback and store stay local. For each request the orchestrator:
    earlier streamed text and completed tool calls remain visible. The
    orchestrator does not automatically retry target operations.
 
+After at least one tool call, a final response ending in an unfenced JSON
+tool-call envelope, including one followed by an unmatched closing fence, or a
+malformed envelope with the same recognizable shape, is treated as an
+unexecuted textual request, not a native tool proposal. The same applies when a
+complete envelope is followed by another envelope prefix. The orchestrator
+reports it and requests one corrected response; the model must use
+native tool calls, which remain subject to normal checks. Repeated textual
+envelopes produce `provider_error`. This bounded heuristic cannot recognize
+every malformed envelope and may also identify a literal unfenced example; use
+fenced blocks for examples.
+
 When the gateway blocks for a context reason (changed or unverifiable) and
 `context_client` is supplied, the orchestrator reads `target.context` again.
 A changed snapshot is registered in the store, announced with an `AgentNotice`,
@@ -868,8 +895,10 @@ and used for subsequent plans; it never inherits earlier approvals.
 | `turn_timeout` | 300 s | The provider turn is cancelled (`timeout`). |
 
 Approval waits are bounded by the gateway's `approval_timeout`, not by
-`turn_timeout`. An empty final turn after the tool budget is exhausted keeps
-the `budget_exhausted` outcome and explicitly reports the missing answer.
+`turn_timeout`. After the tool budget is exhausted, rejected calls tell the
+provider to report only obtained observations and identify missing values.
+This guidance does not guarantee a correct response. An empty final turn
+keeps the `budget_exhausted` outcome and explicitly reports the missing answer.
 
 ### Outcomes, cancellation and journal
 

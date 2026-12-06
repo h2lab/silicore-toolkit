@@ -5,6 +5,7 @@
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import asdict, replace
 import hashlib
 import json
 from typing import Any
@@ -17,7 +18,7 @@ from silicore_dashboard.llm.approval import (
     ApprovalResponse,
     create_approval_request,
 )
-from silicore_dashboard.llm.contracts import ToolCall
+from silicore_dashboard.llm.contracts import ContextFact, ToolCall
 from silicore_dashboard.llm.contracts import PolicyOutcome
 from silicore_dashboard.llm.confidentiality import Redactor
 from silicore_dashboard.llm.composites.peripheral import validate_read_response
@@ -101,6 +102,63 @@ class _SvdRequester(RecordingRequester):
                 "fields": [{"name": "MODE", "little_endian": 2, "big_endian": 8}],
             }
         return await super().request(method, params, timeout)
+
+
+@pytest.mark.parametrize(
+    ("order", "value", "set_fields", "clear_fields"),
+    [
+        ("little", "0x78563412", ["LOW"], ["HIGH"]),
+        ("big", "0x12345678", ["HIGH"], ["LOW"]),
+    ],
+)
+def test_peripheral_groups_values_using_live_gdb_order(
+    order: str, value: str, set_fields: list[str], clear_fields: list[str]
+) -> None:
+    async def exercise() -> None:
+        metadata = _svd_metadata()
+        metadata["registers"][0]["fields"] = [
+            {"name": "LOW", "description": "", "bit_offset": 1, "bit_width": 1, "access": None},
+            {"name": "HIGH", "description": "", "bit_offset": 3, "bit_width": 1, "access": None},
+        ]
+        encoded = json.dumps(
+            {key: item for key, item in metadata.items() if key != "fingerprint"},
+            sort_keys=True,
+            ensure_ascii=True,
+        ).encode("ascii")
+        metadata["fingerprint"] = hashlib.sha256(encoded).hexdigest()
+        context = replace(_context(), gdb_byte_order=ContextFact(order, "gdb"))
+
+        class Requester(_SvdRequester):
+            async def request(
+                self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+            ) -> Any:
+                if method == "target.context":
+                    return json.loads(json.dumps(asdict(context)))
+                response = await super().request(method, params, timeout)
+                if method == "svd.read_register":
+                    response["fields"] = [
+                        {"name": "LOW", "little_endian": 1, "big_endian": 0},
+                        {"name": "HIGH", "little_endian": 0, "big_endian": 1},
+                    ]
+                return response
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        (result,) = await ToolGateway(
+            Requester(metadata), ProtectionPolicy(), approver=approve
+        ).execute(_plan(_peripheral(registers=["CR"], include_values=True)), context)
+        read = json.loads(result.content)["result"]["operations"][1]["observation"]["result"]
+        assert read["gdb_interpretation"] == {
+            "byte_order": order,
+            "source": "gdb",
+            "value_hex": value,
+            "single_bit_fields": {"set": set_fields, "clear": clear_fields},
+        }
+        assert read["little_endian_hex"] == "0x78563412"
+        assert read["big_endian_hex"] == "0x12345678"
+
+    asyncio.run(exercise())
 
 
 def test_peripheral_schema_requires_explicit_registers_for_values() -> None:
@@ -302,7 +360,10 @@ def test_svd_single_bit_summary_uses_both_byte_orders_without_interpreting_field
     call = ToolCall(
         "read", "svd_read_register", {"address": 0x48000004, "length": 4, "register": "CR"}
     )
-    result = validate_read_response(response, call, metadata)
+    result = validate_read_response(
+        response, call, metadata, ContextFact(None, "gdb", "unrecognized output")
+    )
+    assert result["gdb_interpretation"] == {"unavailable_reason": "unrecognized output"}
     assert result["single_bit_fields"] == {
         "little_endian": {"set": ["ENABLE"], "clear": ["READY"]},
         "big_endian": {"set": ["READY"], "clear": ["ENABLE"]},

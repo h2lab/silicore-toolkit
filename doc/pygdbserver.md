@@ -644,7 +644,9 @@ the server configuration.
   "mcu":{"value":"Raspberry Pi RP2350","source":"toolkit-discovery","unavailable_reason":null},
   "revision":{"value":null,"source":"architecture-probe","unavailable_reason":"target not identified yet; run 'lscpu'"},
   "architecture":{"value":"armv8-m.main","source":"gdb","unavailable_reason":null},
+  "core_model":{"value":null,"source":"architecture-probe","unavailable_reason":"target has not been probed"},
   "cpuid":{"value":null,"source":"architecture-probe","unavailable_reason":"target has not been probed"},
+  "gdb_byte_order":{"value":"little","source":"gdb","unavailable_reason":null},
   "debug_transport":{"value":"SWD","source":"configuration","unavailable_reason":null},
   "ocd":{"value":"openocd (openocd)","source":"configuration","unavailable_reason":null},
   "core":{"value":"rp2350.cm0 (id 0)","source":"debug-server","unavailable_reason":null},
@@ -661,7 +663,9 @@ Every fact has a `source`; an unknown fact has a `null` value and an
 | `mcu` | Hardware-confirmed `memmap discover` fingerprint, then `target.mcu`, then the loaded SVD device name. |
 | `revision` | Cached architecture probe (`unknown` is not reported), then `target.revision`. |
 | `architecture` | Cached architecture probe, then the GDB inferior architecture. |
+| `core_model` | Model identified by the cached architecture probe, only when its GDB access context is unchanged; otherwise unavailable. No additional target read is performed. |
 | `cpuid` | Cortex-M CPUID from the cached architecture probe, only when its GDB access context is unchanged; otherwise unavailable. No additional target read is performed. |
+| `gdb_byte_order` | Effective GDB `little` or `big` setting, queried without a target read. It is not proof of the hardware configuration; unavailable if GDB cannot report it. |
 | `debug_transport` | `target.debug-transport`, then an explicit J-Link `-if` or OpenOCD `transport select` argument. pyOCD transports are not inferred. |
 | `ocd` | `ocd-identifier` (or inferred backend) and executable name. |
 | `core` | Selected core from the debug server, then the probed core name. |

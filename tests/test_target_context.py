@@ -52,6 +52,8 @@ def test_empty_session_explains_every_missing_fact() -> None:
         assert context[name]["value"] is None
         assert context[name]["unavailable_reason"]
     assert "lscpu" in context["revision"]["unavailable_reason"]
+    assert context["core_model"]["value"] is None
+    assert context["core_model"]["unavailable_reason"]
     assert context["memory_map"]["regions"] == []
     assert "memmap discover" in context["memory_map"]["unavailable_reason"]
     json.dumps(context)
@@ -141,6 +143,52 @@ def test_failed_probe_reason_is_preserved() -> None:
     assert "no inferior" in context["architecture"]["unavailable_reason"]
 
 
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("The target endianness is set automatically (currently little endian).\n", "little"),
+        ("The target endianness is set automatically (currently big endian).\n", "big"),
+        ("The target is set to little endian.\n", "little"),
+        ("The target is set to big endian.\n", "big"),
+    ],
+)
+def test_gdb_byte_order_is_reported_without_target_reads(
+    output: str, expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def execute(command: str, *, to_string: bool) -> str:
+        assert command == "show endian" and to_string
+        return output
+
+    monkeypatch.setattr(gdb, "execute", execute, raising=False)
+    context = collect_target_context(NoProbeSession(), _core, lambda: "arm")
+    assert context["gdb_byte_order"] == {
+        "value": expected,
+        "source": "gdb",
+        "unavailable_reason": None,
+    }
+
+
+@pytest.mark.parametrize("output", ["unknown", "currently little endian but big endian", ""])
+def test_unrecognized_gdb_byte_order_is_unavailable(
+    output: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gdb, "execute", lambda command, to_string: output, raising=False)
+    fact = collect_target_context(NoProbeSession(), _core, lambda: "arm")["gdb_byte_order"]
+    assert fact["value"] is None
+    assert "unrecognized" in fact["unavailable_reason"]
+
+
+def test_gdb_byte_order_error_is_unavailable() -> None:
+    def unavailable() -> str:
+        raise gdb.error("no target")
+
+    fact = collect_target_context(NoProbeSession(), _core, lambda: "arm", unavailable)[
+        "gdb_byte_order"
+    ]
+    assert fact["value"] is None
+    assert "no target" in fact["unavailable_reason"]
+
+
 def test_cpuid_is_reused_only_for_the_probe_access_context(monkeypatch: pytest.MonkeyPatch) -> None:
     """Expose the cached value without target reads, and reject a changed GDB context."""
     access = {"inferior": 1, "thread": 1}
@@ -161,19 +209,58 @@ def test_cpuid_is_reused_only_for_the_probe_access_context(monkeypatch: pytest.M
         "source": "architecture-probe",
         "unavailable_reason": None,
     }
+    assert context["core_model"] == {
+        "value": "Cortex-M4",
+        "source": "architecture-probe",
+        "unavailable_reason": None,
+    }
 
     access["thread"] = 2
     changed = collect_target_context(session, _core, lambda: "unused")
     assert changed["cpuid"]["value"] is None
     assert "changed" in changed["cpuid"]["unavailable_reason"]
+    assert changed["core_model"]["value"] is None
+    assert "changed" in changed["core_model"]["unavailable_reason"]
 
     access["thread"] = 1
     assert collect_target_context(session, _core, lambda: "unused")["cpuid"]["value"] is None
+    assert collect_target_context(session, _core, lambda: "unused")["core_model"]["value"] is None
 
     session.invalidate()
     invalidated = collect_target_context(session, _core, lambda: "arm")
     assert invalidated["cpuid"]["value"] is None
     assert "invalidated" in invalidated["cpuid"]["unavailable_reason"]
+    assert invalidated["core_model"]["value"] is None
+
+
+def test_unknown_probe_core_is_explicitly_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
+    inferior = object()
+    monkeypatch.setattr("pyGdbToolkit.session.gdb_memory_context", lambda: {"inferior": 1})
+    monkeypatch.setattr(gdb, "selected_inferior", lambda: inferior)
+    session = ToolkitSession()
+    session._memory = TargetMemoryReader(inferior)  # type: ignore[arg-type]
+    session._architecture_registry = SimpleNamespace(  # type: ignore[assignment]
+        probe=lambda reader: ProbeResult.detected(decode_cpuid(0x410F0000))
+    )
+    session.probe()
+    model = collect_target_context(session, _core, lambda: "unused")["core_model"]
+    assert model["value"] is None
+    assert "not identified" in model["unavailable_reason"]
+
+
+def test_core_model_is_not_specific_to_arm(monkeypatch: pytest.MonkeyPatch) -> None:
+    inferior = object()
+    monkeypatch.setattr("pyGdbToolkit.session.gdb_memory_context", lambda: {"inferior": 1})
+    monkeypatch.setattr(gdb, "selected_inferior", lambda: inferior)
+    session = ToolkitSession()
+    session._memory = TargetMemoryReader(inferior)  # type: ignore[arg-type]
+    target = TargetDescription(Architecture.RISCV, "RISC-V", "RV32IM", "r1")
+    session._architecture_registry = SimpleNamespace(  # type: ignore[assignment]
+        probe=lambda reader: ProbeResult.detected(target)
+    )
+    session.probe()
+    model = collect_target_context(session, _core, lambda: "unused")["core_model"]
+    assert model == {"value": "RV32IM", "source": "architecture-probe", "unavailable_reason": None}
 
 
 def test_cpuid_is_unavailable_if_context_changes_during_probe(

@@ -12,6 +12,7 @@ import pytest
 import cortex_m_skills
 from harness import Oracle, OracleError, Transcript
 from silicore_dashboard.llm.contracts import JsonObject
+from tests.test_scenarios import Target as ScenarioTarget
 
 
 class Target:
@@ -21,6 +22,8 @@ class Target:
     async def request(
         self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
     ) -> Any:
+        if method == "svd.inspect":
+            return await ScenarioTarget().request(method, params, timeout)
         assert method == "mi.execute" and params is not None
         command = params["command"]
         if command == "-data-read-memory-bytes 0x8000ffc 2":

@@ -229,6 +229,171 @@ def test_text_turn_streams_to_sink_and_journal(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+def test_textual_tool_envelope_is_retried_without_executing_it() -> None:
+    async def exercise() -> None:
+        envelope = (
+            'Searching.\n{"tool_calls":[{"id":"fake","name":"target_select_core",'
+            '"arguments":{"core":1}}],"content":""}'
+        )
+        session = FakeSession(
+            _tools(_status()),
+            _answer(envelope),
+            _tools(_status("s2")),
+            _answer("The target is stopped."),
+        )
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "completed"
+        assert harness.client.calls.count("target.status") == 2
+        assert "target.select_core" not in harness.client.calls
+        assert isinstance(session.inputs[2], UserPrompt)
+        assert any("not executed" in event.message for event in harness.of(AgentNotice))
+
+    asyncio.run(exercise())
+
+
+def test_malformed_textual_tool_envelope_is_retried_without_execution() -> None:
+    async def exercise() -> None:
+        envelope = (
+            '{\n  "tool_calls": [\n    {\n      "name": "memory_read",\n'
+            '      "arguments": {"address": 0, "length": 4},\n'
+            '      "id": "missing-quote\n    }\n  ],\n  "content": "Reading."\n}'
+        )
+        session = FakeSession(_tools(_status()), _answer(envelope), _answer("No read was made."))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "completed"
+        assert "mi.execute" not in harness.client.calls
+        assert isinstance(session.inputs[2], UserPrompt)
+        assert any("not executed" in event.message for event in harness.of(AgentNotice))
+
+    asyncio.run(exercise())
+
+
+def test_textual_tool_envelope_followed_by_partial_envelope_is_retried() -> None:
+    async def exercise() -> None:
+        envelope = (
+            '{"tool_calls":[{"id":"x","name":"memory_read","arguments":{}}],"content":""}'
+            '{\n  "tool_calls": [\n    {\n      "name">'
+        )
+        session = FakeSession(_tools(_status()), _answer(envelope), _answer("No read was made."))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "completed"
+        assert "mi.execute" not in harness.client.calls
+        assert len(session.inputs) == 3
+        assert isinstance(session.inputs[2], UserPrompt)
+
+    asyncio.run(exercise())
+
+
+def test_textual_tool_envelope_with_misspelled_name_is_retried() -> None:
+    async def exercise() -> None:
+        envelope = (
+            '{"tool_calls":[{"id":"x","name=":"memory_read",'
+            '"arguments":{"address":0,"length":4}}],"content":""}'
+        )
+        session = FakeSession(_tools(_status()), _answer(envelope), _answer("No read was made."))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "completed"
+        assert "mi.execute" not in harness.client.calls
+        assert len(session.inputs) == 3
+        assert isinstance(session.inputs[2], UserPrompt)
+
+    asyncio.run(exercise())
+
+
+def test_textual_tool_envelope_with_unmatched_closing_fence_is_retried() -> None:
+    async def exercise() -> None:
+        envelope = (
+            '{"tool_calls":[{"id":"x","name":"memory_read","arguments":{}}],' '"content":""}\n```'
+        )
+        session = FakeSession(_tools(_status()), _answer(envelope), _answer("No read was made."))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "completed"
+        assert "mi.execute" not in harness.client.calls
+        assert isinstance(session.inputs[2], UserPrompt)
+
+    asyncio.run(exercise())
+
+
+def test_repeated_textual_tool_envelope_is_an_explicit_failure() -> None:
+    async def exercise() -> None:
+        envelope = '{"tool_calls":[{"id":"x","name":"target_status","arguments":{}}],"content":""}'
+        session = FakeSession(_tools(_status()), _answer(envelope), _answer(envelope))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "provider_error"
+        assert "not executed" in outcome.message
+        assert harness.client.calls.count("target.status") == 1
+        assert len(session.inputs) == 3
+
+    asyncio.run(exercise())
+
+
+def test_repeated_malformed_tool_envelope_is_an_explicit_failure() -> None:
+    async def exercise() -> None:
+        envelope = (
+            '{"tool_calls":[{"name":"target_status","arguments":{},'
+            '"id":"unfinished\n}],"content":""}'
+        )
+        session = FakeSession(_tools(_status()), _answer(envelope), _answer(envelope))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "provider_error"
+        assert harness.client.calls.count("target.status") == 1
+        assert len(session.inputs) == 3
+
+    asyncio.run(exercise())
+
+
+def test_native_proposal_after_retry_still_requires_approval() -> None:
+    async def exercise() -> None:
+        envelope = '{"tool_calls":[{"id":"x","name":"memory_read","arguments":{}}],"content":""}'
+        session = FakeSession(
+            _tools(_status()), _answer(envelope), _tools(_read()), _answer("Read denied.")
+        )
+        harness = Harness(session, approve=False)
+        outcome = await harness.agent.submit("Inspect the target")
+        assert outcome.reason == "completed"
+        assert len(harness.requests) == 1
+        assert "mi.execute" not in harness.client.calls
+        assert _errors(session.inputs[3])[0]["executed"] is False
+
+    asyncio.run(exercise())
+
+
+def test_fenced_tool_json_remains_a_literal_answer() -> None:
+    async def exercise() -> None:
+        example = 'Example:\n```json\n{"tool_calls":[{"id":"x","name":"target_status","arguments":{}}],"content":""}\n```'
+        session = FakeSession(_tools(_status()), _answer(example))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Show an example")
+        assert outcome.reason == "completed"
+        assert len(session.inputs) == 2
+        assert not harness.of(AgentNotice)
+
+    asyncio.run(exercise())
+
+
+def test_fenced_malformed_tool_json_remains_a_literal_answer() -> None:
+    async def exercise() -> None:
+        example = (
+            'Example:\n```json\n{"tool_calls":[{"name":"target_status",'
+            '"arguments":{},"id":"unfinished\n}],"content":""}\n```'
+        )
+        session = FakeSession(_tools(_status()), _answer(example))
+        harness = Harness(session)
+        outcome = await harness.agent.submit("Show an example")
+        assert outcome.reason == "completed"
+        assert len(session.inputs) == 2
+        assert not harness.of(AgentNotice)
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("final_turn", [(TurnFinished(),), (TextDelta("  \n"), TurnFinished())])
 def test_empty_final_answer_after_tool_results_is_not_success(final_turn: tuple[Step, ...]) -> None:
     async def exercise() -> None:
@@ -462,7 +627,10 @@ def test_round_budget_requests_final_answer_without_tools() -> None:
         assert outcome.reason == "budget_exhausted"
         assert (outcome.rounds, outcome.tool_calls) == (2, 1)
         assert harness.client.calls.count("target.status") == 1
-        assert "budget exhausted" in _errors(session.inputs[2])[0]["error"]
+        error = _errors(session.inputs[2])[0]["error"]
+        assert "budget exhausted" in error
+        assert "identify missing values" in error
+        assert "do not guess values" in error
         assert not harness.agent.requires_new_session
 
     asyncio.run(exercise())

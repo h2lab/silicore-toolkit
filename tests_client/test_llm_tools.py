@@ -151,6 +151,19 @@ def test_definitions_and_prepared_calls_are_detached() -> None:
     assert prepared.tool_call().arguments == {"address": 0, "length": 4, "timeout": 30}
 
 
+@pytest.mark.parametrize("black_box", [False, True])
+def test_advertised_evidence_and_byte_order_guidance(black_box: bool) -> None:
+    definitions = ToolCatalogue(include_knowledge=True).definitions(black_box=black_box)
+    descriptions = {tool.name: tool.description for tool in definitions}
+    assert (
+        "a core name does not establish a device family filter" in descriptions["knowledge_search"]
+    )
+    assert "not section text" in descriptions["knowledge_get_document"]
+    assert "does not prove hardware byte order" in descriptions["memory_read"]
+    if black_box:
+        assert "does not prove hardware byte order" in descriptions["target_inspect"]
+
+
 def test_black_box_catalogue_reduces_schemas_without_removing_optional_tools() -> None:
     catalogue = ToolCatalogue(include_knowledge=True, include_skills=True)
     full = catalogue.definitions()
@@ -172,6 +185,13 @@ def test_black_box_catalogue_reduces_schemas_without_removing_optional_tools() -
     )
     assert not Draft202012Validator(schemas["target_inspect"]).is_valid(
         {"operation": "register_values", "peripheral": "RCC"}
+    )
+    description = next(tool.description for tool in compact if tool.name == "target_inspect")
+    assert "CPU registers, not peripheral registers" in description
+    assert "include_values=true" in description
+    assert "include_fields=false" in description
+    assert not Draft202012Validator(schemas["target_inspect"]).is_valid(
+        {"operation": "peripheral_inspect", "peripheral": "RCC", "include_register_values": True}
     )
 
 
@@ -224,6 +244,8 @@ def test_knowledge_tools_are_opt_in_and_use_fixed_local_routes() -> None:
     schemas = {definition.name: definition.input_schema for definition in definitions}
     assert {"knowledge_search", "knowledge_get_document", "knowledge_get_section"} <= set(schemas)
     assert schemas["knowledge_search"]["properties"]["document_types"]["maxItems"] == 8
+    description = schemas["knowledge_search"]["properties"]["document_types"]["description"]
+    assert "reference-manual" in description and "reference_manual" not in description
     with pytest.raises(ToolValidationError, match="unknown tool"):
         ToolCatalogue().prepare(ToolCall("knowledge", "knowledge_search", {"query": "USART"}))
     with pytest.raises(ToolValidationError, match="invalid document_id"):

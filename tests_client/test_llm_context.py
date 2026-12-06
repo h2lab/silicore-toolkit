@@ -16,6 +16,7 @@ from silicore_dashboard.llm.context import (
 )
 from silicore_dashboard.llm.contracts import ContextFact, MemoryRegion
 from silicore_dashboard.llm.instructions import agent_instructions
+from silicore_dashboard.llm.tools import ToolCatalogue
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
 
@@ -104,6 +105,45 @@ def test_cpuid_is_disclosed_and_older_server_is_explicitly_unavailable() -> None
     assert older.cpuid == ContextFact(None, "target.context", "server did not report CPUID")
 
 
+def test_core_model_is_disclosed_and_older_server_is_explicitly_unavailable() -> None:
+    context = parse_target_context(
+        {**SNAPSHOT, "core_model": _fact("Cortex-M33", "architecture-probe")}
+    )
+    assert context.core_model == ContextFact("Cortex-M33", "architecture-probe")
+    assert '"core_model": {"value": "Cortex-M33"' in agent_instructions(context)
+    assert parse_target_context(SNAPSHOT).core_model == ContextFact(
+        None, "target.context", "server did not report core model"
+    )
+
+
+def test_documentary_evidence_guidance_requires_knowledge_tools() -> None:
+    context = parse_target_context(SNAPSHOT)
+    disabled = agent_instructions(context, tools=ToolCatalogue().definitions())
+    enabled = agent_instructions(context, tools=ToolCatalogue(include_knowledge=True).definitions())
+    assert "Cite the document, section and page" not in disabled
+    assert "Cite the document, section and page" in enabled
+    assert "section titles are not section text" in enabled
+    assert "Identify incomplete or missing evidence" in enabled
+
+
+def test_instructions_distinguish_independent_and_dependent_calls() -> None:
+    instructions = agent_instructions(parse_target_context(SNAPSHOT))
+    assert "propose independent calls with known arguments together" in instructions
+    assert "do not guess arguments that depend on earlier results" in instructions
+    assert "entire plan remains subject to local validation and approval" in instructions
+
+
+@pytest.mark.parametrize("order", ["little", "big"])
+def test_gdb_byte_order_is_disclosed_with_provenance(order: str) -> None:
+    context = parse_target_context({**SNAPSHOT, "gdb_byte_order": _fact(order, "gdb")})
+    assert context.gdb_byte_order == ContextFact(order, "gdb")
+    assert f'"gdb_byte_order": {{"value": "{order}"' in agent_instructions(context)
+    older = parse_target_context(SNAPSHOT)
+    assert older.gdb_byte_order == ContextFact(
+        None, "target.context", "server did not report GDB byte order"
+    )
+
+
 @pytest.mark.parametrize(
     "payload,message",
     [
@@ -118,6 +158,9 @@ def test_cpuid_is_disclosed_and_older_server_is_explicitly_unavailable() -> None
         (_mutated(("ocd", "value"), 7), "ocd.value"),
         (_mutated(("core", "unavailable_reason"), "contradiction"), "core"),
         ({**SNAPSHOT, "cpuid": {"value": "0x410FC240"}}, "cpuid"),
+        ({**SNAPSHOT, "core_model": {"value": "Cortex-M33"}}, "core_model"),
+        ({**SNAPSHOT, "gdb_byte_order": _fact("middle", "gdb")}, "GDB byte order"),
+        ({**SNAPSHOT, "gdb_byte_order": {"value": "little"}}, "gdb_byte_order"),
         (_mutated(("memory_map",), None), "memory_map must be an object"),
         (_mutated(("memory_map", "regions"), {}), "regions must be an array"),
         (_mutated(("memory_map", "regions", 0, "start"), True), "start"),

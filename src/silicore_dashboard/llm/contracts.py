@@ -85,11 +85,19 @@ class TargetContext:
     svd_file: ContextFact
     schema_version: Literal[1] = 1
     cpuid: ContextFact = ContextFact(None, "target.context", "server did not report CPUID")
+    core_model: ContextFact = ContextFact(
+        None, "target.context", "server did not report core model"
+    )
+    gdb_byte_order: ContextFact = ContextFact(
+        None, "target.context", "server did not report GDB byte order"
+    )
 
     def __post_init__(self) -> None:
         """Require a snapshot identity and a supported schema version."""
         if not self.context_id.strip() or self.schema_version != 1:
             raise ValueError("target contexts require an ID and schema version 1")
+        if self.gdb_byte_order.value not in (None, "little", "big"):
+            raise ValueError("GDB byte order must be little, big or unavailable")
 
 
 @dataclass(frozen=True)

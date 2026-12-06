@@ -125,9 +125,19 @@ def build_target_context(
         ),
         "revision": _first_known(gdb_fact("revision", "architecture-probe"), configured_revision),
         "architecture": gdb_fact("architecture", "gdb"),
+        "gdb_byte_order": (
+            gdb_fact("gdb_byte_order", "gdb")
+            if "gdb_byte_order" in raw
+            else _unavailable("gdb", gdb_failure or "GDB did not report byte order")
+        ),
         "debug_transport": debug_transport(config),
         "ocd": ocd_identity(config),
         "core": gdb_fact("core", "debug-server"),
+        "core_model": (
+            gdb_fact("core_model", "architecture-probe")
+            if "core_model" in raw
+            else _unavailable("architecture-probe", gdb_failure or "GDB did not report core model")
+        ),
         "cpuid": (
             gdb_fact("cpuid", "architecture-probe")
             if "cpuid" in raw

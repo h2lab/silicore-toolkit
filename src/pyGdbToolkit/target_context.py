@@ -9,6 +9,7 @@ plus host-side GDB state. It never probes the target to fill a missing field:
 every value carries its source, and every missing value carries a reason.
 """
 
+import re
 from typing import Any, Callable
 
 import gdb
@@ -41,10 +42,25 @@ def _gdb_architecture() -> str:
     return str(gdb.selected_inferior().architecture().name())
 
 
+def _gdb_byte_order() -> str:
+    output = gdb.execute("show endian", to_string=True)
+    if not isinstance(output, str):
+        raise ValueError("GDB did not return byte order text")
+    match = re.fullmatch(
+        r"The target (?:endianness is set automatically \(currently (little|big) endian\)"
+        r"|is set to (little|big) endian)\.\s*",
+        output,
+    )
+    if match is None:
+        raise ValueError("GDB byte order output is unrecognized")
+    return str(match.group(1) or match.group(2))
+
+
 def collect_target_context(
     session: ToolkitSession = SESSION,
     current_core: Callable[[], CoreInfo] = _current_core,
     gdb_architecture: Callable[[], str] = _gdb_architecture,
+    gdb_byte_order: Callable[[], str] = _gdb_byte_order,
 ) -> dict[str, Any]:
     """Describe the target from session state without new target accesses.
 
@@ -56,17 +72,29 @@ def collect_target_context(
         Returns the CPU selected in the debug server.
     gdb_architecture : Callable[[], str]
         Returns the architecture GDB uses for the selected inferior.
+    gdb_byte_order : Callable[[], str]
+        Returns GDB's effective byte order without reading target memory.
 
     Returns
     -------
     dict[str, Any]
         JSON-serializable facts: ``mcu``, ``svd_device``, ``revision``,
-        ``architecture``, ``core``, ``cpuid``, ``memory_map`` and ``svd_file``.
+        ``architecture``, ``core``, ``core_model``, ``cpuid``, ``gdb_byte_order``,
+        ``memory_map`` and ``svd_file``.
     """
     probe = session.cached_probe
     target = probe.target if probe is not None else None
     bound_probe, bound_reason = session.context_bound_probe()
     bound_target = bound_probe.target if bound_probe is not None else None
+    model = bound_target.core_name.strip() if bound_target is not None else ""
+    core_model = (
+        _known(model, "architecture-probe")
+        if model and not model.lower().startswith("unknown")
+        else _unavailable(
+            "architecture-probe",
+            bound_reason or _probe_reason(bound_probe, "core model not identified by the probe"),
+        )
+    )
     cpuid_value = (
         next(
             (value for name, value in bound_target.identification_registers if name == "CPUID"),
@@ -115,6 +143,14 @@ def collect_target_context(
             architecture = _unavailable("gdb", f"architecture unavailable: {error}")
 
     try:
+        order = gdb_byte_order()
+        if order not in ("little", "big"):
+            raise ValueError("unsupported GDB byte order")
+        byte_order = _known(order, "gdb")
+    except (gdb.error, AttributeError, RuntimeError, ValueError) as error:
+        byte_order = _unavailable("gdb", f"GDB byte order unavailable: {error}")
+
+    try:
         core_info = current_core()
         core = _known(f"{core_info.name} (id {core_info.id})", core_info.identity_source)
     except (gdb.error, gdb.GdbError, RuntimeError, ValueError) as error:
@@ -158,7 +194,9 @@ def collect_target_context(
         "svd_device": svd_device,
         "revision": revision,
         "architecture": architecture,
+        "gdb_byte_order": byte_order,
         "core": core,
+        "core_model": core_model,
         "cpuid": cpuid,
         "memory_map": memory_map,
         "svd_file": svd_file,
