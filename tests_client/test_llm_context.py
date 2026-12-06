@@ -16,6 +16,7 @@ from silicore_dashboard.llm.context import (
 )
 from silicore_dashboard.llm.contracts import ContextFact, MemoryRegion
 from silicore_dashboard.llm.instructions import agent_instructions
+from silicore_dashboard.llm.tools import ToolCatalogue
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
 
@@ -113,6 +114,16 @@ def test_core_model_is_disclosed_and_older_server_is_explicitly_unavailable() ->
     assert parse_target_context(SNAPSHOT).core_model == ContextFact(
         None, "target.context", "server did not report core model"
     )
+
+
+def test_documentary_evidence_guidance_requires_knowledge_tools() -> None:
+    context = parse_target_context(SNAPSHOT)
+    disabled = agent_instructions(context, tools=ToolCatalogue().definitions())
+    enabled = agent_instructions(context, tools=ToolCatalogue(include_knowledge=True).definitions())
+    assert "Cite the document, section and page" not in disabled
+    assert "Cite the document, section and page" in enabled
+    assert "section titles are not section text" in enabled
+    assert "Identify incomplete or missing evidence" in enabled
 
 
 @pytest.mark.parametrize("order", ["little", "big"])

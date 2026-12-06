@@ -151,6 +151,19 @@ def test_definitions_and_prepared_calls_are_detached() -> None:
     assert prepared.tool_call().arguments == {"address": 0, "length": 4, "timeout": 30}
 
 
+@pytest.mark.parametrize("black_box", [False, True])
+def test_advertised_evidence_and_byte_order_guidance(black_box: bool) -> None:
+    definitions = ToolCatalogue(include_knowledge=True).definitions(black_box=black_box)
+    descriptions = {tool.name: tool.description for tool in definitions}
+    assert (
+        "a core name does not establish a device family filter" in descriptions["knowledge_search"]
+    )
+    assert "not section text" in descriptions["knowledge_get_document"]
+    assert "does not prove hardware byte order" in descriptions["memory_read"]
+    if black_box:
+        assert "does not prove hardware byte order" in descriptions["target_inspect"]
+
+
 def test_black_box_catalogue_reduces_schemas_without_removing_optional_tools() -> None:
     catalogue = ToolCatalogue(include_knowledge=True, include_skills=True)
     full = catalogue.definitions()

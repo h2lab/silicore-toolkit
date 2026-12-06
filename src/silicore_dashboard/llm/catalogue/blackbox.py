@@ -79,8 +79,9 @@ def compact_catalogue(definitions: tuple[ToolDefinition, ...]) -> tuple[ToolDefi
             "Use core for the selected core and optional register names and values. "
             "Use peripheral_inspect for bounded SVD details and explicitly selected register "
             "values. Value reads require approval and can have side effects. "
-            "SVD metadata does not read peripheral memory. Register results contain "
-            "hexadecimal values in both byte orders; use the known byte order, never assume it.",
+            "SVD metadata does not read peripheral memory. Peripheral register results include "
+            "values in both byte orders; use the reported GDB byte order if available. "
+            "It does not prove hardware byte order; otherwise report both interpretations.",
             {
                 "peripheral": parameter("svd_peripherals", "peripheral"),
                 "registers": {
