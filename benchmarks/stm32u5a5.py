@@ -9,9 +9,8 @@ on the board state set by the harness ``--prepare`` commands, never with
 values written in this file.
 
 Memory reads are approved in the flash and in the RCC and GPIOA register
-blocks only, in their secure and non-secure aliases; reading these registers
-has no side effect. S06 inspects RCC rather than a GPIO port because GPIO
-ports read a constant value while their clock is disabled.
+blocks only, in their secure and non-secure aliases. S06 instead limits its
+automatic approvals and oracle reads to two documented RCC registers.
 
 Scenario S08 needs the knowledge service (``--knowledge-url``).
 """
@@ -32,6 +31,8 @@ FLASH_RANGES = (AddressRange(FLASH, FLASH + 0x400000), AddressRange(0x0C000000, 
 RCC_RANGES = (AddressRange(RCC, RCC + 0x400), AddressRange(0x56020C00, 0x56021000))
 GPIOA_RANGES = (AddressRange(GPIOA, GPIOA + 0x400), AddressRange(0x52020000, 0x52020400))
 ALL_RANGES = FLASH_RANGES + RCC_RANGES + GPIOA_RANGES
+S06_REGISTERS = (("RCC_CR", 0x000), ("RCC_ICSCR1", 0x008))
+S06_RANGES = tuple(AddressRange(RCC + offset, RCC + offset + 4) for _, offset in S06_REGISTERS)
 
 _HEX = re.compile(r"\b0[xX]([0-9a-fA-F]+(?:_[0-9a-fA-F]+)*)\b|\b([0-9a-fA-F]{8})\b")
 
@@ -56,7 +57,13 @@ async def read_words(client: RpcRequester, address: int, count: int) -> list[int
     reply = await client.request(
         "mi.execute", {"command": f"-data-read-memory-bytes {address:#x} {4 * count}"}
     )
-    data = bytes.fromhex(mi_field(reply, "contents"))
+    contents = mi_field(reply, "contents")
+    try:
+        data = bytes.fromhex(contents)
+    except ValueError as error:
+        raise OracleError("invalid memory bytes in oracle read") from error
+    if len(data) != 4 * count:
+        raise OracleError("incomplete memory bytes in oracle read")
     return [int.from_bytes(data[i : i + 4], "little") for i in range(0, len(data), 4)]
 
 
@@ -123,16 +130,40 @@ async def _rcc_cr(client: RpcRequester, transcript: Transcript) -> bool:
 
 
 async def _rcc(client: RpcRequester, transcript: Transcript) -> bool:
-    # Reserved bits and write-only fields read as zero, so only non-zero values are required.
-    peripherals = await client.request("svd.peripherals")
-    found = [p for p in peripherals.get("peripherals", ()) if p.get("name") == "RCC"]
-    if not found:
-        raise OracleError("the loaded SVD has no RCC peripheral")
-    registers = {r["name"].removeprefix("RCC_"): r["address_offset"] for r in found[0]["registers"]}
-    words = await read_words(client, RCC, max(registers.values()) // 4 + 1)
-    values = {words[offset // 4] for offset in registers.values()} - {0}
-    answer = transcript.answers[0].upper() if transcript.answers else ""
-    return all(name in answer for name in registers) and _answered(transcript, 0, *values)
+    arguments: JsonObject = {
+        "peripheral": "RCC",
+        "registers": [name for name, _ in S06_REGISTERS],
+        "include_fields": False,
+    }
+    metadata = await client.request("svd.inspect", arguments)
+    try:
+        entries = validate_metadata(metadata, arguments)
+    except ValueError as error:
+        raise OracleError(f"S06 cannot validate RCC metadata: {error}") from error
+    if (
+        not isinstance(metadata, dict)
+        or metadata["address_unit_bits"] != 8
+        or metadata["base_address"] != RCC
+        or metadata["truncated"]
+        or any(
+            entry["address_offset"] != offset
+            or entry["size"] != 32
+            or entry["access"] not in (None, "read-only", "read-write", "read-writeOnce")
+            for entry, (_, offset) in zip(entries, S06_REGISTERS)
+        )
+    ):
+        raise OracleError("S06 requires the documented RCC register addresses and sizes")
+    values = [(name, await _word(client, RCC + offset)) for name, offset in S06_REGISTERS]
+    answers = transcript.final_answers or transcript.answers
+    lines = answers[0].splitlines() if answers else []
+    return all(
+        any(
+            re.search(rf"(?<!\w){re.escape(name)}(?!\w)", line, re.IGNORECASE)
+            and value in hex_values(line)
+            for line in lines
+        )
+        for name, value in values
+    )
 
 
 async def _sau(client: RpcRequester, transcript: Transcript) -> bool:
@@ -257,11 +288,11 @@ SCENARIOS = (
     Scenario(
         "S06",
         (
-            "Inspect the RCC peripheral: read all its registers and list each register "
-            "name with its value in hexadecimal.",
+            "Inspect the RCC peripheral: read RCC_CR and RCC_ICSCR1 and list each "
+            "register name with its value in hexadecimal on the same line.",
         ),
         _rcc,
-        readable=RCC_RANGES,
+        readable=S06_RANGES,
     ),
     Scenario(
         "S08",
