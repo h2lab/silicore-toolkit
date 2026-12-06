@@ -82,12 +82,12 @@ def test_gateway_requires_approval_and_disassembles_the_single_read() -> None:
     pytest.importorskip("capstone")
     response = {
         "class": "done",
-        "record": 'done,memory=[{begin="0x8000ffc",offset="0x0",end="0x8000ffe",contents="08b5"}]',
+        "record": 'done,memory=[{begin="0x8000ffc",offset="0x0",end="0x8001000",contents="08b500bf"}]',
         "output": [],
     }
     requester = RecordingRequester(response=response)
     call = ToolCall(
-        "read", "memory_read", {"address": "0x08000ffc", "length": 2, "instruction_set": "thumb"}
+        "read", "memory_read", {"address": "0x08000ffc", "length": 4, "instruction_set": "thumb"}
     )
 
     async def run() -> None:
@@ -101,8 +101,14 @@ def test_gateway_requires_approval_and_disassembles_the_single_read() -> None:
         gateway = ToolGateway(requester, ProtectionPolicy(), approver=approve)
         (result,) = await gateway.execute(_plan(call), _context())
         assert not result.is_error
-        decoded = json.loads(result.content)["disassembly"]
-        assert decoded["instructions"][0]["operands"] == "{r3, lr}"
+        envelope = json.loads(result.content)
+        assert envelope["disassembly"]["instructions"][0]["operands"] == "{r3, lr}"
+        assert envelope["words_32"] == {
+            "start_address": "0x8000ffc",
+            "little_endian": ["0xbf00b508"],
+            "big_endian": ["0x08b500bf"],
+            "trailing_bytes": "",
+        }
         assert [method for method, _, _ in requester.requests] == ["target.context", "mi.execute"]
 
     asyncio.run(run())

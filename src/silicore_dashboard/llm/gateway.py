@@ -292,7 +292,6 @@ class _Trace:
                         result = _failure(call_id, f"code disassembly failed: {error}")
                         span.set(result_bytes=len(result.content), truncated=False, is_error=True)
                         return result
-                    words = None
             register_values_hex = (
                 {
                     name: f"{'-' if value < 0 else ''}0x{abs(value):08x}"

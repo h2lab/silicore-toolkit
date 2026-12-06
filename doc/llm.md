@@ -548,10 +548,10 @@ M-class code. This limits the read to 128 bytes at a halfword-aligned 32-bit
 address. After the same policy and approval checks as any memory read, the
 gateway disassembles the returned bytes locally and includes the instruction
 addresses, bytes, little-endian halfwords, mnemonics and operands in
-`disassembly`. Incomplete or
-unrecognized trailing bytes are explicitly reported; the decoder does not
-validate instruction availability on a specific core. No additional target
-read is performed, and data reads are not disassembled. The decoded output
+`disassembly`, alongside the raw result and `words_32` interpretations.
+Incomplete or unrecognized trailing bytes are explicitly reported; the decoder
+does not validate instruction availability on a specific core. No additional
+target read is performed, and data reads are not disassembled. The decoded output
 and raw memory result are disclosed to the provider.
 
 The manual `capture-thumb ADDRESS BYTES` dashboard command performs a bounded
