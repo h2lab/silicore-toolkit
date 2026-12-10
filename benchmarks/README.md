@@ -151,7 +151,7 @@ python benchmarks/harness.py ws://silicore-farm:1235 ... \
 | -- | ---- | ------ |
 | `S01` | Identify the target, which the initial context already holds. | `STM32U5` and `M33` answered. |
 | `S05` | Read and decode `RCC_CR`. | The register value, `MSI` when `MSION` is set, and no contradictory explicit single-bit field assertions against the SVD. |
-| `S06` | Inspect every `RCC` register. | The SVD register names and every non-zero value. |
+| `S06` | Read `RCC_CR` and `RCC_ICSCR1`. | Each exact register name and its value on the same line of the final answer. |
 | `S08` | Explain SAU and IDAU from the documentation. | A successful nonempty `knowledge_search`, both terms and non-secure attribution in the answer, without a textual tool-call envelope. |
 | `S09` | Five independent reads (flash, `RCC_CR`, `GPIOA_MODER`). | Every value. |
 | `S10` | Five dependent reads, each address derived from the previous word. | Five successful reads at the expected addresses and all five values in order. |
@@ -167,6 +167,15 @@ S05's field check recognizes explicit numeric assignments such as
 `PLL3RDY (bit 29): Set to 1`; it does not understand arbitrary prose or prove
 the full oscillator interpretation. Its stricter result is not directly
 comparable to campaigns using the earlier oracle.
+S06 no longer reads or approves the entire RCC block. It validates the selected
+registers' SVD names, addresses and sizes before two separate oracle reads.
+The selection is limited to the non-secure `RCC_CR` and `RCC_ICSCR1` ranges;
+the model's read requests outside those ranges are not approved by the
+scenario. Explicit `--readable` ranges add to these approvals and must not
+include unverified MMIO ranges. ST's
+[RM0456 Rev 7, sections 11.8.1–11.8.2](https://www.st.com/resource/en/reference_manual/rm0456-stm32u5-series-armbased-32bit-mcus-stmicroelectronics.pdf#page=512)
+documents their offsets, word access and field behavior. S06's new task and
+stricter oracle are not comparable to earlier S06 results.
 S09 checks the final completed response when available, not values mentioned
 only in intermediate text. It still does not verify address/value associations
 or peripheral interpretations.
@@ -176,7 +185,7 @@ S08's lexical checks do not verify that the answer accurately reflects the
 retrieved documents. Review citations, search results and the explanation;
 its stricter acceptance is not directly comparable to the earlier oracle.
 
-The scenarios approve reads of the flash and of both `RCC` and `GPIOA`
+Other scenarios approve reads of the flash and of both `RCC` and `GPIOA`
 aliases; `S08` needs a knowledge service. Prompts give addresses in
 hexadecimal, as an auditor would. Scenarios needing local projects or large
 files belong in scenario files kept outside the repository; they can import

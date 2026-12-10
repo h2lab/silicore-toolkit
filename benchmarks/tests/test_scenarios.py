@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from harness import OracleError, Scenario, Transcript, load_scenarios
+from harness import OracleError, Scenario, Transcript, decide, load_scenarios
 from silicore_dashboard.llm.contracts import JsonObject
 import stm32u5a5
 from stm32u5a5 import FLASH, GPIOA, RCC, hex_values
@@ -32,6 +32,7 @@ _READ = re.compile(r"-data-read-memory-bytes (0x[0-9a-f]+) (\d+)")
 
 class Target:
     def __init__(self, peripherals: list[dict[str, Any]] | None = None) -> None:
+        self.reads: list[tuple[int, int]] = []
         self.peripherals = peripherals or [
             {
                 "name": "RCC",
@@ -48,33 +49,52 @@ class Target:
         if method == "svd.peripherals":
             return {"loaded": True, "peripherals": self.peripherals}
         if method == "svd.inspect":
+            assert params is not None
+            selected = next(
+                (peripheral for peripheral in self.peripherals if peripheral["name"] == "RCC"),
+                None,
+            )
+            if selected is None:
+                return {"error": "no RCC peripheral"}
+            registers = []
+            for name in params["registers"]:
+                register = next(
+                    (entry for entry in selected["registers"] if entry["name"] == name), None
+                )
+                if register is None:
+                    return {"error": "unknown register"}
+                registers.append(
+                    {
+                        "name": name,
+                        "description": "",
+                        "address_offset": register["address_offset"],
+                        "size": register.get("size", 32),
+                        "access": register.get("access", "read-only"),
+                        "fields": (
+                            [
+                                {
+                                    "name": field_name,
+                                    "description": "",
+                                    "bit_offset": offset,
+                                    "bit_width": 1,
+                                    "access": None,
+                                }
+                                for field_name, offset in (("MSISON", 0), ("PLL3RDY", 29))
+                            ]
+                            if params["include_fields"] and name == "RCC_CR"
+                            else []
+                        ),
+                    }
+                )
             metadata = {
                 "device": "Test",
                 "address_unit_bits": 8,
                 "peripheral": "RCC",
                 "base_address": RCC,
-                "registers": [
-                    {
-                        "name": "RCC_CR",
-                        "description": "",
-                        "address_offset": 0,
-                        "size": 32,
-                        "access": "read-only",
-                        "fields": [
-                            {
-                                "name": name,
-                                "description": "",
-                                "bit_offset": offset,
-                                "bit_width": 1,
-                                "access": None,
-                            }
-                            for name, offset in (("MSISON", 0), ("PLL3RDY", 29))
-                        ],
-                    }
-                ],
-                "total_registers": 1,
+                "registers": registers,
+                "total_registers": len(selected["registers"]),
                 "truncated": False,
-                "fields_included": True,
+                "fields_included": params["include_fields"],
             }
             encoded = json.dumps(metadata, sort_keys=True, ensure_ascii=True).encode("ascii")
             return {**metadata, "fingerprint": hashlib.sha256(encoded).hexdigest()}
@@ -82,6 +102,7 @@ class Target:
         match = _READ.fullmatch(params["command"])
         assert match is not None
         start, length = int(match.group(1), 16), int(match.group(2))
+        self.reads.append((start, length))
         data = b"".join(
             _MEMORY.get(address, 0).to_bytes(4, "little")
             for address in range(start, start + length, 4)
@@ -276,6 +297,77 @@ def test_peripheral_oracle_requires_the_peripheral_in_the_svd() -> None:
     transcript = Transcript(answers=["RCC_CR 0x35"], tool_calls=[["memory_read"]])
     with pytest.raises(OracleError, match="no RCC"):
         asyncio.run(_oracle(_SCENARIOS["S06"], Target([{"name": "GPIOA"}]), transcript))
+
+
+def test_s06_reads_only_selected_registers_and_checks_associations() -> None:
+    target = Target()
+    answer = "RCC_CR 0x35\nRCC_ICSCR1 0x00100B49"
+    assert asyncio.run(_oracle(_SCENARIOS["S06"], target, Transcript(final_answers=[answer])))
+    assert target.reads == [(RCC, 4), (RCC + 8, 4)]
+    assert not asyncio.run(
+        _oracle(
+            _SCENARIOS["S06"],
+            Target(),
+            Transcript(final_answers=["RCC_CR 0x00100B49\nRCC_ICSCR1 0x35"]),
+        )
+    )
+    assert not asyncio.run(
+        _oracle(
+            _SCENARIOS["S06"],
+            Target(),
+            Transcript(answers=[answer], final_answers=["Values unavailable"]),
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "register",
+    [
+        {"name": "RCC_ICSCR1", "address_offset": 4},
+        {"name": "RCC_ICSCR1", "address_offset": 8, "size": 16},
+        {"name": "RCC_ICSCR1", "address_offset": 8, "access": "write-only"},
+    ],
+)
+def test_s06_rejects_bad_metadata_before_any_read(register: dict[str, Any]) -> None:
+    target = Target(
+        [{"name": "RCC", "registers": [{"name": "RCC_CR", "address_offset": 0}, register]}]
+    )
+    with pytest.raises(OracleError, match="S06 requires"):
+        asyncio.run(_oracle(_SCENARIOS["S06"], target, Transcript()))
+    assert target.reads == []
+
+
+def test_s06_approves_only_exact_register_ranges() -> None:
+    ranges = _SCENARIOS["S06"].readable
+    for address, length, approved in ((RCC, 4, True), (RCC + 8, 4, True), (RCC, 12, False)):
+        payload = {
+            "plan": {
+                "steps": [
+                    {
+                        "call": {
+                            "name": "memory_read",
+                            "arguments": {"address": address, "length": length},
+                        },
+                        "effects": ["read_memory"],
+                    }
+                ]
+            }
+        }
+        assert decide(payload, ranges).approved is approved
+
+
+@pytest.mark.parametrize("contents", ["", "3500", "not-hex"])
+def test_s06_rejects_incomplete_or_invalid_oracle_reads(contents: str) -> None:
+    class BadReadTarget(Target):
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "mi.execute":
+                return {"class": "done", "record": f'done,memory=[{{contents="{contents}"}}]'}
+            return await super().request(method, params, timeout)
+
+    with pytest.raises(OracleError, match="memory bytes"):
+        asyncio.run(_oracle(_SCENARIOS["S06"], BadReadTarget(), Transcript()))
 
 
 @pytest.mark.parametrize(
