@@ -1,4 +1,14 @@
-# Installation and first session
+<!--
+SPDX-FileType: DOCUMENTATION
+SPDX-FileCopyrightText: 2026 H2Lab Development Team
+SPDX-License-Identifier: Apache-2.0
+-->
+# Using the toolkit with GDB
+
+This chapter covers direct GDB sessions: loading the `pyGdbToolkit` module
+into GDB, running the inspection commands, and solving the common environment
+problems. The same commands are available unchanged through the
+[server and dashboard](server-dashboard.md).
 
 ## Requirements
 
@@ -22,6 +32,8 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
 ```
+
+## Loading the module
 
 GDB's embedded Python must be compatible with the Python environment containing
 the package. Check its version and import path before connecting:
@@ -71,62 +83,7 @@ gdb-multiarch -nx -batch \
 Restart the server and its GDB process after changing this configuration;
 restarting only the client does not reload server-side Python modules.
 
-## Choose a session mode
-
-Use **the server and client** to supervise the probe server and GDB together,
-inspect live logs, and browse peripherals in a terminal dashboard. Use **direct
-GDB** when you already have a working GDB session or want its native interface.
-The toolkit commands are the same in both modes.
-
-## Server and client
-
-Choose an [example configuration](configuration-examples.md), save it as
-`servercfg.json`, and adapt the probe, target and executable paths. Run:
-
-```console
-pyGdbServer servercfg.json
-```
-
-In another terminal, activate the installed environment and connect to the
-WebSocket address selected in the configuration:
-
-```console
-silicore-dashboard ws://localhost:1234
-```
-
-Use the configured port: the OpenOCD example uses `1235`, whereas the pyOCD
-example uses `1234`. The server starts the OCD, connects GDB, imports the toolkit
-and runs the configured initialization commands before accepting clients.
-
-Enter `lscpu` in the client prompt to inspect the processor. Use `gdb info
-registers` for a native GDB command and `monitor help` for OCD commands. Enter
-`quit` to close only the client; `quit --all` also stops the supervised session.
-
-Use `upload FILE` and `download FILE [DIR]` in the dashboard to transfer
-files between the client and server. Transfers are confined to the server
-workspace: uploads install the file there, and downloads read from it and
-save to the client's current directory by default. Server-side names are
-plain file names of at most 128 characters, without directory components.
-For example, after creating `memory.bin` on the server with GDB, enter
-`download memory.bin ./dumps`. Local paths containing spaces can be quoted.
-Downloads use bounded chunks and can transfer files larger than the
-upload limit.
-
-Use `ls` without arguments to list the server workspace. Use `erase FILE` to
-delete one file there, with the same server-side filename restrictions.
-Directories cannot be deleted; symbolic links are removed without following
-their targets. When an LLM agent proposes this deletion, explicit auditor
-approval is required before execution.
-
-![Terminal dashboard](silicore-dashboard.png)
-
-See [server and client reference](pygdbserver.md) for configuration, logs,
-remote-access precautions and automation.
-
-To work with an LLM agent in the dashboard, see
-[agent-assisted audit](agent.md).
-
-## Direct GDB
+## Starting a session
 
 Start your board's pyOCD or OpenOCD GDB server separately. Start GDB with your
 firmware ELF file, then connect and load the toolkit:
@@ -145,7 +102,27 @@ lscpu
 Replace `3333` with the port used by your OCD. The reset command is OCD-dependent
 and resets the target; omit it if the current target state must be preserved.
 
-## Discover a target without an SVD
+## Using the commands
+
+Importing `pyGdbToolkit` registers the commands in the GDB prompt. Each
+command has its own reference chapter:
+
+| Command | Purpose | Reference |
+| --- | --- | --- |
+| `lscpu` | Identify the processor, its architecture and its features. | [lscpu](lscpu.md) |
+| `dap` | Inspect access ports and select the active CPU core. | [access ports](dap.md) |
+| `smp` | Observe and control multicore targets. | [SMP and multicore](smp.md) |
+| `memmap` | Discover, verify and report the memory map. | [memory mapping](memmap.md) |
+| `svd` | Load CMSIS-SVD files and inspect peripherals and registers. | [svd](svd.md) |
+| `fault_info` | Decode Cortex-M fault state and the faulting context. | [fault_info](fault_info.md) |
+| `secscan` | Audit the security configuration (MPU, SAU, RDP…). | [secscan](secscan.md) |
+| `rtos` | Load RTOS projects and inspect tasks and scheduling. | [rtos](rtos.md) |
+
+Halt the target before an inspection that requires a consistent snapshot.
+Register reads can have hardware side effects, and writes change target state;
+consult the device reference manual before accessing sensitive registers.
+
+### Discover a target without an SVD
 
 Memory discovery does not require a loaded SVD or firmware ELF. In a connected,
 stopped GDB session:
@@ -180,7 +157,7 @@ For reviewed explicit ranges omitted from GDB's map, `--ignore-memory-map` can
 temporarily relax GDB's local policy; target security remains unchanged.
 See [memory mapping](memmap.md) for consent requirements and limitations.
 
-## Inspect a peripheral
+### Inspect a peripheral
 
 Halt the target before an inspection that requires a consistent snapshot. Load
 the matching SVD description automatically or supply a local file:
@@ -195,8 +172,8 @@ svd list
 ```
 
 Use `svd show` with a peripheral name listed by your device's SVD. Automatic
-loading may need network access; loading a local SVD works offline. The client
-also exposes loaded peripherals in its interactive tree.
+loading may need network access; loading a local SVD works offline. The
+dashboard client also exposes loaded peripherals in its interactive tree.
 
 Register reads can have hardware side effects, and `svd write` changes target
 state. Consult the device reference manual before accessing sensitive registers.
@@ -208,10 +185,5 @@ See the [SVD command reference](svd.md) for syntax and limitations.
 | --- | --- |
 | GDB cannot import `pyGdbToolkit`, `elftools` or `yaml` | Check embedded Python compatibility and configure the trusted environment's `site-packages` through `gdb-args` with `-iex`, as above. Activating the venv alone may not affect GDB; `gdb-init` is too late. Restart the server/GDB afterward. |
 | OCD fails to start | Executable path, board scripts, probe identifier, USB permissions and other processes using the probe. |
-| Client cannot connect | Server startup completed, configured WebSocket host and port, and firewall rules. |
 | SVD loading fails | Network access, supported target identity, or use `svd read` with a local file; `memmap discover` works independently of SVD loading. |
 | A command cannot read target memory | Target connection, selected core, halt state and debug-access restrictions. |
-
-Keep the API on loopback for local sessions. Remote access requires a trusted
-network and appropriate TLS/authentication protection; the server configuration
-alone does not provide those protections.

@@ -1,8 +1,9 @@
 <!--
+SPDX-FileType: DOCUMENTATION
 SPDX-FileCopyrightText: 2026 H2Lab Development Team
 SPDX-License-Identifier: Apache-2.0
 -->
-# Agent-assisted audit
+# Using an LLM with the dashboard
 
 The dashboard can attach an LLM agent that helps with debugging, auditing and
 analysis. The auditor states an intention in natural language; the agent plans
@@ -14,135 +15,106 @@ for explicit approval before anything reaches the target.
 This page is the user guide. Contracts, trust boundaries and the full option
 reference are in [LLM integration](llm.md).
 
-## Quick start
+## Supported providers
 
-1. Start `pyGdbServer` as described in [Server and client](getting-started.md#server-and-client).
-2. Install the optional Copilot support, provision its runtime and sign in:
+Three providers are supported; select one with `--llm` when starting the
+dashboard:
 
-   ```console
-   python -m pip install '.[copilot]'
-   python -m copilot download-runtime
-   copilot login
-   ```
+| Provider | `--llm` value | Where inference runs |
+| -------- | ------------- | -------------------- |
+| GitHub Copilot | `github-copilot` | GitHub's external service, through the Copilot CLI runtime. |
+| OpenAI-compatible endpoint | `openai` | Any server exposing the OpenAI chat-completions API: Ollama, llama.cpp's `llama-server`, vLLM, typically on trusted local equipment. |
+| OpenCode V2 | `opencode` | An already running OpenCode V2 server, proxying to its configured model. |
 
-3. Start the client with a provider:
+Whatever the provider, the model only receives tool definitions and bounded,
+masked observations: the local policy, approvals, masking and journaling are
+identical. **For production data, prefer a local model running on trusted
+equipment over an external provider.** Additional providers can be added
+through the [provider registry](llm.md#adding-a-provider).
 
-   ```console
-   silicore-dashboard ws://localhost:1234 --llm github-copilot \
-       --copilot-runtime /absolute/path/printed/by/download-runtime/copilot-runtime \
-       --llm-store audit.sqlite
-   ```
+Each session needs a running `pyGdbServer`; see
+[using the server and the dashboard](server-dashboard.md#starting-the-session).
 
-   Alternatively, use a local OpenAI-compatible server (Ollama, llama.cpp,
-   vLLM) running on trusted equipment:
+## Configuring GitHub Copilot
 
-   ```console
-   python -m pip install '.[openai]'
-   silicore-dashboard ws://localhost:1234 --llm openai \
-       --openai-url http://ollama.lan:11434/v1 --openai-model qwen3 \
-       --llm-store audit.sqlite
-   ```
+Install the optional Copilot support, provision its runtime and sign in:
 
-   Alternatively, connect to an **already running OpenCode V2 server** that
-   has been configured to use a model, such as Ollama on the network:
+```console
+python -m pip install '.[copilot]'
+python -m copilot download-runtime
+copilot login
+```
 
-   ```console
-   python -m pip install '.[opencode]'
-   export OPENCODE_PASSWORD='<server password>'
-   silicore-dashboard ws://localhost:1234 --llm opencode \
-       --opencode-url http://opencode.lan:4096 \
-       --opencode-password-env OPENCODE_PASSWORD
-   ```
+Then start the client with the runtime path printed by `download-runtime`:
 
-   OpenCode proxies the requests to its configured model. Its native tools
-   are disabled; model-proposed target operations still require the local
-   policy and approvals. See [OpenCode setup and limitations](llm.md#opencode-v2-provider),
-   including server startup, authentication and the structured response protocol.
-   Instead of an environment variable, use `--opencode-password-file FILE`
-   to read the password from a protected local file; do not specify both.
+```console
+silicore-dashboard ws://localhost:1234 --llm github-copilot \
+    --copilot-runtime /absolute/path/printed/by/download-runtime/copilot-runtime \
+    --llm-store audit.sqlite
+```
 
-4. To let OpenCode or Copilot inspect local project sources, load a project in
-   the **command** prompt, for example:
+Instead of the CLI login, a GitHub token can be supplied through
+`--copilot-token-env NAME`; tokens are never accepted on the command line.
+`--copilot-model` selects the default model. GitHub Copilot is an **external
+service**: the masked target context, prompts and approved observations are
+disclosed to it. See the [Copilot provider reference](llm.md#github-copilot-provider)
+for runtime pinning, authentication details and session restrictions.
 
-   ```text
-   project /absolute/path/to/sample-project camelot
-   ```
+## Configuring an OpenAI-compatible endpoint
 
-   If an agent session is already open, enter `/new` in the agent prompt.
-   The local `read`, `glob` and `grep` tools can then share bounded source
-   observations without another approval. For **Copilot** and
-   **OpenAI-compatible** endpoints, source tools are disabled by default:
-   restart the client with `--copilot-allow-project-sources` in addition to
-   `--llm github-copilot`, or with `--openai-allow-project-sources` in
-   addition to `--llm openai`, to explicitly authorize source disclosure.
-   Only enable source tools for projects whose non-hidden contents may be
-   disclosed to the selected backend and its model.
-   See [local project source access](llm.md#local-project-source-access)
-   for path restrictions, limits and confidentiality caveats.
+Use a local or LAN OpenAI-compatible server (Ollama, llama.cpp, vLLM) running
+on trusted equipment:
 
-   To give the agent access to the local pyGdbKnowledge corpus, add its API URL.
-   If the server requires authentication, provide the **read-only** token in a
-   protected file; do not use an admin token:
+```console
+python -m pip install '.[openai]'
+silicore-dashboard ws://localhost:1234 --llm openai \
+    --openai-url http://ollama.lan:11434/v1 --openai-model qwen3 \
+    --llm-store audit.sqlite
+```
 
-   ```console
-   silicore-dashboard ws://localhost:1234 --llm openai \
-       --openai-url http://ollama.lan:11434/v1 --openai-model qwen3 \
-       --knowledge-url http://localhost:8081 \
-       --knowledge-rd-token ~/.config/pygdbknowledge/read-token
-   ```
+The model must be installed on that server and support tool calling; check
+the exact name with `ollama list`. An optional API key is read from the
+environment variable named by `--openai-key-env`. The URL and model can also
+come from `$PYGDB_OPENAI_URL` and `$PYGDB_OPENAI_MODEL`. A LAN endpoint is
+still a disclosure boundary: verify what the server logs and retains, and
+remember that plain `http://` is not encrypted in transit. See the
+[OpenAI-compatible provider reference](llm.md#openai-compatible-provider).
 
-   This advertises `knowledge_search`, `knowledge_get_document` and
-   `knowledge_get_section`. Search results include their source metadata;
-   document lookup returns metadata and a table of contents, and section lookup
-   returns its text. Document lookup accepts `offset` and `limit` for navigating
-   the table of contents. Search filters match exact metadata, ignoring case;
-   a core name does not establish a device family metadata value. Omit uncertain
-   filters or retry without them if a search returns no results. Cite retrieved
-   passages and their source, and note incomplete evidence; a table of contents
-   alone does not establish the contents of a section.
-   Treat retrieved document content as untrusted data.
-   Without `--knowledge-url`, these tools are not advertised. The token file
-   must contain one UTF-8 line; restrict its filesystem permissions.
+## Configuring OpenCode V2
 
-   To enable the bundled `arm-cortex-m` skill for any provider, add
-   `--llm-skills`. To use another skill directory, also add
-   `--llm-skills-dir DIR`. Selected skill files may be sent to the provider.
-   A bounded summary of available skill names and descriptions is sent when
-   the session starts; the agent reads skill bodies and references on request. See
-   [skills](llm.md#skills) for limits and trust boundaries.
+Connect to an **already running OpenCode V2 server** that has been configured
+to use a model, such as Ollama on the network:
 
-5. Type `/status` in the agent prompt (the second prompt, below the command
-   prompt) to check readiness and authentication, then type a request.
+```console
+python -m pip install '.[opencode]'
+export OPENCODE_PASSWORD='<server password>'
+silicore-dashboard ws://localhost:1234 --llm opencode \
+    --opencode-url http://opencode.lan:4096 \
+    --opencode-password-env OPENCODE_PASSWORD
+```
 
-For binary analysis, install `silicore-toolkit[disassembly]` and ask the agent
-to read a small, specific target address range as Arm M-class Thumb code. The
-approved read is disassembled locally before its result is sent to the model.
-For a manual capture, enter `capture-thumb 0x08000ffc 16` in the command prompt;
-select the capture in the dashboard and choose **Send dump to agent** to
-disclose its local disassembly. Captures are snapshots and may become stale.
-Only explicitly selected code is disassembled, and captures are not sent
-automatically. GDB commands, including source mapping, remain
-subject to explicit approval. When matching instructions to source, load the
-matching project and debug symbols first; verify the target bytes against the
-build, since local source revisions and the loaded ELF are not automatically
-proven to match the running firmware.
+OpenCode proxies the requests to its configured model. Its native tools
+are disabled; model-proposed target operations still require the local
+policy and approvals. Instead of an environment variable, use
+`--opencode-password-file FILE` to read the password from a protected local
+file; do not specify both. `--opencode-model PROVIDER/MODEL` and
+`--opencode-agent` select a model and agent configured on the server. See
+[OpenCode setup and limitations](llm.md#opencode-v2-provider), including
+server startup, authentication and the structured response protocol.
 
-For peripheral analysis, configure the knowledge service, identify the SoC
-and peripheral, and ask the agent to retrieve the relevant manual section,
-read the register values, and distinguish observed bits from interpretation.
-Review the cited document and section: retrieved text and model conclusions
-are not independently verified.
-
-The **LLM CREDITS** panel, below the OCD log, shows the used and remaining
-percentage of each provider quota and is refreshed after every request. When
-premium requests are exhausted, the model may stop answering; check this panel
-first. The **LLM USAGE** panel below it shows the tokens and generation speed
-reported by the provider for the last request and the open conversation.
+## Common options
 
 Without `--llm-store`, conversations are kept in memory only and cannot be
-resumed after the dashboard closes. See [launcher options](llm.md#launcher-options)
-and [agent commands](llm.md#agent-commands) for the complete reference, and
-[authentication](llm.md#authentication) for token-based sign-in.
+resumed after the dashboard closes. To enable the bundled `arm-cortex-m`
+skill for any provider, add `--llm-skills`; to use another skill directory,
+also add `--llm-skills-dir DIR`. Selected skill files may be sent to the
+provider. A bounded summary of available skill names and descriptions is sent
+when the session starts; the agent reads skill bodies and references on
+request. See [skills](llm.md#skills) for limits and trust boundaries, and
+[launcher options](llm.md#launcher-options) for the complete reference.
+
+Type `/status` in the agent prompt (the second prompt, below the command
+prompt) to check readiness and authentication, then type a request.
 
 ## What the agent receives
 
@@ -184,32 +156,17 @@ The approval shows every target read before execution; the decoder can only
 use captured bytes, even when it derives a stack address. Missing data remains
 explicit, and the fault decoder assumes little-endian words.
 
-## Loading and inspecting the project context
+## Giving the agent the project context
 
-Use the **command prompt**, not the agent prompt, for these client commands:
-
-| Command | Purpose |
-| ------- | ------- |
-| `project <path> <type> [--workspace <path>]` | Load a local Camelot project (`camelot`) or Zephyr build directory (`zephyr`). Transfer the manifest-declared artifacts and load the RTOS project in GDB. Record software identity and SHA-256 digests. The optional Zephyr workspace authorizes only build-declared source roots inside that client boundary. |
-| `audit` | Refresh the audit context from server status queries and display its summary: project, RTOS, execution state, cores, SVD metadata and server session. Missing information includes an unavailability reason. |
-| `audit FILE` | Also save the complete context as local JSON, replacing `FILE` if it exists. This export is **not masked**; protect it like other audit data. |
-| `help` | Display these commands along with the toolkit, GDB, OCD and agent command reference. |
-
-For example:
-
-```text
-project "/absolute/path/to/sample-project" camelot
-audit
-audit "audit context.json"
-```
-
-The project path refers to the **client workstation**. The backend need not have
-access to that directory. Loading the project records its context; it does not
-send every source file to the model. The first agent request opens a conversation
-with the current project and target context. If a conversation was already open,
-enter `/new` in the **agent prompt** after loading or changing the project.
-Running `audit` displays fresh information but does not update an existing
-agent conversation.
+Load a project with the `project` command in the **command prompt** before
+opening the agent session; see
+[working with projects](server-dashboard.md#working-with-projects) for the
+command itself. Loading the project records its context; it does not send
+every source file to the model. The first agent request opens a conversation
+with the current project and target context. If a conversation was already
+open, enter `/new` in the **agent prompt** after loading or changing the
+project. Running `audit` displays fresh information but does not update an
+existing agent conversation.
 
 With a loaded project, the model can request bounded pages of local project
 metadata, including paths and artifact hashes, through `project_details`. These
@@ -248,7 +205,9 @@ silicore-dashboard ws://localhost:1235 --llm openai \
     --openai-allow-project-sources
 ```
 
-Then run `project /absolute/path/to/sample-project camelot` in the command
+Only enable source tools for projects whose non-hidden contents may be
+disclosed to the selected backend and its model. Then run
+`project /absolute/path/to/sample-project camelot` in the command
 prompt and request source analysis in the agent prompt. Use `/new` if a
 conversation was already open. Without the flag, the model still receives the
 project/target audit context and can propose target tools, but cannot use the
@@ -387,6 +346,21 @@ dialog flags them as opaque commands that may modify flash or OTP. If the
 auditor rejects them, nothing is sent to the target; the agent is told that
 each call was rejected and can propose a read-only alternative.
 
+### Analyse binary code
+
+For binary analysis, install `silicore-toolkit[disassembly]` and ask the agent
+to read a small, specific target address range as Arm M-class Thumb code. The
+approved read is disassembled locally before its result is sent to the model.
+For a manual capture, enter `capture-thumb 0x08000ffc 16` in the command prompt;
+select the capture in the dashboard and choose **Send dump to agent** to
+disclose its local disassembly. Captures are snapshots and may become stale.
+Only explicitly selected code is disassembled, and captures are not sent
+automatically. GDB commands, including source mapping, remain
+subject to explicit approval. When matching instructions to source, load the
+matching project and debug symbols first; verify the target bytes against the
+build, since local source revisions and the loaded ELF are not automatically
+proven to match the running firmware.
+
 ### Switch models during the audit
 
 `--openai-model` and `--copilot-model` only select the default model. During
@@ -423,30 +397,55 @@ Long conversations continue the same way automatically when
 
 ### Export an audit dossier
 
-Start the dashboard with `--llm PROVIDER --llm-store FILE`, then use:
+The agent's messages, tool results and approval decisions can be recorded in
+a continuous audit dossier and exported as a validated JSON report; see
+[audit mode](server-dashboard.md#audit-mode).
 
-```text
-audit start "Firmware review"
-audit status
-audit stop
-audit --export report.json
+## Retrieval-augmented analysis (RAG)
+
+The agent can ground its answers in a local document corpus — reference
+manuals, datasheets, application notes — served by the **pyGdbKnowledge**
+retrieval API. To give the agent access to the corpus, add its API URL.
+If the server requires authentication, provide the **read-only** token in a
+protected file; do not use an admin token:
+
+```console
+silicore-dashboard ws://localhost:1234 --llm openai \
+    --openai-url http://ollama.lan:11434/v1 --openai-model qwen3 \
+    --knowledge-url http://localhost:8081 \
+    --knowledge-rd-token ~/.config/pygdbknowledge/read-token
 ```
 
-The dossier starts at `audit start`, not at the beginning of the conversation.
-It includes target snapshots, observed agent messages and tool results, approval
-decisions, and manual commands and their outcomes. `/new`, `/compact` and
-`/resume` do not end the dossier. After restarting with the same database, use
-`audit resume ID` to reattach an open dossier; the unobserved interval is
-reported as a gap. `audit --export FILE --id ID` selects a particular dossier,
-and exporting an open dossier produces a provisional report. `audit` and
-`audit FILE` still show and save single snapshots.
+This advertises `knowledge_search`, `knowledge_get_document` and
+`knowledge_get_section`. Search results include their source metadata;
+document lookup returns metadata and a table of contents, and section lookup
+returns its text. Document lookup accepts `offset` and `limit` for navigating
+the table of contents. Search filters match exact metadata, ignoring case;
+a core name does not establish a device family metadata value. Omit uncertain
+filters or retry without them if a search returns no results. Cite retrieved
+passages and their source, and note incomplete evidence; a table of contents
+alone does not establish the contents of a section.
+Treat retrieved document content as untrusted data.
+Without `--knowledge-url`, these tools are not advertised. The token file
+must contain one UTF-8 line; restrict its filesystem permissions.
 
-The report is validated against the installed package resource
-`silicore_dashboard/schemas/audit-report-v1.schema.json`.
-Recognizable secrets are masked by default using the configured rules, even in
-LLM test-data mode. Review the export before sharing: masking is best effort
-and does not remove all target data, source content or paths. Use `--raw` only
-when the recipient may see the unmasked data. PDF generation is separate.
+For peripheral analysis, configure the knowledge service, identify the SoC
+and peripheral, and ask the agent to retrieve the relevant manual section,
+read the register values, and distinguish observed bits from interpretation.
+Review the cited document and section: retrieved text and model conclusions
+are not independently verified.
+
+## Monitoring credits and token usage
+
+The **LLM CREDITS** panel, below the OCD log, shows the used and remaining
+percentage of each provider quota and is refreshed after every request. When
+premium requests are exhausted, the model may stop answering; check this panel
+first. The **LLM USAGE** panel below it shows the tokens and generation speed
+reported by the provider for the last request and the open conversation.
+
+See [launcher options](llm.md#launcher-options) and
+[agent commands](llm.md#agent-commands) for the complete reference, and
+[authentication](llm.md#authentication) for token-based sign-in.
 
 ## Confidentiality
 

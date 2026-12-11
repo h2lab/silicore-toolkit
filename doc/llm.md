@@ -11,7 +11,7 @@ provider-neutral contracts, with GitHub Copilot, OpenAI-compatible endpoints
 and OpenCode V2 as optional providers.
 The agent works on the target only through a controlled tool gateway, a
 deterministic protection policy and one-attempt auditor approvals. The
-[agent-assisted audit guide](agent.md) covers day-to-day use; this page
+[LLM user guide](llm-usage.md) covers day-to-day use; this page
 describes the contracts and their trust boundaries. Without `--llm`, the
 dashboard, command prompt and RPC protocol behave as before, and the base
 installation needs no new dependency.
@@ -32,7 +32,7 @@ that routes natural-language requests through the orchestrator, the policy and
 auditor approval, with output in the central console. The eleventh adds
 [long context and confidentiality](#long-context-and-confidentiality) controls.
 The twelfth adds end-to-end simulated audit workflows
-(`tests_client/test_llm_scenarios.py`) and the [user guide](agent.md).
+(`tests_client/test_llm_scenarios.py`) and the [user guide](llm-usage.md).
 The thirteenth adds the optional [OpenAI-compatible provider](#openai-compatible-provider)
 for LAN inference servers such as Ollama or llama.cpp.
 The [OpenCode V2 provider](#opencode-v2-provider) connects to a separately
@@ -138,7 +138,7 @@ must not be opened on the client as though it were local. Controlled retrieval
 of SVD metadata/content belongs to subsequent increments.
 This layer imports neither GDB nor toolkit implementation modules.
 
-The snapshot is served by the [`target.context`](pygdbserver.md#targetcontext)
+The snapshot is served by the [`target.context`](server-api.md#targetcontext)
 RPC. Collection is split in three layers:
 
 1. `pyGdbToolkit.target_context.collect_target_context()` runs inside GDB and

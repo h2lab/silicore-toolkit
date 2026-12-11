@@ -41,7 +41,7 @@ images. Loading does not run CMake, West, build scripts or pickle files. The
 devicetree is transferred and hashed but is not decoded for live inspection.
 Install the package dependencies, including PyYAML and pyelftools, in an
 environment accessible to GDB's embedded Python; see
-[installation](getting-started.md).
+[loading the module](using-gdb.md#loading-the-module).
 
 ## Direct GDB workflow
 

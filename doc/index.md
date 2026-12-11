@@ -4,26 +4,25 @@ SPDX-License-Identifier: Apache-2.0
 -->
 # silicore-toolkit User Guide
 
-silicore-toolkit provides GDB commands for inspecting embedded targets, a supervised
-debug server, and a terminal dashboard. This guide covers the commands and
-configuration used in both direct GDB sessions and client-server sessions.
-
-Start with the installation and first-session chapter, then use the command
-reference for your inspection tasks. Technical details are grouped in the
-appendices.
+silicore-toolkit provides GDB commands for inspecting embedded targets, a
+supervised debug server, and a terminal dashboard that can attach an LLM
+agent. The first part of this guide is for users: start with the quickstart,
+then follow the chapter matching your session mode — direct GDB, or server
+and dashboard — and the LLM chapter to work with an agent. The second part
+describes the internals of each block for developers and curious readers.
 
 ```{toctree}
 :maxdepth: 2
-:caption: Getting started
+:caption: Quickstart
 
-getting-started
-configuration-examples
+quickstart
 ```
 
 ```{toctree}
 :maxdepth: 2
-:caption: Target inspection
+:caption: Using the toolkit with GDB
 
+using-gdb
 lscpu
 dap
 smp
@@ -32,25 +31,35 @@ svd
 fault_info
 secscan
 rtos
+rtos-zephyr
+rtos-camelot
 ```
 
 ```{toctree}
 :maxdepth: 2
-:caption: Server and client
+:caption: Using the server and the dashboard
 
+server-dashboard
 pygdbserver
-agent
-llm
+configuration-examples
 ```
 
 ```{toctree}
 :maxdepth: 2
-:caption: Technical appendices
+:caption: Using an LLM with the dashboard
 
+llm-usage
+```
+
+```{toctree}
+:maxdepth: 2
+:caption: Internals
+
+architecture
+session
 ocd
 providers-svd
-rtos-camelot
-rtos-zephyr
+server-api
+llm
 rtos-validation
-session
 ```

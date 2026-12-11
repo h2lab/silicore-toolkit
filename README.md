@@ -52,7 +52,7 @@ For an existing installation, uninstall the old distribution before installing
 [`migration/pygdbtoolkit`](migration/pygdbtoolkit/README.md) points users of
 the old PyPI name to the new distribution; it does not install it automatically.
 
-Follow the [first-session guide](doc/getting-started.md) for GDB setup or the
+Follow the [quickstart](doc/quickstart.md) for GDB setup or the
 server/client workflow. Adapt an [example configuration](doc/configuration-examples.md)
 to your board and probe. Keep the server API on loopback unless protected by
 appropriate network, TLS and authentication controls.
@@ -70,7 +70,7 @@ servers or an existing OpenCode V2 server) that uses the OCD,
 GDB and toolkit commands to answer the auditor's natural-language requests.
 Risky plans require explicit approval, and production data should only be
 analysed with a local model on trusted equipment. See the
-[agent-assisted audit guide](doc/agent.md).
+[LLM user guide](doc/llm-usage.md).
 
 Optional, provider-independent skills can be enabled with `--llm-skills`;
 the agent loads only the references it needs. The included `arm-cortex-m`
@@ -78,7 +78,7 @@ skill and custom skill directories are described in the
 [LLM integration guide](doc/llm.md#skills).
 
 The optional `silicore-toolkit[disassembly]` extra adds local Thumb disassembly
-for explicitly selected code captures; see the [agent guide](doc/agent.md).
+for explicitly selected code captures; see the [LLM user guide](doc/llm-usage.md).
 
 ## Run the tests with tox
 
