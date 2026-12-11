@@ -156,8 +156,8 @@ info registers pc
 lscpu
 ```
 
-Use the package installation or Python path setup from the getting-started
-guide. `dap core` is preferable to a bare `thread` command when subsequent
+Use the package installation or Python path setup from
+[using the toolkit with GDB](using-gdb.md#loading-the-module). `dap core` is preferable to a bare `thread` command when subsequent
 monitor operations must refer to the same CPU. Without a configured SMP
 `hwthread` inventory, the toolkit will not turn OS task threads into CPUs.
 

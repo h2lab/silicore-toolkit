@@ -56,7 +56,7 @@ also supports the JSON-RPC sequence `rtos.project.begin`, `rtos.project.put`,
 only the required build files and uses the same GDB loader as the local CLI.
 No shared filesystem or server-to-client filesystem access is needed.
 
-See [the RTOS RPC protocol](pygdbserver.md#remote-rtos-projects) for parameters,
+See [the RTOS RPC protocol](server-api.md#remote-rtos-projects) for parameters,
 chunk limits and the versioned status format. In silicore-dashboard, the
 `project <path> <type>` command drives this sequence: it validates the project
 type against the shared registry (`camelot` or `zephyr`), uploads the declaration

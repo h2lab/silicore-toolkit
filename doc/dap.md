@@ -150,7 +150,7 @@ its AP-only semantics.
 
 The same commands work through pyGdbServer's `command.execute`. Structured RPCs
 are also available: `target.cores`, `target.core`, and `target.select_core` with
-`{"core": 1}`. See [pygdbserver.md](pygdbserver.md).
+`{"core": 1}`. See the [server JSON API](server-api.md).
 
 ### Hardware Validation
 

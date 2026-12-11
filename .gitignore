@@ -12,3 +12,5 @@ dist
 *.pyc
 **/.doc
 **venv*
+*.svd
+*.json
