@@ -1217,6 +1217,12 @@ base installation remains usable without it. The same orchestrator, protection
 policy, auditor approvals, masking and journaling apply unchanged: only the
 conversation transport differs from the Copilot adapter.
 
+The OpenAI-compatible and OpenCode HTTP clients verify HTTPS certificates
+using the system trust store. Install a private CA in that store before using
+an endpoint signed by it. Proxy environment variables remain ignored.
+On Linux, OpenSSL's `SSL_CERT_FILE` and `SSL_CERT_DIR` environment variables
+can override its default certificate locations.
+
 ### Installation and configuration
 
 Install the extra, then select the provider with its endpoint and model:
