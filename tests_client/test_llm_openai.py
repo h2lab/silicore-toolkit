@@ -6,6 +6,10 @@
 import asyncio
 from collections.abc import AsyncIterator, Callable
 import json
+import shutil
+import ssl
+import subprocess
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -14,6 +18,7 @@ import httpx
 import pytest
 
 from silicore_dashboard.llm.contracts import ToolDefinition, ToolResult
+from silicore_dashboard.llm._http import open_client
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.controller import AgentController, AgentSettings
 from silicore_dashboard.llm.openai_compat import OpenAiConfig, OpenAiProvider
@@ -42,6 +47,82 @@ _TOOLS = (
 )
 
 Handler = Callable[[httpx.Request], httpx.Response]
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("openssl") is None,
+    reason="requires OpenSSL's Linux system trust configuration",
+)
+def test_https_system_trust_and_ignored_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def certificate(name: str) -> tuple[Path, Path]:
+        cert = tmp_path / f"{name}.pem"
+        key = tmp_path / f"{name}.key"
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-keyout",
+                str(key),
+                "-out",
+                str(cert),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return cert, key
+
+    trusted, key = certificate("trusted")
+    untrusted, _ = certificate("untrusted")
+    empty_dir = tmp_path / "empty-certs"
+    empty_dir.mkdir()
+    monkeypatch.setenv("SSL_CERT_FILE", str(trusted))
+    monkeypatch.setenv("SSL_CERT_DIR", str(empty_dir))
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "")
+
+    async def exercise() -> None:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(trusted, key)
+
+        async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        server = await asyncio.start_server(respond, "127.0.0.1", 0, ssl=context)
+        async with server:
+            assert server.sockets
+            port = server.sockets[0].getsockname()[1]
+            async with open_client(f"https://localhost:{port}", {}, 5, None, "install") as client:
+                assert (await client.get("/")).text == "OK"
+                with pytest.raises(httpx.ConnectError):
+                    await client.get(f"https://127.0.0.1:{port}/")
+
+            monkeypatch.setenv("SSL_CERT_FILE", str(untrusted))
+            async with open_client(f"https://localhost:{port}", {}, 5, None, "install") as client:
+                with pytest.raises(httpx.ConnectError):
+                    await client.get("/")
+
+    asyncio.run(exercise())
 
 
 def _provider(handler: Handler, **config: Any) -> OpenAiProvider:
@@ -849,6 +930,22 @@ def test_missing_httpx_dependency_is_explicit_guidance(
         await provider.close()
 
     asyncio.run(exercise())
+
+
+def test_missing_system_trust_dependency_is_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import builtins
+
+    original = builtins.__import__
+
+    def reject_truststore(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "truststore":
+            raise ImportError("private diagnostic")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", reject_truststore)
+    with pytest.raises(ProviderError, match="truststore") as error:
+        open_client("https://server.lan/v1", {}, 5, None, "Install the openai extra.")
+    assert "private diagnostic" not in str(error.value)
 
 
 def _catalogue(handler: Handler, *responses: httpx.Response) -> tuple[_Script, OpenAiProvider]:

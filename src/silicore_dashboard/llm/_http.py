@@ -12,6 +12,7 @@ response bodies are never forwarded.
 import asyncio
 from collections.abc import Awaitable
 import math
+import ssl
 from typing import TYPE_CHECKING, Any
 
 from .contracts import JsonValue
@@ -62,24 +63,31 @@ def open_client(
     Returns
     -------
     httpx.AsyncClient
-        A client that never follows redirects and ignores proxy environment
-        variables: audit data must reach the configured endpoint directly,
-        never an ambient intermediary.
+        A client that verifies HTTPS using the system trust store, never follows
+        redirects and ignores proxy environment variables: audit data must
+        reach the configured endpoint directly, never an ambient intermediary.
 
     Raises
     ------
     ProviderError
-        If the optional httpx dependency is not installed.
+        If an optional HTTP or system trust dependency is unavailable.
     """
     try:
         import httpx
     except ImportError:
         raise ProviderError(guidance) from None
+    try:
+        import truststore
+    except ImportError:
+        raise ProviderError(
+            f"{guidance} System TLS trust requires truststore on a supported platform."
+        ) from None
     return httpx.AsyncClient(
         base_url=base_url,
         headers=headers,
         timeout=timeout,
         transport=transport,
+        verify=truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
         follow_redirects=False,
         trust_env=False,
     )

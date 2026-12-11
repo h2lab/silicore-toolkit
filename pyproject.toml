@@ -58,9 +58,11 @@ copilot = [
 ]
 openai = [
     "httpx>=0.27,<1",
+    "truststore>=0.10,<1",
 ]
 opencode = [
     "httpx>=0.27,<1",
+    "truststore>=0.10,<1",
 ]
 disassembly = [
     "capstone>=5,<6",
