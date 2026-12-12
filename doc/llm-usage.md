@@ -156,17 +156,34 @@ The approval shows every target read before execution; the decoder can only
 use captured bytes, even when it derives a stack address. Missing data remains
 explicit, and the fault decoder assumes little-endian words.
 
-## Giving the agent the project context
+## Typical workflow with a project
 
-Load a project with the `project` command in the **command prompt** before
-opening the agent session; see
-[working with projects](server-dashboard.md#working-with-projects) for the
-command itself. Loading the project records its context; it does not send
-every source file to the model. The first agent request opens a conversation
-with the current project and target context. If a conversation was already
-open, enter `/new` in the **agent prompt** after loading or changing the
-project. Running `audit` displays fresh information but does not update an
-existing agent conversation.
+Follow this order so the LLM session receives the loaded project and its
+current audit context:
+
+1. In the **command prompt**, load the project with `project`; for example:
+
+   ```text
+   project /absolute/path/to/zephyr-workspace/build zephyr
+   ```
+
+   For Camelot, use `project /absolute/path/to/sample-project camelot`.
+   Loading transfers the declared project artifacts and records the project
+   in the dashboard's audit context; it does not send every source file to
+   the model. See [working with projects](server-dashboard.md#working-with-projects)
+   for details.
+
+2. In the **command prompt**, run `audit` to refresh and inspect the target
+   and project audit context.
+
+3. Then, in the **agent prompt**, send a natural-language request. The first
+   request opens an LLM session with a fresh target snapshot and the loaded
+   audit context; its tool catalogue is built from that project.
+
+If an agent session was already open when you loaded or changed the project,
+enter `/new` in the **agent prompt** before requesting project tools. `audit`
+refreshes and displays context but does not update an existing session. Use
+`/tools` to inspect the tools exposed to the current session.
 
 With a loaded project, the model can request bounded pages of local project
 metadata, including paths and artifact hashes, through `project_details`. These
@@ -174,13 +191,13 @@ results are sent to the configured provider without a separate approval and are
 best-effort masked; this is independent of permission to read source files.
 The metadata does not prove which firmware is running or that sources match it.
 
-For Zephyr, use `project /absolute/path/to/zephyr-workspace/build zephyr`.
-Build identity and artifact digests enter the same audit context. For application,
-kernel and module sources, explicitly add `--workspace /absolute/path/to/zephyr-workspace`.
-The generated local `zephyr_modules.txt` is required for discovery but is not
-uploaded. Access uses `build`, `application`, `zephyr` and `module-NAME` aliases,
-not arbitrary workspace paths. Existing provider disclosure consent still applies.
-Local source revisions are not verified against the ELF.
+For Zephyr, build identity and artifact digests enter the same audit context.
+For application, kernel and module sources, explicitly add
+`--workspace /absolute/path/to/zephyr-workspace`. The generated local
+`zephyr_modules.txt` is required for discovery but is not uploaded. Access uses
+`build`, `application`, `zephyr` and `module-NAME` aliases, not arbitrary
+workspace paths. Existing provider disclosure consent still applies. Local
+source revisions are not verified against the ELF.
 See [Zephyr support](rtos-zephyr.md#remote-client-and-audit-context).
 
 ## Reading project sources

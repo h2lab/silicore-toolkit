@@ -37,6 +37,7 @@ from .llm.rendering import (
     describe_session,
     describe_sessions,
     describe_status,
+    describe_tools,
     describe_tokens,
     describe_usage,
     printable,
@@ -50,11 +51,21 @@ _COMMAND_HISTORY_LIMIT = 40
 _CREDITS_REFRESH_SECONDS = 60.0
 _AUDIT_SUBCOMMANDS = {"start", "status", "resume", "stop", "--export"}
 _AUDIT_LOCAL = {"status", "--export"}
-_AGENT_COMMANDS = {"/status", "/new", "/compact", "/sessions", "/cancel", "/end", "/list"}
+_AGENT_COMMANDS = {
+    "/status",
+    "/new",
+    "/compact",
+    "/sessions",
+    "/cancel",
+    "/end",
+    "/list",
+    "/tools",
+}
 _AGENT_HELP = (
     ("TEXT", "Send a natural-language request; the first one opens a session."),
     ("/status", "Show provider readiness and authentication guidance."),
     ("/list", "List the models served by the provider."),
+    ("/tools", "List the tools exposed to the current session."),
     ("/use MODEL", "Use a served model for the sessions opened afterwards."),
     ("/new", "Cancel any request and open a session on a fresh target snapshot."),
     ("/compact", "Continue the session in a new one seeded with a bounded recollection."),
@@ -543,7 +554,7 @@ class SilicoreDashboardApp(App[None]):
             self._update_llm_usage()
 
     async def _agent_command(self, name: str, argument: str = "") -> None:
-        local = name in {"/status", "/sessions", "/list", "/use"}
+        local = name in {"/status", "/sessions", "/list", "/tools", "/use"}
         if not local and self._audit_transition:
             self._append_output("Wait for the audit snapshot to complete", error=True)
             return
@@ -575,6 +586,8 @@ class SilicoreDashboardApp(App[None]):
                 self._show_agent_session(await agent.resume(argument))
             elif name == "/sessions":
                 self._write_output(describe_sessions(agent.sessions()))
+            elif name == "/tools":
+                self._write_output(describe_tools(agent.tools))
             elif name == "/cancel":
                 if not await agent.cancel():
                     self._append_output("No agent request is running")

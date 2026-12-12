@@ -1746,6 +1746,7 @@ Lines starting with `/` are handled locally and never sent to the model:
 | *text* | Send a natural-language request. The first one opens a session. |
 | `/status` | Show provider readiness, authentication guidance (for example, run `copilot login`), the session's context usage and its provider-reported tokens. |
 | `/list` | List the models served by the provider, marking the one used for new sessions. |
+| `/tools` | List the tools exposed to the current session, with short descriptions. |
 | `/use MODEL` | Use a served model for the sessions opened afterwards; the launcher option stays the default until then. |
 | `/new` | Cancel any request, close the session and open one on a fresh target snapshot. |
 | `/compact` | Continue the idle session in a new one, seeded with a recollection of it. |

@@ -15,6 +15,7 @@ from silicore_dashboard.llm.contracts import (
     PlannedAction,
     TargetContext,
     ToolCall,
+    ToolDefinition,
     ToolResult,
 )
 from silicore_dashboard.llm.controller import (
@@ -43,6 +44,7 @@ from silicore_dashboard.llm.provider import (
 from silicore_dashboard.llm.rendering import (
     MAX_BUFFERED_TEXT_CHARS,
     MAX_DISPLAYED_REGIONS,
+    MAX_TOOL_DESCRIPTION_CHARS,
     AgentTranscript,
     describe_context,
     describe_credits,
@@ -51,6 +53,7 @@ from silicore_dashboard.llm.rendering import (
     describe_session,
     describe_sessions,
     describe_status,
+    describe_tools,
     describe_tokens,
     describe_usage,
     printable,
@@ -281,6 +284,22 @@ def test_sessions_are_listed_with_their_titles() -> None:
         "Journaled agent sessions (oldest first)",
         "  a  2026-01-01T00:00:00Z  scripted",
         "  b  2026-01-02T00:00:00Z  scripted · continues a",
+    ]
+
+
+def test_tools_are_listed_with_bounded_literal_descriptions() -> None:
+    tools = (
+        ToolDefinition("read", "Read a local value.", {}),
+        ToolDefinition("inspect", "Sensitive\u202e " + "detail " * 40, {}),
+    )
+    lines = _plain(describe_tools(tools))
+    assert lines[0] == "LLM tools exposed to the current session (2)"
+    assert lines[1] == "  read: Read a local value."
+    assert lines[2].startswith("  inspect: Sensitive\ufffd")
+    assert len(lines[2].split(": ", maxsplit=1)[1]) <= MAX_TOOL_DESCRIPTION_CHARS
+    assert lines[2].endswith("...")
+    assert _plain(describe_tools(())) == [
+        "No agent session is open; tools will be listed after one is opened."
     ]
 
 

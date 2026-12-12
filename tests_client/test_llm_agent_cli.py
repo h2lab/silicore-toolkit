@@ -1100,12 +1100,21 @@ def test_agent_cli_commands_are_handled_locally() -> None:
             app = AgentApp(server.url, AgentSettings(provider))
             async with app.run_test(size=(110, 45)) as pilot:
                 await until(pilot, lambda: app._connected)
-                for command in ("/help", "/STATUS", "/cancel", "/end", "/unknown", "/new"):
+                for command in (
+                    "/help",
+                    "/STATUS",
+                    "/tools",
+                    "/cancel",
+                    "/end",
+                    "/unknown",
+                    "/new",
+                ):
                     await type_agent(pilot, app, command)
                 await until(pilot, lambda: "Agent error" in console(app))
                 await app.workers.wait_for_complete()
                 output = console(app)
                 assert "AGENT COMMANDS" in output
+                assert "/tools" in output
                 assert "not ready · authentication required" in output
                 assert "Run 'copilot login'." in output
                 assert "No agent request is running" in output
@@ -1114,6 +1123,31 @@ def test_agent_cli_commands_are_handled_locally() -> None:
                 assert "provider scripted is not ready" in output
                 assert server.requests == []
                 assert provider.sessions == []
+
+    asyncio.run(exercise())
+
+
+def test_tools_command_lists_current_session_definitions() -> None:
+    async def exercise() -> None:
+        provider = TrackedProvider(_answer("ready"))
+        async with FakeRpcServer(_responses()) as server:
+            app = AgentApp(server.url, AgentSettings(provider))
+            async with app.run_test(size=(110, 45)) as pilot:
+                await until(pilot, lambda: app._connected)
+                await type_agent(pilot, app, "Start a session")
+                await until(pilot, lambda: "Agent request completed" in console(app))
+                await type_agent(pilot, app, "/tools")
+                await until(pilot, lambda: "LLM tools exposed" in console(app))
+                output = console(app)
+                exposed = provider.sessions[0].tools
+                assert exposed
+                assert all(tool.name in output for tool in exposed)
+                assert "target_observe" in output
+                assert "Observe one target context" in output
+                await type_agent(pilot, app, "/end")
+                await until(pilot, lambda: "Agent session closed" in console(app))
+                await type_agent(pilot, app, "/tools")
+                await until(pilot, lambda: "No agent session is open" in console(app))
 
     asyncio.run(exercise())
 
