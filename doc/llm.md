@@ -97,8 +97,9 @@ disclosure is authorized. A session notice confirms when skill access is enabled
 Each skill is a directory named by a lowercase identifier with a `SKILL.md`
 containing YAML front matter (`name` and `description`) and an optional
 `references/` directory of Markdown files. The distribution includes
-`arm-cortex-m`; add packaging entries for additional bundled skills. Custom
-directories may contain further skills without changing the dashboard.
+`arm-cortex-m` and `arm-cortex-m-reverse-engineering`; add packaging entries
+for additional bundled skills. Custom directories may contain further skills
+without changing the dashboard.
 
 When enabled, the initial audit data includes up to three skill names and
 shortened descriptions (at most 200 characters each). Truncation and additional
