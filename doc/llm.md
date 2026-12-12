@@ -511,6 +511,97 @@ bounded locally. The result is the command's rendered report — display text,
 not validated fields; an unsupported target or detached session fails
 explicitly.
 
+### Function and peripheral investigations
+
+`investigate_function` is advertised when a transferred project ELF is available,
+in both catalogues. It returns a structured technical evidence sheet: exact
+function identity, decoded control flow, direct caller/callee graph, optional
+DWARF line locations and authorized source excerpts, and conservative Arm hardware
+address candidates. These are evidence for the model's technical analysis, not
+a generated claim of semantic correctness. The role, algorithm and possible
+anomalies must be explained from those observations, not inferred from a name.
+
+```json
+{
+  "function": "uart_send",
+  "analysis_mode": "static",
+  "include_callers": true,
+  "caller_depth": 1,
+  "callee_depth": 2,
+  "include_source": true,
+  "include_disassembly": true,
+  "include_hardware_access": true
+}
+```
+
+`file` selects a transferred executable when several exist; `table` selects a
+symbol table. The name must identify a defined function with a recorded size.
+Static mode is the default and does not read target memory. Disassembly combines
+ordinary ELF pages, up to 8192 code bytes and 32 KiB of decoded instructions.
+The graph examines at most 128 defined functions and 64 direct call edges;
+depths are 0-3. It does not prove completeness for indirect calls, inlining or
+tail calls. DWARF scanning is bounded to 100000 line entries and 32 locations.
+Missing debug information, unresolved calls, truncated code and unavailable
+functions are reported explicitly. Hardware candidates use conservative Arm
+constant/literal addressing; absence of candidates is not evidence of absence
+of MMIO, and they are not verified against a device SVD.
+
+Source reads go exclusively through the existing consent-bound source browser,
+including authorized workspace aliases. ELF build-time paths never authorize
+host-file access. Source evidence consists of literal matches and up to four
+100-line excerpts; it may contain references rather than a complete definition.
+Unavailable source access carries an explicit reason. A `read` or `grep`
+prohibition denies source-inclusive investigation. Static sheets retain structured
+identity and omission markers within 48 KiB, rather than returning an opaque
+JSON preview. ELF and source metadata do not prove running firmware identity.
+
+Dynamic mode additionally expands the call into `target_status` and
+`register_values`, with the existing approval and per-operation context checks.
+It never resumes execution or installs breakpoints. This is a target snapshot,
+not an execution trace of the named function, and does not establish that the
+function is currently active. The returned composite preserves the original
+call ID and partial observations.
+
+`investigate_peripheral` is available in both catalogues:
+
+```json
+{
+  "peripheral": "USART2",
+  "analysis_mode": "static",
+  "include_svd": true,
+  "include_datasheet": true,
+  "include_firmware_usage": true,
+  "include_register_values": false,
+  "registers": []
+}
+```
+
+The composite combines bounded SVD metadata, authorized source references and
+ELF symbol-name matches, and up to eight passages from the configured technical
+knowledge service. `file` optionally selects the transferred ELF. A missing
+source browser, ELF or knowledge service is explicitly marked unavailable.
+Document searches do not assume a device filter; verify their applicability
+and cite the returned document metadata. `include_datasheet` retrieves indexed
+technical passages, not an entire datasheet. Literal firmware references do
+not establish compiled usage, reachability or the actual register configuration.
+
+Static mode never reads peripheral registers. Values require
+`analysis_mode: "dynamic"`, `include_register_values: true`, and 1-16 explicit,
+case-insensitively unique register names. An empty list is accepted only when
+values are not requested. Reads reuse `inspect_peripheral` preparation: exact
+SVD addresses, widths, access metadata and fingerprint are checked before final
+policy assessment and approval. Required metadata is still prepared when
+`include_svd` is false. No register sweep or execution control is performed.
+Reads may have hardware side effects; underlying tool prohibitions and denied
+address ranges remain enforced. Do not report real hardware state from a
+static sheet or from missing/failed reads.
+
+Peripheral results retain the original call ID, requested evidence categories,
+individual operations, explicit missing evidence, interruption and truncation
+markers. As with other composites, `complete` means operations finished, not
+that an exhaustive diagnosis is available; the encoded envelope remains bounded
+to 64 KiB and is bounded again after disclosure masking.
+
 When `--knowledge-url` is configured, three read-only tools call pyGdbKnowledge
 over HTTP instead of pyGdbServer RPC. They are not advertised otherwise; the
 optional `--knowledge-rd-token` file is sent only as a read-only Bearer token.
@@ -555,6 +646,8 @@ advertised individually when a project is loaded:
 | `memory_read` | MI `-data-read-memory-bytes <address> <length>` | read memory |
 | `analyze_address` | `analyze.address` correlated GDB analysis: nearest symbol, enclosing function, source line, disassembled instruction, ELF section/file and observed target bytes | read memory |
 | `investigate_fault` | `command.execute` with the fixed `fault_info` command line | read memory |
+| `investigate_function` | local transferred-ELF technical sheet and authorized sources; dynamic mode additionally expands to `target_status` and `register_values` | observe; approved register access in dynamic mode |
+| `investigate_peripheral` | composite SVD, firmware evidence and optional knowledge search and individually prepared register reads | observe; read memory only when explicitly requested |
 | `workspace_list` | `workspace.list` with no RPC parameters | observe filenames and entry types |
 | `workspace_upload` | `workspace.upload` with a plain `filename` and generated UTF-8 `content`, encoded as base64 by the client | persistent change on the server |
 | `workspace_download` | chunked `workspace.download` with a plain `filename` | local file creation; metadata-only result |
@@ -765,6 +858,8 @@ The default rules are:
 | `memory_read` | `require_approval` | Any target memory read may have side effects, even with a declared RAM/ROM/flash region and read permission. |
 | `analyze_address` | `require_approval` | The correlated analysis reads up to 16 bytes of target memory at the address; a `memory_read` prohibition and denied address ranges apply to the observation window. |
 | `investigate_fault` | `require_approval` | The fixed `fault_info` command reads fault registers and register-selected stacked memory; it is denied when `memory_read` or `register_values` is prohibited or denied address ranges are configured. |
+| `investigate_function` | `allow` in static mode; `require_approval` for dynamic registers | Local ELF/source evidence preserves underlying source prohibitions; dynamic register access preserves `register_values` prohibitions. |
+| `investigate_peripheral` | Depends on expanded operations | Static evidence is read-only; explicit dynamic register reads require exact SVD preparation and the normal memory-read policy. |
 | `register_values` | `require_approval` | Fetches target values rather than register catalogue metadata. |
 | `target_select_core` | `require_approval` | Attaching may halt the core; selection changes context for later steps. |
 | `workspace_erase` | `require_approval` | Deletes a server workspace file permanently; explicit auditor consent is required and deletion cannot be rolled back. |

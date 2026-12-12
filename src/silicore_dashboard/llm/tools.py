@@ -46,7 +46,7 @@ class _Parameter:
     maximum: int | float = 0
     max_length: int = MAX_COMMAND_CHARACTERS
     max_items: int = 0
-    default: int | float | bool | None = None
+    default: str | int | float | bool | None = None
     choices: tuple[str, ...] = ()
 
     def schema(self) -> JsonObject:
@@ -236,6 +236,24 @@ class _Tool:
 _UNKNOWN = (ActionEffect.UNKNOWN,)
 _COMPOSITE_TOOLS = (
     _Tool(
+        "investigation_firmware",
+        "Collect authorized firmware source references and transferred ELF symbol matches.",
+        "local.investigation.firmware",
+        parameters=(
+            _Parameter("peripheral", "string", "Exact peripheral identifier.", max_length=128),
+            _Parameter("file", "string", "Transferred ELF selection.", False, max_length=1024),
+        ),
+    ),
+    _Tool(
+        "investigation_unavailable",
+        "Report an explicitly unavailable investigation evidence source.",
+        "local.investigation.unavailable",
+        parameters=(
+            _Parameter("section", "string", "Unavailable evidence section.", max_length=64),
+            _Parameter("reason", "string", "Reason the evidence is unavailable.", max_length=256),
+        ),
+    ),
+    _Tool(
         "inspect_core",
         "Inspect the selected core with optional register names and values.",
         "local.composite.core",
@@ -396,6 +414,65 @@ _COMPOSITE_TOOLS = (
     ),
 )
 _TOOLS = (
+    _Tool(
+        "investigate_peripheral",
+        "Produce a bounded peripheral investigation sheet: SVD configuration metadata, "
+        "technical-document passages, firmware source/symbol references and optionally "
+        "approved values of explicitly selected registers. Static mode never reads peripheral "
+        "memory; dynamic mode does not resume execution. Reads can have hardware side effects. "
+        "Missing evidence is explicit; literal references do not prove compiled firmware usage.",
+        "local.composite.investigate_peripheral",
+        parameters=(
+            _Parameter("peripheral", "string", "Exact peripheral name.", max_length=128),
+            _Parameter(
+                "analysis_mode",
+                "string",
+                "static or dynamic stopped-target reads.",
+                False,
+                choices=("static", "dynamic"),
+                default="static",
+            ),
+            _Parameter(
+                "include_svd", "boolean", "Include bounded SVD fields.", False, default=True
+            ),
+            _Parameter(
+                "include_datasheet",
+                "boolean",
+                "Search configured technical documents.",
+                False,
+                default=True,
+            ),
+            _Parameter(
+                "include_firmware_usage",
+                "boolean",
+                "Include authorized source and ELF references.",
+                False,
+                default=True,
+            ),
+            _Parameter(
+                "include_register_values",
+                "boolean",
+                "Read explicitly selected registers.",
+                False,
+                default=False,
+            ),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Exact names; required for register reads.",
+                False,
+                max_length=128,
+                max_items=16,
+            ),
+            _Parameter(
+                "file",
+                "string",
+                "Transferred ELF selection for firmware references.",
+                False,
+                max_length=1024,
+            ),
+        ),
+    ),
     _Tool("target_context", "Read the versioned target context without probing.", "target.context"),
     _Tool("target_status", "Read execution state and selected thread/core.", "target.status"),
     _Tool("target_cores", "List debug-server CPU contexts.", "target.cores"),
@@ -680,6 +757,51 @@ _ELF_DISASSEMBLY_LIMIT = _Parameter(
 )
 
 _ELF_TOOLS = (
+    _Tool(
+        "investigate_function",
+        "Produce a bounded technical investigation sheet from a transferred ELF, function "
+        "symbols, DWARF source locations, disassembly, direct callers/callees and potential "
+        "hardware accesses. Authorized sources are included when available. Static mode "
+        "never reads target memory; dynamic mode adds approved stopped-target observations, "
+        "without resuming execution. Missing evidence and incomplete analysis are explicit; "
+        "the sheet is not proof of semantic correctness or firmware/target equality.",
+        "local.elf.investigate_function",
+        parameters=(
+            _ELF_FILE,
+            _ELF_FUNCTION,
+            _ELF_TABLE,
+            _Parameter(
+                "analysis_mode",
+                "string",
+                "static or stopped-target dynamic observations.",
+                False,
+                choices=("static", "dynamic"),
+                default="static",
+            ),
+            _Parameter(
+                "include_callers", "boolean", "Include direct caller graph.", False, default=True
+            ),
+            _Parameter("caller_depth", "integer", "Caller graph depth.", False, 0, 3, default=1),
+            _Parameter("callee_depth", "integer", "Callee graph depth.", False, 0, 3, default=2),
+            _Parameter(
+                "include_source",
+                "boolean",
+                "Include authorized source evidence.",
+                False,
+                default=True,
+            ),
+            _Parameter(
+                "include_disassembly", "boolean", "Include root disassembly.", False, default=True
+            ),
+            _Parameter(
+                "include_hardware_access",
+                "boolean",
+                "Include potential hardware accesses.",
+                False,
+                default=True,
+            ),
+        ),
+    ),
     _Tool(
         "elf_inspect",
         "Read general ELF information of a transferred project executable, analyzed locally "
@@ -991,6 +1113,18 @@ class ToolCatalogue:
         ) and isinstance(arguments["address"], str):
             arguments["address"] = int(arguments["address"], 16)
         params = dict(arguments)
+        if tool.name == "investigate_peripheral":
+            registers = arguments.get("registers", [])
+            if not isinstance(registers, list):
+                raise ToolValidationError("registers must be a list")
+            names = [str(name).casefold() for name in registers]
+            if len(names) != len(set(names)):
+                raise ToolValidationError("register selection contains duplicate names")
+            if arguments["include_register_values"]:
+                if arguments["analysis_mode"] != "dynamic":
+                    raise ToolValidationError("register values require dynamic analysis_mode")
+                if not registers:
+                    raise ToolValidationError("register values require explicit register names")
         if tool.name in ("read", "glob", "grep"):
             try:
                 validate_source_arguments(tool.name, arguments)

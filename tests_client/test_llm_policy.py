@@ -159,6 +159,7 @@ def test_every_current_catalogue_tool_has_an_explicit_policy_expectation() -> No
         "toolkit_help",
         "register_names",
         "workspace_list",
+        "investigate_peripheral",
     }
     approval = {
         "memory_read",

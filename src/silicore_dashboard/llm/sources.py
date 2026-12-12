@@ -134,6 +134,35 @@ class SourceBrowser:
         except OSError as error:
             raise SourceError(f"cannot read source metadata: {error.strerror}") from error
 
+    def investigation_search(self, pattern: str) -> JsonObject:
+        """Search authorized roots with bounded evidence and no implicit host-path access."""
+        if self._roots is None:
+            return self.execute("grep", {"path": ".", "pattern": pattern})
+        matches: list[JsonValue] = []
+        truncated = False
+        skipped = 0
+        started = time.monotonic()
+        for alias in self._roots:
+            if len(matches) >= MAX_RESULTS or time.monotonic() - started >= MAX_SCAN_SECONDS:
+                truncated = True
+                break
+            result = self.execute("grep", {"path": alias, "pattern": pattern})
+            entries = result.get("matches")
+            if not isinstance(entries, list):
+                raise SourceError("invalid authorized source search result")
+            available = MAX_RESULTS - len(matches)
+            matches.extend(entries[:available])
+            truncated = truncated or result.get("truncated") is True or len(entries) > available
+            omitted = result.get("skipped_files")
+            if isinstance(omitted, int):
+                skipped += omitted
+        return {
+            "matches": matches,
+            "truncated": truncated,
+            "skipped_files": skipped,
+            "note": "Literal source matches, not proof of compiled or reachable usage.",
+        }
+
     @contextmanager
     def _directory(self, parts: tuple[str, ...], *, check_identity: bool = True) -> Iterator[int]:
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

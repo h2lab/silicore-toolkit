@@ -22,6 +22,7 @@ from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_work
 from .approval import AuditorApprover, create_approval_request
 from .composites.core import CompositePlan, expand_composite_plan
 from .composites.fault import cached_cpuid, decode_arguments, register_values
+from .composites.investigation import bound_sheet
 from .composites.peripheral import (
     expand_peripheral_plan,
     prepare_metadata_plan,
@@ -33,6 +34,7 @@ from .contracts import (
     ActionEffect,
     ActionPlan,
     JsonObject,
+    JsonValue,
     PlannedAction,
     PolicyDecision,
     PolicyOutcome,
@@ -398,7 +400,9 @@ class ToolGateway:
             fault_policy_plan: ActionPlan | None = None
             fault_policy_decision: PolicyDecision | None = None
             if self._policy is not None and any(
-                step.call.name == "inspect_fault" for step in plan.steps
+                step.call.name
+                in ("inspect_fault", "investigate_function", "investigate_peripheral")
+                for step in plan.steps
             ):
                 fault_policy_plan = _prepare_plan(plan, self._catalogue).normalized()
                 initial = trace.evaluate(self._policy, fault_policy_plan, context, "composite")
@@ -807,6 +811,27 @@ class ToolGateway:
                         "tool": call.name,
                         "method": call.method,
                     }
+                    if call.method.startswith("local.investigation."):
+                        arguments = call.tool_call().arguments
+                        try:
+                            with trace.span("gateway.call", kind="investigation", **labels):
+                                if call.name == "investigation_unavailable":
+                                    evidence = {
+                                        "section": arguments["section"],
+                                        "unavailable_reason": arguments["reason"],
+                                    }
+                                else:
+                                    evidence = await self._investigation_firmware(
+                                        arguments, call.timeout
+                                    )
+                        except (ElfError, SourceError, ValueError) as error:
+                            results.append(_failure(call.call_id, str(error)))
+                            break
+                        result = trace.result(step, call.call_id, evidence, command=False)
+                        results.append(result)
+                        if result.is_error:
+                            break
+                        continue
                     if call.method == "local.project.details":
                         if (
                             self._project_details is None
@@ -988,6 +1013,15 @@ class ToolGateway:
                                     ),
                                     timeout=call.timeout,
                                 )
+                                if (
+                                    call.name == "investigate_function"
+                                    and call.tool_call().arguments["include_source"]
+                                ):
+                                    elf_result["source"] = await self._investigation_sources(
+                                        str(call.tool_call().arguments["function"]), call.timeout
+                                    )
+                                if call.name == "investigate_function":
+                                    elf_result = bound_sheet(elf_result)
                         except TimeoutError:
                             results.append(
                                 ToolResult(
@@ -1002,7 +1036,7 @@ class ToolGateway:
                                 )
                             )
                             break
-                        except ElfError as error:
+                        except (ElfError, SourceError, ValueError) as error:
                             results.append(
                                 ToolResult(
                                     call.call_id,
@@ -1144,6 +1178,84 @@ class ToolGateway:
                 if changed_target:
                     self._target_epoch += 1
         return tuple(results)
+
+    async def _investigation_sources(self, pattern: str, timeout: float) -> JsonObject:
+        """Gather source evidence only through the consent-bound source browser."""
+        if self._sources is None:
+            return {"unavailable_reason": "authorized source access is unavailable"}
+        if self._sources_current is None or not self._sources_current():
+            raise SourceError("loaded source project changed; open a new agent session")
+
+        def read() -> JsonObject:
+            assert self._sources is not None
+            search = self._sources.investigation_search(pattern)
+            matches = search.get("matches")
+            snippets: list[JsonValue] = []
+            paths: set[str] = set()
+            if isinstance(matches, list):
+                for match in matches:
+                    if not isinstance(match, dict):
+                        continue
+                    path, line = match.get("path"), match.get("line")
+                    if not isinstance(path, str) or not isinstance(line, int) or path in paths:
+                        continue
+                    if len(paths) >= 4:
+                        break
+                    paths.add(path)
+                    snippets.append(
+                        self._sources.execute(
+                            "read", {"path": path, "offset": max(1, line - 10), "limit": 100}
+                        )
+                    )
+            return {
+                "search": search,
+                "snippets": snippets,
+                "note": "Literal source references and bounded excerpts; not proof of "
+                "a function definition, complete body or compiled firmware identity.",
+            }
+
+        try:
+            result = await asyncio.wait_for(asyncio.to_thread(read), timeout=timeout)
+        except TimeoutError:
+            return {"unavailable_reason": "authorized source investigation timed out"}
+        except SourceError as error:
+            return {"unavailable_reason": str(error)}
+        if not self._sources_current():
+            raise SourceError("loaded source project changed during investigation")
+        return result
+
+    async def _investigation_firmware(self, arguments: JsonObject, timeout: float) -> JsonObject:
+        """Collect firmware references without inferring compiled configuration from names."""
+        name = arguments["peripheral"]
+        if not isinstance(name, str):
+            raise ValueError("peripheral must be a string")
+        evidence: JsonObject = {"source": await self._investigation_sources(name, timeout)}
+        if self._elf is None:
+            evidence["elf_symbols"] = {
+                "unavailable_reason": "transferred ELF access is unavailable"
+            }
+        else:
+            if self._elf_current is None or not self._elf_current():
+                raise ElfError("loaded ELF project changed; open a new agent session")
+            params: JsonObject = {"symbol": name, "offset": 0, "limit": 16}
+            if "file" in arguments:
+                params["file"] = arguments["file"]
+            try:
+                evidence["elf_symbols"] = await asyncio.wait_for(
+                    asyncio.to_thread(self._elf.execute, "elf_symbol_lookup", params),
+                    timeout=timeout,
+                )
+            except TimeoutError:
+                evidence["elf_symbols"] = {"unavailable_reason": "ELF symbol search timed out"}
+            except ElfError as error:
+                evidence["elf_symbols"] = {"unavailable_reason": str(error)}
+            if not self._elf_current():
+                raise ElfError("loaded ELF project changed during firmware investigation")
+        evidence["note"] = (
+            "Literal references and symbol matches, not proof of compiled usage, "
+            "runtime reachability or register configuration."
+        )
+        return bound_sheet(evidence)
 
     async def _download(self, call: PreparedCall) -> ToolResult:
         filename = call.tool_call().arguments["filename"]
