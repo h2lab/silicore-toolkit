@@ -237,6 +237,16 @@ It is counted in the context
 usage but not journaled in the store. After loading another project during a
 conversation, use `/new` so the agent receives it.
 
+With a loaded project that transferred declared executables, provider-neutral
+`elf_*` tools analyze those ELF build artifacts locally, without target access
+or a separate approval. Artifact bytes are verified against the SHA-256 digests
+recorded when the project was loaded; a changed artifact or project blocks
+access until the project is reloaded. `elf_inspect` reads the general ELF
+header information (class, byte order, type, machine, entry point, flags and
+section/segment counts) of one executable, selected with the optional `file`
+argument when several were transferred. Results describe the analyzed build
+artifact, never the running target.
+
 ## Conversation persistence
 
 `silicore_dashboard.llm.store.ContextStore` is a synchronous, provider-independent
@@ -511,6 +521,7 @@ advertised individually when a project is loaded:
 | `ocd_command` | `command.execute`, `monitor ` prefix | unknown |
 | `mi_command` | `mi.execute`, command must start with `-` | unknown |
 | `project_details` | paginated local audit project metadata, with a loaded project | observe |
+| `elf_inspect` | local ELF header analysis of a transferred project executable, with a loaded project | observe |
 | `read`, `glob`, `grep` | local project source access, advertised with a loaded project to OpenCode, or to Copilot with explicit source-disclosure consent | observe |
 | `knowledge_search` | pyGdbKnowledge `POST /api/v1/search` with exact metadata filters | observe |
 | `knowledge_get_document` | pyGdbKnowledge document metadata and sections endpoints | observe |

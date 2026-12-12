@@ -41,6 +41,7 @@ _METADATA_TOOLS = frozenset(
 )
 _OPAQUE_TOOLS = frozenset({"toolkit_command", "gdb_command", "ocd_command", "mi_command"})
 _SOURCE_TOOLS = frozenset({"read", "glob", "grep"})
+_ELF_TOOLS = frozenset({"elf_inspect"})
 _PRECEDENCE = {
     PolicyOutcome.ALLOW: 0,
     PolicyOutcome.REQUIRE_APPROVAL: 1,
@@ -102,7 +103,7 @@ class ProtectionPolicy:
         known = {
             definition.name
             for definition in self._catalogue.definitions(
-                include_sources=True, include_project=True
+                include_sources=True, include_project=True, include_elf=True
             )
         }
         tools = tuple(denied_tools)
@@ -207,6 +208,14 @@ class ProtectionPolicy:
                 PolicyOutcome.ALLOW,
                 (
                     "read-only access to the loaded local project; results are disclosed to the provider",
+                ),
+            )
+        if call.name in _ELF_TOOLS:
+            return PolicyDecision(
+                PolicyOutcome.ALLOW,
+                (
+                    "read-only local analysis of a transferred project ELF artifact; "
+                    "results are disclosed to the provider",
                 ),
             )
         if call.name in _OPAQUE_TOOLS:

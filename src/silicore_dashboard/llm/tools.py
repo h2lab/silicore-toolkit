@@ -587,6 +587,24 @@ _PROJECT_TOOLS = (
     ),
 )
 
+_ELF_FILE = _Parameter(
+    "file",
+    "string",
+    "Project-relative transferred executable path; optional when exactly one was transferred.",
+    False,
+    max_length=1024,
+)
+
+_ELF_TOOLS = (
+    _Tool(
+        "elf_inspect",
+        "Read general ELF information of a transferred project executable, analyzed locally "
+        "without target access. Results describe the build artifact, not the running target.",
+        "local.elf.inspect",
+        parameters=(_ELF_FILE,),
+    ),
+)
+
 _SKILL_TOOLS = (
     _Tool(
         "skill_list",
@@ -786,6 +804,7 @@ class ToolCatalogue:
         include_sources: bool = False,
         include_knowledge: bool | None = None,
         include_project: bool = False,
+        include_elf: bool = False,
         black_box: bool = False,
     ) -> tuple[ToolDefinition, ...]:
         """Return detached tool definitions without executable callbacks or a transport."""
@@ -793,6 +812,8 @@ class ToolCatalogue:
         tools: tuple[_Tool, ...] = base + _SOURCE_TOOLS if include_sources else base
         if include_project:
             tools += _PROJECT_TOOLS
+        if include_elf:
+            tools += _ELF_TOOLS
         knowledge_enabled = (
             self._include_knowledge if include_knowledge is None else include_knowledge
         )
@@ -812,7 +833,7 @@ class ToolCatalogue:
         except ValueError as error:
             raise ToolValidationError(str(error)) from error
         tools: tuple[_Tool, ...] = (
-            self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS + _COMPOSITE_TOOLS
+            self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS + _ELF_TOOLS + _COMPOSITE_TOOLS
         )
         if self._include_knowledge:
             tools += _KNOWLEDGE_TOOLS

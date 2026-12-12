@@ -1,0 +1,253 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""Bounded local ELF artifact analysis offered to agent conversations."""
+
+import asyncio
+from dataclasses import asdict
+import hashlib
+import json
+from pathlib import Path
+import struct
+from typing import Any
+
+import pytest
+
+from silicore_dashboard.audit import ProjectContext
+from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, PolicyOutcome, ToolCall
+from silicore_dashboard.llm.gateway import GatewayError, ToolGateway
+from silicore_dashboard.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.project.elf import ElfError, ElfInspector
+from silicore_dashboard.llm.tools import ToolCatalogue
+from silicore_dashboard.project import LoadedProject, ProjectArtifact
+from pyGdbToolkit.shared.rtos import ProjectComponent, ProjectDescription
+from test_llm_contracts import _context
+
+NOW = "2026-01-01T00:00:00+00:00"
+TEXT_ADDRESS = 0x08000100
+DATA_ADDRESS = 0x20000000
+# movs r0, #1 ; bx lr ; one zeroed literal word patched by the relocation.
+TEXT = bytes.fromhex("01207047") + b"\x00\x00\x00\x00"
+
+
+def _elf_bytes() -> bytes:
+    """Build a minimal, valid little-endian ELF32 ARM executable.
+
+    The image contains Thumb code, one data word, a symbol table with the
+    ``main`` function and ``counter`` object, one ``R_ARM_ABS32`` relocation
+    and two PT_LOAD segments with distinct physical and virtual data addresses.
+    """
+    data = b"\x2a\x00\x00\x00"
+    symtab = b"".join(
+        (
+            struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0),
+            struct.pack("<IIIBBH", 1, TEXT_ADDRESS | 1, 4, 0x12, 0, 1),
+            struct.pack("<IIIBBH", 6, DATA_ADDRESS, 4, 0x11, 0, 2),
+        )
+    )
+    strtab = b"\x00main\x00counter\x00"
+    rel = struct.pack("<II", TEXT_ADDRESS + 4, (2 << 8) | 2)
+    shstrtab = b"\x00.text\x00.data\x00.symtab\x00.strtab\x00.rel.text\x00.shstrtab\x00"
+    blobs = (
+        (".text", TEXT, 4),
+        (".data", data, 4),
+        (".symtab", symtab, 4),
+        (".strtab", strtab, 1),
+        (".rel.text", rel, 4),
+        (".shstrtab", shstrtab, 1),
+    )
+    layout: dict[str, tuple[int, int]] = {}
+    offset = 52 + 2 * 32
+    for name, blob, align in blobs:
+        offset += -offset % align
+        layout[name] = (offset, len(blob))
+        offset += len(blob)
+    offset += -offset % 4
+    shoff = offset
+    header = struct.pack(
+        "<4sBBBBB7xHHIIIIIHHHHHH",
+        b"\x7fELF",
+        1,  # ELF32
+        1,  # little-endian
+        1,  # current version
+        0,
+        0,
+        2,  # ET_EXEC
+        40,  # EM_ARM
+        1,
+        TEXT_ADDRESS | 1,
+        52,
+        shoff,
+        0x05000000,  # EABI v5
+        52,
+        32,
+        2,
+        40,
+        7,
+        6,
+    )
+    phdrs = struct.pack(
+        "<IIIIIIII", 1, layout[".text"][0], TEXT_ADDRESS, TEXT_ADDRESS, 8, 8, 5, 4
+    ) + struct.pack(
+        "<IIIIIIII", 1, layout[".data"][0], DATA_ADDRESS, TEXT_ADDRESS + 8, 4, 8, 6, 4
+    )
+    names = {".text": 1, ".data": 7, ".symtab": 13, ".strtab": 21, ".rel.text": 29, ".shstrtab": 39}
+
+    def shdr(
+        name: str, kind: int, flags: int, addr: int, link: int = 0, info: int = 0, entsize: int = 0
+    ) -> bytes:
+        start, size = layout[name]
+        return struct.pack(
+            "<IIIIIIIIII", names[name], kind, flags, addr, start, size, link, info, 1, entsize
+        )
+
+    shdrs = b"".join(
+        (
+            struct.pack("<IIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            shdr(".text", 1, 0x6, TEXT_ADDRESS),
+            shdr(".data", 1, 0x3, DATA_ADDRESS),
+            shdr(".symtab", 2, 0, 0, link=4, info=1, entsize=16),
+            shdr(".strtab", 3, 0, 0),
+            shdr(".rel.text", 9, 0, 0, link=3, info=1, entsize=8),
+            shdr(".shstrtab", 3, 0, 0),
+        )
+    )
+    image = bytearray(header + phdrs)
+    for name, blob, _ in blobs:
+        start, _ = layout[name]
+        image.extend(b"\x00" * (start - len(image)))
+        image.extend(blob)
+    image.extend(b"\x00" * (shoff - len(image)))
+    image.extend(shdrs)
+    return bytes(image)
+
+
+def _project(
+    root: Path, files: dict[str, bytes] | None = None, declared: tuple[str, ...] | None = None
+) -> ProjectContext:
+    """Write executables under ``root`` and describe them as a loaded Zephyr project."""
+    files = {"zephyr/zephyr.elf": _elf_bytes()} if files is None else files
+    artifacts = [ProjectArtifact("zephyr.yml", 4, hashlib.sha256(b"app\n").hexdigest())]
+    for path, content in files.items():
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(content)
+        artifacts.append(ProjectArtifact(path, len(content), hashlib.sha256(content).hexdigest()))
+    component = ProjectComponent(
+        "app", "application", executables=tuple(files) if declared is None else declared
+    )
+    loaded = LoadedProject(
+        "zephyr",
+        root,
+        "/srv/stage/demo",
+        tuple(artifacts),
+        ProjectDescription("demo", "v1", (component,)),
+        {"loaded": True},
+    )
+    return ProjectContext.from_loaded(loaded, NOW)
+
+
+def _call(inspector: ElfInspector, name: str, **arguments: Any) -> dict[str, Any]:
+    call = ToolCatalogue().prepare(ToolCall("id", name, arguments))
+    return inspector.execute(name, json.loads(call.params_json))
+
+
+def test_elf_inspect_reports_verified_header_information(tmp_path: Path) -> None:
+    inspector = ElfInspector(_project(tmp_path))
+    result = _call(inspector, "elf_inspect")
+    assert result["file"] == "zephyr/zephyr.elf"
+    assert result["sha256"] == hashlib.sha256(_elf_bytes()).hexdigest()
+    assert result["class"] == "ELF32"
+    assert result["byte_order"] == "little"
+    assert result["type"] == "ET_EXEC"
+    assert result["machine"] == "EM_ARM"
+    assert result["architecture"] == "ARM"
+    assert result["entry_point"] == "0x8000101"
+    assert result["section_count"] == 7
+    assert result["segment_count"] == 2
+    assert result["executables"] == ["zephyr/zephyr.elf"]
+    assert "not evidence" in result["note"]
+
+
+def test_elf_tools_are_advertised_only_with_elf_access() -> None:
+    catalogue = ToolCatalogue()
+    normal = {definition.name for definition in catalogue.definitions(include_project=True)}
+    with_elf = {
+        definition.name
+        for definition in catalogue.definitions(include_project=True, include_elf=True)
+    }
+    assert "elf_inspect" not in normal
+    assert "elf_inspect" in with_elf
+
+
+def test_file_selection_requires_one_transferred_executable(tmp_path: Path) -> None:
+    image = _elf_bytes()
+    project = _project(tmp_path, {"a/one.elf": image, "b/two.elf": image})
+    inspector = ElfInspector(project)
+    assert inspector.executables == ("a/one.elf", "b/two.elf")
+    with pytest.raises(ElfError, match="a/one.elf, b/two.elf"):
+        _call(inspector, "elf_inspect")
+    with pytest.raises(ElfError, match="transferred executables"):
+        _call(inspector, "elf_inspect", file="zephyr.yml")
+    assert _call(inspector, "elf_inspect", file="b/two.elf")["file"] == "b/two.elf"
+    with pytest.raises(ElfError, match="declares no transferred executable"):
+        ElfInspector(_project(tmp_path, {"a/one.elf": image}, declared=("missing.elf",)))
+
+
+def test_artifact_integrity_failures_are_explicit(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+    (tmp_path / "zephyr/zephyr.elf").write_bytes(_elf_bytes() + b"\x00")
+    with pytest.raises(ElfError, match="changed since the project was loaded"):
+        _call(ElfInspector(project), "elf_inspect")
+    (tmp_path / "zephyr/zephyr.elf").unlink()
+    with pytest.raises(ElfError, match="cannot read ELF artifact"):
+        _call(ElfInspector(project), "elf_inspect")
+    not_elf = b"plain text, not an ELF image"
+    broken = _project(tmp_path, {"zephyr/zephyr.elf": not_elf})
+    with pytest.raises(ElfError, match="not a readable ELF file"):
+        _call(ElfInspector(broken), "elf_inspect")
+
+
+def test_policy_allows_elf_analysis_and_honors_denials(tmp_path: Path) -> None:
+    context = _context()
+    call = ToolCall("inspect", "elf_inspect", {})
+    plan = ActionPlan("p", context.context_id, "Inspect ELF", (PlannedAction(call, "Inspect"),))
+    decision = ProtectionPolicy().evaluate(plan, context)
+    assert decision.outcome is PolicyOutcome.ALLOW
+    assert any("ELF artifact" in reason for reason in decision.reasons)
+    denied = ProtectionPolicy(denied_tools=("elf_inspect",)).evaluate(plan, context)
+    assert denied.outcome is PolicyOutcome.DENY
+
+
+def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
+    inspector = ElfInspector(_project(tmp_path))
+
+    class Requester:
+        def __init__(self) -> None:
+            self.methods: list[str] = []
+
+        async def request(self, method: str, params: Any = None, timeout: float = 60) -> Any:
+            self.methods.append(method)
+            assert method == "target.context"
+            return json.loads(json.dumps(asdict(_context())))
+
+    async def run() -> None:
+        context = _context()
+        call = ToolCall("inspect", "elf_inspect", {})
+        plan = ActionPlan("p", context.context_id, "Inspect", (PlannedAction(call, "Inspect"),))
+        current = True
+        requester = Requester()
+        gateway = ToolGateway(
+            requester, ProtectionPolicy(), elf=inspector, elf_current=lambda: current
+        )
+        (result,) = await gateway.execute(plan, context)
+        assert not result.is_error
+        assert json.loads(result.content)["result"]["machine"] == "EM_ARM"
+        assert all(method == "target.context" for method in requester.methods)
+        current = False
+        with pytest.raises(GatewayError, match="loaded project changed"):
+            await gateway.execute(plan, context)
+        unavailable = ToolGateway(requester, ProtectionPolicy())
+        with pytest.raises(GatewayError, match="ELF analysis is unavailable"):
+            await unavailable.execute(plan, context)
+
+    asyncio.run(run())

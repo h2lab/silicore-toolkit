@@ -38,6 +38,7 @@ from .orchestrator import (
 )
 from .policy import ProtectionPolicy
 from .project.details import project_details
+from .project.elf import ElfError, ElfInspector
 from .provider import (
     AuthenticationState,
     LlmProvider,
@@ -549,11 +550,18 @@ class AgentController:
                     raise AgentControllerError(
                         f"cannot enable project source access: {error}"
                     ) from error
+        elf = None
+        if project is not None:
+            try:
+                elf = ElfInspector(project)
+            except ElfError:
+                elf = None
         with metrics.span("session.tool_schemas", session=session_id) as span:
             tools = ToolCatalogue(include_skills=skills is not None).definitions(
                 include_sources=sources is not None,
                 include_knowledge=self._settings.knowledge is not None,
                 include_project=project is not None,
+                include_elf=elf is not None,
                 black_box=project is None,
             )
             span.set(tools=len(tools))
@@ -579,6 +587,8 @@ class AgentController:
                 sources_current=lambda: self._audit is not None and self._audit.project is project,
                 project_details=None if project is None else partial(project_details, project),
                 project_current=lambda: self._audit is not None and self._audit.project is project,
+                elf=elf,
+                elf_current=lambda: self._audit is not None and self._audit.project is project,
                 knowledge=self._settings.knowledge,
                 skills=skills,
                 metrics=metrics,
@@ -626,6 +636,14 @@ class AgentController:
                 AgentNotice(
                     "Project metadata access enabled: requested local audit details may be sent "
                     "to the configured provider without another approval; masking is best effort."
+                )
+            )
+        if elf is not None:
+            self._sink(
+                AgentNotice(
+                    "ELF analysis enabled: bounded local analysis of transferred project "
+                    "executables may be sent to the configured provider without another "
+                    "approval; masking is best effort."
                 )
             )
         disclosure = _SOURCE_DISCLOSURES.get(provider.provider_id)
