@@ -14,6 +14,7 @@ from elftools.common.exceptions import ELFError
 from elftools.elf.descriptions import describe_reloc_type
 from elftools.elf.elffile import ELFFile
 from elftools.elf.relocation import RelocationSection
+from elftools.elf.segments import Segment
 from elftools.elf.sections import Section, Symbol, SymbolTableSection
 
 from silicore_dashboard.audit import ProjectContext
@@ -25,6 +26,7 @@ MAX_ELF_PAGE_BYTES = 16 * 1024
 MAX_FUNCTION_DISASSEMBLY_BYTES = 512
 MAX_SYMBOL_TABLES = 64
 MAX_RELOCATION_SECTIONS = 64
+MAX_MAPPED_SECTIONS_PER_SEGMENT = 32
 _SECTION_FLAGS = {
     0x1: "SHF_WRITE",
     0x2: "SHF_ALLOC",
@@ -38,6 +40,7 @@ _SECTION_FLAGS = {
     0x400: "SHF_TLS",
     0x800: "SHF_COMPRESSED",
 }
+_SEGMENT_FLAGS = {0x4: "PF_R", 0x2: "PF_W", 0x1: "PF_X"}
 _ANALYSIS_NOTE = (
     "Local analysis of the transferred build artifact; "
     "not evidence of what is running on the target."
@@ -191,6 +194,16 @@ class ElfInspector:
                 ):
                     raise ElfError("relocation offset or limit is invalid")
                 return self._relocations(elf, path, section_name, offset, limit)
+            if name == "elf_memory_map":
+                offset, limit = arguments.get("offset"), arguments.get("limit")
+                if (
+                    isinstance(offset, bool)
+                    or not isinstance(offset, int)
+                    or isinstance(limit, bool)
+                    or not isinstance(limit, int)
+                ):
+                    raise ElfError("segment offset or limit is invalid")
+                return self._memory_map(elf, path, offset, limit)
             if name == "elf_function_disassemble":
                 function, table_name = arguments.get("function"), arguments.get("table")
                 offset, max_bytes = arguments.get("offset"), arguments.get("max_bytes")
@@ -605,6 +618,86 @@ class ElfInspector:
             "relocation_sections": [section_metadata for *_, section_metadata in details],
         }
         return self._page(path, offset, limit, total, "relocations", relocations, metadata=metadata)
+
+    def _memory_map(self, elf: ELFFile, path: str, offset: int, limit: int) -> JsonObject:
+        total = int(elf.num_segments())
+        start, requested_stop = self._page_bounds(offset, limit, "segment")
+        stop = min(requested_stop, total)
+        segments = [
+            self._segment(elf, path, index, elf.get_segment(index)) for index in range(start, stop)
+        ]
+        return self._page(path, offset, limit, total, "segments", segments)
+
+    def _segment(self, elf: ELFFile, path: str, index: int, segment: Segment) -> JsonObject:
+        segment_type = _constant(segment["p_type"])
+        loadable = segment_type == "PT_LOAD"
+        file_offset = _integer(segment["p_offset"])
+        file_size = _integer(segment["p_filesz"])
+        memory_size = _integer(segment["p_memsz"])
+        if file_offset + file_size > self._artifacts[path].size:
+            raise ElfError("segment file range extends beyond the transferred ELF artifact")
+        if loadable and file_size > memory_size:
+            raise ElfError("loadable segment file size exceeds its memory size")
+
+        flags = _integer(segment["p_flags"])
+        known_flags = 0
+        flag_names: list[JsonValue] = []
+        for mask, name in _SEGMENT_FLAGS.items():
+            known_flags |= mask
+            if flags & mask:
+                flag_names.append(name)
+        section_mappings: list[JsonValue] = []
+        section_count = 0
+        for section_index, section in enumerate(elf.iter_sections()):
+            if not segment.section_in_segment(section):
+                continue
+            section_count += 1
+            if len(section_mappings) >= MAX_MAPPED_SECTIONS_PER_SEGMENT:
+                continue
+            section_flags = _integer(section["sh_flags"])
+            section_address = _integer(section["sh_addr"])
+            section_offset = _integer(section["sh_offset"])
+            section_is_memory_only = section["sh_type"] == "SHT_NOBITS"
+            virtual_offset: str | None = None
+            if loadable and section_flags & 0x2:
+                segment_address = _integer(segment["p_vaddr"])
+                if section_address < segment_address:
+                    raise ElfError("allocated section starts before its containing load segment")
+                virtual_offset = _hex(section_address - segment_address)
+            segment_file_offset: str | None = None
+            if not section_is_memory_only:
+                if section_offset < file_offset:
+                    raise ElfError("section starts before its containing segment in the ELF file")
+                segment_file_offset = _hex(section_offset - file_offset)
+            section_mappings.append(
+                {
+                    "index": section_index,
+                    "name": section.name,
+                    "type": _constant(section["sh_type"]),
+                    "file_offset": segment_file_offset,
+                    "virtual_offset": virtual_offset,
+                    "size": _hex(section["sh_size"]),
+                    "mapping": "memory_only" if section_is_memory_only else "file_backed",
+                }
+            )
+        return {
+            "index": index,
+            "type": segment_type,
+            "loadable": loadable,
+            "flags": flag_names,
+            "flags_raw": _hex(flags),
+            "unknown_flags": _hex(flags & ~known_flags),
+            "file_offset": _hex(file_offset),
+            "file_size": _hex(file_size),
+            "virtual_address": _hex(segment["p_vaddr"]),
+            "physical_address": _hex(segment["p_paddr"]),
+            "memory_size": _hex(memory_size),
+            "zero_fill_size": _hex(memory_size - file_size) if loadable else None,
+            "alignment": _integer(segment["p_align"]),
+            "sections": section_mappings,
+            "section_count": section_count,
+            "sections_truncated": section_count > len(section_mappings),
+        }
 
     def _symbol_lookup(
         self,

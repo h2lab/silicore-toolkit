@@ -50,6 +50,7 @@ _ELF_TOOLS = frozenset(
         "elf_function_disassemble",
         "elf_address_lookup",
         "elf_relocations",
+        "elf_memory_map",
     }
 )
 _PRECEDENCE = {

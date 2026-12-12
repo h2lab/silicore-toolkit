@@ -702,6 +702,13 @@ _ELF_TOOLS = (
         "local.elf.relocations",
         parameters=(_ELF_FILE, _ELF_RELOCATION_SECTION, _ELF_OFFSET, _ELF_LIMIT),
     ),
+    _Tool(
+        "elf_memory_map",
+        "Read paginated ELF program segments and their file, virtual and physical address "
+        "mapping, with associated sections. Results describe the build artifact, not live memory.",
+        "local.elf.memory_map",
+        parameters=(_ELF_FILE, _ELF_OFFSET, _ELF_LIMIT),
+    ),
 )
 
 _SKILL_TOOLS = (

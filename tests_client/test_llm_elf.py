@@ -379,6 +379,46 @@ def test_elf_relocations_preserves_signed_rela_addend(tmp_path: Path) -> None:
     assert result["relocations"][0]["addend_kind"] == "explicit"
 
 
+def test_elf_memory_map_maps_file_virtual_and_physical_ranges(tmp_path: Path) -> None:
+    inspector = ElfInspector(_project(tmp_path))
+    result = _call(inspector, "elf_memory_map", limit=1)
+    assert result["total"] == 2
+    assert result["has_more"] is True
+    text_segment = result["segments"][0]
+    assert text_segment["index"] == 0
+    assert text_segment["type"] == "PT_LOAD"
+    assert text_segment["loadable"] is True
+    assert text_segment["flags"] == ["PF_R", "PF_X"]
+    assert text_segment["file_offset"] == "0x74"
+    assert text_segment["file_size"] == "0x8"
+    assert text_segment["virtual_address"] == "0x8000100"
+    assert text_segment["physical_address"] == "0x8000100"
+    assert text_segment["memory_size"] == "0x8"
+    assert text_segment["zero_fill_size"] == "0x0"
+    assert text_segment["sections"] == [
+        {
+            "index": 1,
+            "name": ".text",
+            "type": "SHT_PROGBITS",
+            "file_offset": "0x0",
+            "virtual_offset": "0x0",
+            "size": "0x8",
+            "mapping": "file_backed",
+        }
+    ]
+    data_page = _call(inspector, "elf_memory_map", offset=1)
+    data_segment = data_page["segments"][0]
+    assert data_segment["virtual_address"] == "0x20000000"
+    assert data_segment["physical_address"] == "0x8000108"
+    assert data_segment["file_size"] == "0x4"
+    assert data_segment["memory_size"] == "0x8"
+    assert data_segment["zero_fill_size"] == "0x4"
+    assert data_segment["sections"][0]["name"] == ".data"
+    assert data_segment["sections"][0]["file_offset"] == "0x0"
+    assert data_segment["sections"][0]["virtual_offset"] == "0x0"
+    assert data_page["has_more"] is False
+
+
 def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     catalogue = ToolCatalogue()
     normal = {definition.name for definition in catalogue.definitions(include_project=True)}
@@ -393,6 +433,7 @@ def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     assert "elf_function_disassemble" not in normal
     assert "elf_address_lookup" not in normal
     assert "elf_relocations" not in normal
+    assert "elf_memory_map" not in normal
     assert "elf_inspect" in with_elf
     assert "elf_sections" in with_elf
     assert "elf_symbols" in with_elf
@@ -400,6 +441,7 @@ def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     assert "elf_function_disassemble" in with_elf
     assert "elf_address_lookup" in with_elf
     assert "elf_relocations" in with_elf
+    assert "elf_memory_map" in with_elf
 
 
 def test_file_selection_requires_one_transferred_executable(tmp_path: Path) -> None:
@@ -466,6 +508,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
         )
         address = ToolCall("address", "elf_address_lookup", {"address": "0x8000102"})
         relocations = ToolCall("relocations", "elf_relocations", {})
+        memory_map = ToolCall("memory_map", "elf_memory_map", {"limit": 1})
         plan = ActionPlan(
             "p",
             context.context_id,
@@ -478,6 +521,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
                 PlannedAction(disassemble, "Disassemble a function"),
                 PlannedAction(address, "Map an ELF address"),
                 PlannedAction(relocations, "Read ELF relocations"),
+                PlannedAction(memory_map, "Read ELF memory map"),
             ),
         )
         current = True
@@ -493,12 +537,14 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
             disassembly_result,
             address_result,
             relocation_result,
+            memory_map_result,
         ) = await gateway.execute(plan, context)
         assert not inspect_result.is_error and not sections_result.is_error
         assert not symbols_result.is_error and not lookup_result.is_error
         assert not disassembly_result.is_error
         assert not address_result.is_error
         assert not relocation_result.is_error
+        assert not memory_map_result.is_error
         assert json.loads(inspect_result.content)["result"]["machine"] == "EM_ARM"
         assert json.loads(sections_result.content)["result"]["sections"][0]["name"] == ".text"
         assert json.loads(symbols_result.content)["result"]["symbols"][0]["name"] == "main"
@@ -511,6 +557,9 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
         assert (
             json.loads(relocation_result.content)["result"]["relocations"][0]["type"]
             == "R_ARM_ABS32"
+        )
+        assert (
+            json.loads(memory_map_result.content)["result"]["segments"][0]["type"] == "PT_LOAD"
         )
         assert all(method == "target.context" for method in requester.methods)
         current = False

@@ -269,6 +269,11 @@ preceding symbol; results can be paginated with `offset` and `limit`.
 `elf_relocations` reports paginated REL/RELA entries, their relocation type,
 target section, linked symbol and addend. REL entries have an implicit addend
 that is not decoded; an optional `relocation_section` selects one exact section.
+`elf_memory_map` returns paginated program segments with file offsets, virtual
+and physical addresses, permissions, file/memory sizes and associated sections.
+For loadable segments, `zero_fill_size` is memory beyond the segment's file data.
+Section mappings are bounded to 32 entries per segment and report truncation.
+These are ELF build-artifact mappings, not observations of live target memory.
 
 ## Conversation persistence
 
@@ -551,6 +556,7 @@ advertised individually when a project is loaded:
 | `elf_function_disassemble` | local disassembly of a defined ELF function, with a loaded project | observe |
 | `elf_address_lookup` | local address-to-section and symbol mapping, with a loaded project | observe |
 | `elf_relocations` | paginated local ELF relocation entries and linked symbols, with a loaded project | observe |
+| `elf_memory_map` | paginated ELF program segments and file-to-memory mappings, with a loaded project | observe |
 | `read`, `glob`, `grep` | local project source access, advertised with a loaded project to OpenCode, or to Copilot with explicit source-disclosure consent | observe |
 | `knowledge_search` | pyGdbKnowledge `POST /api/v1/search` with exact metadata filters | observe |
 | `knowledge_get_document` | pyGdbKnowledge document metadata and sections endpoints | observe |
