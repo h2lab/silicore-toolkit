@@ -53,6 +53,9 @@ kernel versions are supported.
 If native inspection is unavailable, reconstruct structures from
 evidence and mark version/configuration assumptions explicitly.
 
+For task stack usage, heaps and isolation, see
+[RTOS memory analysis](../../arm-cortex-m-memory-analysis/references/12-rtos-memory-analysis.md).
+
 ## Deliverables
 
 - RTOS identification and evidence.

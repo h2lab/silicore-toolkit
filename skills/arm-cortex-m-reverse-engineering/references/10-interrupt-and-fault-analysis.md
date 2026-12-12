@@ -69,3 +69,6 @@ incomplete frame is possible.
 
 Do not reset before evidence collection. Do not claim a definitive root
 cause when the available frame or status is ambiguous.
+
+For memory-specific fault interpretation, see
+[memory fault diagnostics](../../arm-cortex-m-memory-analysis/references/11-memory-fault-diagnostics.md).

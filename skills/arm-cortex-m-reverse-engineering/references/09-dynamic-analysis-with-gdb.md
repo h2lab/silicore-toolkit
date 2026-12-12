@@ -70,3 +70,6 @@ Flash requires explicit authorization.
 |---|---|---|---|---|
 
 Record exact commands and conditions so the observation can be repeated.
+For memory-specific runtime inspection and corruption analysis, see
+[runtime memory analysis](../../arm-cortex-m-memory-analysis/references/04-runtime-memory-analysis.md)
+and [memory corruption](../../arm-cortex-m-memory-analysis/references/10-memory-corruption.md).

@@ -81,3 +81,5 @@ Identify default handlers, weak aliases and handlers that appear unused.
 
 Consult `arm-cortex-m` for vector table architectural details and
 `10-interrupt-and-fault-analysis.md` for handler behavior.
+For copy/zero and relocation analysis, see
+[memory initialization](../../arm-cortex-m-memory-analysis/references/07-memory-initialization.md).

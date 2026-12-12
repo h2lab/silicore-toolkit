@@ -1,5 +1,10 @@
 # 13 — Debugging and Disassembly
 
+For an evidence-based investigation workflow, see
+[dynamic analysis with GDB](../../arm-cortex-m-reverse-engineering/references/09-dynamic-analysis-with-gdb.md).
+For identifying memory corruption, see
+[memory corruption and invalid accesses](../../arm-cortex-m-memory-analysis/references/10-memory-corruption.md).
+
 ## CoreSight debug components
 
 | Block | Purpose |
