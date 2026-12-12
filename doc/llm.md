@@ -237,6 +237,44 @@ It is counted in the context
 usage but not journaled in the store. After loading another project during a
 conversation, use `/new` so the agent receives it.
 
+With a loaded project that transferred declared executables, provider-neutral
+`elf_*` tools analyze those ELF build artifacts locally, without target access
+or a separate approval. Artifact bytes are verified against the SHA-256 digests
+recorded when the project was loaded; a changed artifact or project blocks
+access until the project is reloaded. `elf_inspect` reads the general ELF
+header information (class, byte order, type, machine, entry point, flags and
+section/segment counts) of one executable, selected with the optional `file`
+argument when several were transferred. Results describe the analyzed build
+artifact, never the running target. `elf_sections` returns section names,
+types, addresses, file offsets, sizes, flags, alignments and entry sizes in
+pages of at most 100 entries; `offset` is zero-based and `limit` defaults to
+50. The results include section link/info indices, preserve unrecognized
+section-flag bits and report when the page is limited by the 16 KiB
+response-size bound. `elf_symbols` returns entries from symbol tables with
+their names, values, sizes, type, binding, visibility and associated section.
+It reads all tables by default; `table` selects one exact section name such as
+`.symtab` or `.dynsym`. Symbol results are paginated with the same `offset`,
+`limit` and response-size bound.
+`elf_symbol_lookup` searches exact names across all tables by default (or one
+selected by `table`) and returns every matching definition in bounded pages.
+`elf_function_disassemble` disassembles defined function symbols from ARM/Thumb,
+AArch64, x86, x86-64 or little-endian RISC-V ELF images. It requires the optional
+`disassembly` extra, processes at most 512 bytes per call and returns
+`next_offset` when more function bytes remain; use that offset to continue.
+The result reports incomplete decoding and response-size truncation explicitly.
+`elf_address_lookup` reports allocated sections containing the address and
+the nearest preceding symbol in each selected table. Its `covers_address` flag
+distinguishes a symbol range containing the address from a merely nearest
+preceding symbol; results can be paginated with `offset` and `limit`.
+`elf_relocations` reports paginated REL/RELA entries, their relocation type,
+target section, linked symbol and addend. REL entries have an implicit addend
+that is not decoded; an optional `relocation_section` selects one exact section.
+`elf_memory_map` returns paginated program segments with file offsets, virtual
+and physical addresses, permissions, file/memory sizes and associated sections.
+For loadable segments, `zero_fill_size` is memory beyond the segment's file data.
+Section mappings are bounded to 32 entries per segment and report truncation.
+These are ELF build-artifact mappings, not observations of live target memory.
+
 ## Conversation persistence
 
 `silicore_dashboard.llm.store.ContextStore` is a synchronous, provider-independent
@@ -511,6 +549,14 @@ advertised individually when a project is loaded:
 | `ocd_command` | `command.execute`, `monitor ` prefix | unknown |
 | `mi_command` | `mi.execute`, command must start with `-` | unknown |
 | `project_details` | paginated local audit project metadata, with a loaded project | observe |
+| `elf_inspect` | local ELF header analysis of a transferred project executable, with a loaded project | observe |
+| `elf_sections` | paginated local ELF sections and attributes, with a loaded project | observe |
+| `elf_symbols` | paginated local ELF symbol-table entries, with a loaded project | observe |
+| `elf_symbol_lookup` | exact local ELF symbol-name lookup, with a loaded project | observe |
+| `elf_function_disassemble` | local disassembly of a defined ELF function, with a loaded project | observe |
+| `elf_address_lookup` | local address-to-section and symbol mapping, with a loaded project | observe |
+| `elf_relocations` | paginated local ELF relocation entries and linked symbols, with a loaded project | observe |
+| `elf_memory_map` | paginated ELF program segments and file-to-memory mappings, with a loaded project | observe |
 | `read`, `glob`, `grep` | local project source access, advertised with a loaded project to OpenCode, or to Copilot with explicit source-disclosure consent | observe |
 | `knowledge_search` | pyGdbKnowledge `POST /api/v1/search` with exact metadata filters | observe |
 | `knowledge_get_document` | pyGdbKnowledge document metadata and sections endpoints | observe |

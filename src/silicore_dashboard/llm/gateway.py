@@ -44,6 +44,7 @@ from .contracts import (
 from .disassembly import DisassemblyError, disassemble_thumb
 from .knowledge import KnowledgeClient, KnowledgeError
 from .memory import MemoryResultError, memory_bytes
+from .project.elf import ElfError, ElfInspector
 from .skills import SkillBrowser, SkillError
 from .tools import PreparedCall, ToolCatalogue
 from .sources import SourceBrowser, SourceError
@@ -338,6 +339,8 @@ class ToolGateway:
         sources_current: Callable[[], bool] | None = None,
         project_details: Callable[[str, int, int], JsonObject] | None = None,
         project_current: Callable[[], bool] | None = None,
+        elf: ElfInspector | None = None,
+        elf_current: Callable[[], bool] | None = None,
         knowledge: KnowledgeClient | None = None,
         skills: SkillBrowser | None = None,
         metrics: MetricsRecorder | None = None,
@@ -362,6 +365,8 @@ class ToolGateway:
         self._sources_current = sources_current
         self._project_details = project_details
         self._project_current = project_current
+        self._elf = elf
+        self._elf_current = elf_current
         self._knowledge = knowledge
         self._skills = skills
         self._catalogue = ToolCatalogue(
@@ -958,6 +963,61 @@ class ToolGateway:
                                 tuple(results),
                             )
                         result = trace.result(step, call.call_id, source_result, command=False)
+                        results.append(result)
+                        if result.is_error:
+                            break
+                        continue
+                    if call.method.startswith("local.elf."):
+                        if (
+                            self._elf is None
+                            or self._elf_current is None
+                            or not self._elf_current()
+                        ):
+                            raise GatewayError(
+                                "loaded project changed or ELF analysis is unavailable; "
+                                "open a new agent session",
+                                tuple(results),
+                            )
+                        try:
+                            with trace.span("gateway.call", kind="elf", **labels):
+                                elf_result = await asyncio.wait_for(
+                                    asyncio.to_thread(
+                                        self._elf.execute,
+                                        call.name,
+                                        json.loads(call.params_json),
+                                    ),
+                                    timeout=call.timeout,
+                                )
+                        except TimeoutError:
+                            results.append(
+                                ToolResult(
+                                    call.call_id,
+                                    json.dumps(
+                                        {
+                                            "error": "ELF analysis timed out; "
+                                            "the local analysis may still finish"
+                                        }
+                                    ),
+                                    is_error=True,
+                                )
+                            )
+                            break
+                        except ElfError as error:
+                            results.append(
+                                ToolResult(
+                                    call.call_id,
+                                    json.dumps({"error": str(error)}, ensure_ascii=True),
+                                    is_error=True,
+                                )
+                            )
+                            break
+                        if not self._elf_current():
+                            raise GatewayError(
+                                "loaded project changed during ELF analysis; "
+                                "open a new agent session",
+                                tuple(results),
+                            )
+                        result = trace.result(step, call.call_id, elf_result, command=False)
                         results.append(result)
                         if result.is_error:
                             break

@@ -587,6 +587,130 @@ _PROJECT_TOOLS = (
     ),
 )
 
+_ELF_FILE = _Parameter(
+    "file",
+    "string",
+    "Project-relative transferred executable path; optional when exactly one was transferred.",
+    False,
+    max_length=1024,
+)
+_ELF_OFFSET = _Parameter(
+    "offset", "integer", "Zero-based first item in the ELF table.", False, 0, 2**31 - 1, default=0
+)
+_ELF_LIMIT = _Parameter(
+    "limit", "integer", "Maximum ELF table items on this page (1-100).", False, 1, 100, default=50
+)
+_ELF_TABLE = _Parameter(
+    "table",
+    "string",
+    "Exact symbol table section name, such as .symtab or .dynsym; omit to read all tables.",
+    False,
+    max_length=64,
+)
+_ELF_SYMBOL = _Parameter(
+    "symbol", "string", "Exact symbol name to look up in the ELF symbol tables.", max_length=256
+)
+_ELF_FUNCTION = _Parameter(
+    "function", "string", "Exact name of a defined function symbol to disassemble.", max_length=256
+)
+_ELF_ADDRESS = _Parameter(
+    "address",
+    "address",
+    "Address to map to its allocated ELF section and nearest symbol.",
+    maximum=2**64 - 1,
+)
+_ELF_RELOCATION_SECTION = _Parameter(
+    "relocation_section",
+    "string",
+    "Exact relocation section name, such as .rel.text or .rela.dyn; omit to read all.",
+    False,
+    max_length=64,
+)
+_ELF_BYTE_OFFSET = _Parameter(
+    "offset",
+    "integer",
+    "Zero-based byte offset within the function; use next_offset to continue a truncated result.",
+    False,
+    0,
+    2**31 - 1,
+    default=0,
+)
+_ELF_DISASSEMBLY_LIMIT = _Parameter(
+    "max_bytes",
+    "integer",
+    "Maximum function bytes to disassemble in this call (1-512).",
+    False,
+    1,
+    512,
+    default=128,
+)
+
+_ELF_TOOLS = (
+    _Tool(
+        "elf_inspect",
+        "Read general ELF information of a transferred project executable, analyzed locally "
+        "without target access. Results describe the build artifact, not the running target.",
+        "local.elf.inspect",
+        parameters=(_ELF_FILE,),
+    ),
+    _Tool(
+        "elf_sections",
+        "Read one bounded page of ELF sections and their type, address, offset, size, flags "
+        "alignment, entry size, link and info attributes. Results describe the transferred build "
+        "artifact, not the running target.",
+        "local.elf.sections",
+        parameters=(_ELF_FILE, _ELF_OFFSET, _ELF_LIMIT),
+    ),
+    _Tool(
+        "elf_symbols",
+        "Read one bounded page of symbol-table entries, including names, values, sizes, bindings, "
+        "visibility and section associations. Omit table to include all symbol tables.",
+        "local.elf.symbols",
+        parameters=(_ELF_FILE, _ELF_TABLE, _ELF_OFFSET, _ELF_LIMIT),
+    ),
+    _Tool(
+        "elf_symbol_lookup",
+        "Find exact symbol-name matches in the ELF symbol tables. Returns every match across "
+        "all tables unless table selects one.",
+        "local.elf.symbol_lookup",
+        parameters=(_ELF_FILE, _ELF_SYMBOL, _ELF_TABLE, _ELF_OFFSET, _ELF_LIMIT),
+    ),
+    _Tool(
+        "elf_function_disassemble",
+        "Disassemble a bounded byte range of a defined function in a transferred ELF executable. "
+        "Results are local analysis of the build artifact, not the running target.",
+        "local.elf.function_disassemble",
+        parameters=(
+            _ELF_FILE,
+            _ELF_FUNCTION,
+            _ELF_TABLE,
+            _ELF_BYTE_OFFSET,
+            _ELF_DISASSEMBLY_LIMIT,
+        ),
+    ),
+    _Tool(
+        "elf_address_lookup",
+        "Map an address to allocated ELF sections and the nearest preceding symbol in each. "
+        "Results distinguish exact/nearest symbols and whether their size covers the address.",
+        "local.elf.address_lookup",
+        parameters=(_ELF_FILE, _ELF_ADDRESS, _ELF_TABLE, _ELF_OFFSET, _ELF_LIMIT),
+    ),
+    _Tool(
+        "elf_relocations",
+        "Read bounded ELF relocation entries, including relocation type, target section, "
+        "linked symbol and explicit or implicit addend. Optionally select one relocation section.",
+        "local.elf.relocations",
+        parameters=(_ELF_FILE, _ELF_RELOCATION_SECTION, _ELF_OFFSET, _ELF_LIMIT),
+    ),
+    _Tool(
+        "elf_memory_map",
+        "Read paginated ELF program segments and their file, virtual and physical address "
+        "mapping, with associated sections. Results describe the build artifact, not live memory.",
+        "local.elf.memory_map",
+        parameters=(_ELF_FILE, _ELF_OFFSET, _ELF_LIMIT),
+    ),
+)
+
 _SKILL_TOOLS = (
     _Tool(
         "skill_list",
@@ -786,6 +910,7 @@ class ToolCatalogue:
         include_sources: bool = False,
         include_knowledge: bool | None = None,
         include_project: bool = False,
+        include_elf: bool = False,
         black_box: bool = False,
     ) -> tuple[ToolDefinition, ...]:
         """Return detached tool definitions without executable callbacks or a transport."""
@@ -793,6 +918,8 @@ class ToolCatalogue:
         tools: tuple[_Tool, ...] = base + _SOURCE_TOOLS if include_sources else base
         if include_project:
             tools += _PROJECT_TOOLS
+        if include_elf:
+            tools += _ELF_TOOLS
         knowledge_enabled = (
             self._include_knowledge if include_knowledge is None else include_knowledge
         )
@@ -812,7 +939,7 @@ class ToolCatalogue:
         except ValueError as error:
             raise ToolValidationError(str(error)) from error
         tools: tuple[_Tool, ...] = (
-            self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS + _COMPOSITE_TOOLS
+            self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS + _ELF_TOOLS + _COMPOSITE_TOOLS
         )
         if self._include_knowledge:
             tools += _KNOWLEDGE_TOOLS
@@ -822,7 +949,7 @@ class ToolCatalogue:
         if tool is None:
             raise ToolValidationError(f"unknown tool: {call.name}")
         arguments = tool.arguments(call.arguments)
-        if tool.name in ("memory_read", "svd_read_register") and isinstance(
+        if tool.name in ("memory_read", "svd_read_register", "elf_address_lookup") and isinstance(
             arguments["address"], str
         ):
             arguments["address"] = int(arguments["address"], 16)
