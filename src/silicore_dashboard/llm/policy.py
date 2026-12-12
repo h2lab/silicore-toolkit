@@ -245,6 +245,26 @@ class ProtectionPolicy:
                     "command text and model safety claims cannot establish safe effects",
                 ),
             )
+        if call.name == "investigate_fault":
+            if "memory_read" in self._denied_tools or "register_values" in self._denied_tools:
+                return PolicyDecision(
+                    PolicyOutcome.DENY, ("underlying tool is prohibited by local configuration",)
+                )
+            if self._denied_memory:
+                return PolicyDecision(
+                    PolicyOutcome.DENY,
+                    (
+                        "fault_info reads fault registers and register-selected stacked memory, "
+                        "so configured address prohibitions cannot be enforced",
+                    ),
+                )
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    "the fixed fault_info toolkit command reads fault status registers and "
+                    "stacked exception memory on the halted target",
+                ),
+            )
         if call.name in ("memory_read", "svd_read_register", "analyze_address"):
             return self._memory_read(call, context)
         if call.name in ("register_values", "diagnostic_registers"):

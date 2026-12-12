@@ -478,6 +478,16 @@ _TOOLS = (
         ),
     ),
     _Tool(
+        "investigate_fault",
+        "Run the fixed, architecture-neutral fault_info toolkit command on the halted target "
+        "and return its rendered diagnostic report (fault status decoding and stacked "
+        "exception context). The command line is fixed and takes no arguments. It reads "
+        "fault status registers and stacked exception memory. The report is rendered text, "
+        "not validated fields; unsupported targets fail explicitly.",
+        "command.execute",
+        (ActionEffect.READ_MEMORY,),
+    ),
+    _Tool(
         "workspace_list",
         "List names and entry types in the server workspace (workspace.list), without contents.",
         "workspace.list",
@@ -991,6 +1001,8 @@ class ToolCatalogue:
                 validate_skill_arguments(tool.name, arguments)
             except SkillError as error:
                 raise ToolValidationError(str(error)) from error
+        elif tool.name == "investigate_fault":
+            params = {"command": "fault_info", "timeout": arguments["timeout"]}
         elif tool.name.startswith("workspace_"):
             params = _workspace_params(tool.name, arguments)
         elif tool.name == "svd_peripherals":

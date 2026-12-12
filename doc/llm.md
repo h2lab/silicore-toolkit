@@ -499,6 +499,18 @@ the decoder's `available`, `unavailable_reason`, `missing_memory` and
 `missing_registers` fields; missing observations are not zero or evidence
 that a fault flag is clear.
 
+`investigate_fault` complements the capture-based composite with the
+server-rendered diagnosis: it runs the fixed, architecture-neutral
+`fault_info` toolkit command through `command.execute`. The command line is
+fixed by the catalogue and accepts no model-supplied text. The command reads
+fault status registers and the stacked exception context on the halted target,
+so the policy requires approval; it is denied when `memory_read` or
+`register_values` is prohibited or denied address ranges are configured,
+because the addresses it reads are selected by target registers and cannot be
+bounded locally. The result is the command's rendered report — display text,
+not validated fields; an unsupported target or detached session fails
+explicitly.
+
 When `--knowledge-url` is configured, three read-only tools call pyGdbKnowledge
 over HTTP instead of pyGdbServer RPC. They are not advertised otherwise; the
 optional `--knowledge-rd-token` file is sent only as a read-only Bearer token.
@@ -542,6 +554,7 @@ advertised individually when a project is loaded:
 | `register_values` | MI `-data-list-register-values x` | observe |
 | `memory_read` | MI `-data-read-memory-bytes <address> <length>` | read memory |
 | `analyze_address` | `analyze.address` correlated GDB analysis: nearest symbol, enclosing function, source line, disassembled instruction, ELF section/file and observed target bytes | read memory |
+| `investigate_fault` | `command.execute` with the fixed `fault_info` command line | read memory |
 | `workspace_list` | `workspace.list` with no RPC parameters | observe filenames and entry types |
 | `workspace_upload` | `workspace.upload` with a plain `filename` and generated UTF-8 `content`, encoded as base64 by the client | persistent change on the server |
 | `workspace_download` | chunked `workspace.download` with a plain `filename` | local file creation; metadata-only result |
@@ -751,6 +764,7 @@ The default rules are:
 | `target_context`, `target_status`, `target_cores`, `target_core`, `svd_peripherals`, `toolkit_commands`, `toolkit_help`, `register_names`, configured knowledge and skill tools | `allow` | Explicit metadata allowlist, with the expected local `observe` classification. |
 | `memory_read` | `require_approval` | Any target memory read may have side effects, even with a declared RAM/ROM/flash region and read permission. |
 | `analyze_address` | `require_approval` | The correlated analysis reads up to 16 bytes of target memory at the address; a `memory_read` prohibition and denied address ranges apply to the observation window. |
+| `investigate_fault` | `require_approval` | The fixed `fault_info` command reads fault registers and register-selected stacked memory; it is denied when `memory_read` or `register_values` is prohibited or denied address ranges are configured. |
 | `register_values` | `require_approval` | Fetches target values rather than register catalogue metadata. |
 | `target_select_core` | `require_approval` | Attaching may halt the core; selection changes context for later steps. |
 | `workspace_erase` | `require_approval` | Deletes a server workspace file permanently; explicit auditor consent is required and deletion cannot be rolled back. |
