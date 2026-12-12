@@ -10,6 +10,7 @@ import math
 import re
 from typing import Literal
 
+from pyGdbToolkit.shared.address_analysis import MAX_ADDRESS_ANALYSIS_BYTES
 from silicore_dashboard.workspace import (
     AGENT_DOWNLOAD_MAX_BYTES,
     WORKSPACE_DOWNLOAD_CHUNK_SIZE,
@@ -453,6 +454,26 @@ _TOOLS = (
                 "Number of bytes; address + length must not exceed 2**64.",
                 minimum=1,
                 maximum=MAX_MEMORY_READ_BYTES,
+            ),
+        ),
+    ),
+    _Tool(
+        "analyze_address",
+        "Correlate one address in a single call: nearest symbol, enclosing function, source "
+        "file and line when debug information is available, the disassembled instruction, "
+        "ELF section and file information, and the bytes actually observed on the target "
+        f"when readable (up to {MAX_ADDRESS_ANALYSIS_BYTES} bytes are read at the address). "
+        "Unavailable parts carry explicit reasons; never infer them. Observed bytes are "
+        "reported in ascending address order and do not prove hardware byte order. "
+        "Symbol metadata and target bytes are not proof that the loaded ELF matches the target.",
+        "analyze.address",
+        (ActionEffect.READ_MEMORY,),
+        (
+            _Parameter(
+                "address",
+                "address",
+                "Address to analyze as a hexadecimal string, e.g. '0x08000134'.",
+                maximum=2**64 - 1,
             ),
         ),
     ),
@@ -952,9 +973,12 @@ class ToolCatalogue:
         if tool is None:
             raise ToolValidationError(f"unknown tool: {call.name}")
         arguments = tool.arguments(call.arguments)
-        if tool.name in ("memory_read", "svd_read_register", "elf_address_lookup") and isinstance(
-            arguments["address"], str
-        ):
+        if tool.name in (
+            "memory_read",
+            "svd_read_register",
+            "elf_address_lookup",
+            "analyze_address",
+        ) and isinstance(arguments["address"], str):
             arguments["address"] = int(arguments["address"], 16)
         params = dict(arguments)
         if tool.name in ("read", "glob", "grep"):

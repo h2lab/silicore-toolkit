@@ -793,6 +793,43 @@ def test_hex_memory_address_is_normalized_before_approval_and_dispatch(approved:
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("approved", [False, True])
+def test_analyze_address_requires_approval_before_rpc(approved: bool) -> None:
+    report = {
+        "address": "0x8000000",
+        "instruction": {"available": True, "assembly": "nop", "bytes": "00bf"},
+        "observed_bytes": {"available": True, "bytes": "00bf"},
+    }
+    requester = RecordingRequester(response=report)
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        payload = json.loads(request.payload_json)
+        invocation = payload["rpc_calls"][0]
+        assert invocation["method"] == "analyze.address"
+        assert invocation["params"]["address"] == 0x08000000
+        assert "16 bytes" in " ".join(payload["policy"]["reasons"])
+        assert not any(method == "analyze.address" for method, _, _ in requester.requests)
+        return request.respond(approved=approved)
+
+    async def exercise() -> None:
+        gateway = ToolGateway(requester, ProtectionPolicy(), approver=approve)
+        plan = _plan(ToolCall("address", "analyze_address", {"address": "0x08000000"}))
+        if not approved:
+            with pytest.raises(GatewayError):
+                await gateway.execute(plan, _context())
+            assert not any(method == "analyze.address" for method, _, _ in requester.requests)
+            return
+        (result,) = await gateway.execute(plan, _context())
+        assert json.loads(result.content)["result"] == report
+        assert requester.requests[-1] == (
+            "analyze.address",
+            {"address": 0x08000000, "timeout": 30},
+            35.0,
+        )
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize(
     ("record", "length", "expected"),
     [

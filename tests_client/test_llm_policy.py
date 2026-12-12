@@ -25,6 +25,7 @@ from silicore_dashboard.llm.contracts import (
 )
 from silicore_dashboard.llm.gateway import GatewayError, ToolGateway
 from silicore_dashboard.llm.policy import ProtectionPolicy
+from pyGdbToolkit.shared.address_analysis import MAX_ADDRESS_ANALYSIS_BYTES
 from silicore_dashboard.llm.tools import PreparedCall, ToolCatalogue
 from silicore_dashboard.rpc import JsonRpcClient
 from rpc_fakes import FakeRpcServer
@@ -106,6 +107,7 @@ def test_knowledge_queries_are_allowed_only_when_configured() -> None:
     "name,arguments",
     [
         ("memory_read", {"address": 0x20000000, "length": 4}),
+        ("analyze_address", {"address": 0x20000000}),
         ("register_values", {}),
         ("target_select_core", {"core": 1}),
         ("workspace_erase", {"filename": "dump.bin"}),
@@ -126,6 +128,12 @@ def test_target_access_and_opaque_commands_require_approval(
     assert action.decision.reasons
     if name == "memory_read":
         assert action.effects == (ActionEffect.READ_MEMORY,)
+    elif name == "analyze_address":
+        assert action.effects == (ActionEffect.READ_MEMORY,)
+        assert any(
+            f"address analysis reads up to {MAX_ADDRESS_ANALYSIS_BYTES} bytes" in reason
+            for reason in action.decision.reasons
+        )
     elif name == "target_select_core":
         assert action.effects == (ActionEffect.EXECUTION_CONTROL, ActionEffect.UNKNOWN)
     elif name == "workspace_erase":
@@ -150,6 +158,7 @@ def test_every_current_catalogue_tool_has_an_explicit_policy_expectation() -> No
     }
     approval = {
         "memory_read",
+        "analyze_address",
         "register_values",
         "target_select_core",
         "workspace_erase",
@@ -266,6 +275,33 @@ def test_hex_memory_addresses_use_the_same_protected_ranges(
     call = ToolCall("read", "memory_read", {"address": address, "length": 1})
     policy = ProtectionPolicy(denied_memory=(_prohibited(),))
     assert policy.evaluate(_plan(call), _context()).outcome is outcome
+
+
+@pytest.mark.parametrize(
+    ("address", "outcome"),
+    [
+        (0x1000 - MAX_ADDRESS_ANALYSIS_BYTES, PolicyOutcome.REQUIRE_APPROVAL),
+        (0x1000 - MAX_ADDRESS_ANALYSIS_BYTES + 1, PolicyOutcome.DENY),
+        (0x100F, PolicyOutcome.DENY),
+        (0x1010, PolicyOutcome.REQUIRE_APPROVAL),
+    ],
+)
+def test_analyze_address_window_uses_the_same_protected_ranges(
+    address: int, outcome: PolicyOutcome
+) -> None:
+    """The bounded observation window of an address analysis cannot touch a protected byte."""
+    call = ToolCall("analyze", "analyze_address", {"address": address})
+    policy = ProtectionPolicy(denied_memory=(_prohibited(),))
+    assert policy.evaluate(_plan(call), _context()).outcome is outcome
+
+
+def test_analyze_address_cannot_bypass_a_memory_read_prohibition() -> None:
+    """Denying memory_read also denies the correlated analysis that reads target bytes."""
+    policy = ProtectionPolicy(denied_tools=("memory_read",))
+    call = ToolCall("analyze", "analyze_address", {"address": 0x20000000})
+    decision = policy.evaluate(_plan(call), _context())
+    assert decision.outcome is PolicyOutcome.DENY
+    assert any("underlying tool is prohibited" in reason for reason in decision.reasons)
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,8 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from pyGdbToolkit.shared.address_analysis import MAX_ADDRESS_ANALYSIS_BYTES
+
 from .composites.core import expand_composite_plan
 from .composites.fault import cached_cpuid
 from .contracts import (
@@ -206,7 +208,7 @@ class ProtectionPolicy:
         if (
             call.name == "svd_inspect"
             and "svd_peripherals" in self._denied_tools
-            or call.name == "svd_read_register"
+            or call.name in ("svd_read_register", "analyze_address")
             and "memory_read" in self._denied_tools
             or call.name == "diagnostic_registers"
             and "register_values" in self._denied_tools
@@ -243,7 +245,7 @@ class ProtectionPolicy:
                     "command text and model safety claims cannot establish safe effects",
                 ),
             )
-        if call.name in ("memory_read", "svd_read_register"):
+        if call.name in ("memory_read", "svd_read_register", "analyze_address"):
             return self._memory_read(call, context)
         if call.name in ("register_values", "diagnostic_registers"):
             return PolicyDecision(
@@ -302,9 +304,15 @@ class ProtectionPolicy:
 
     def _memory_read(self, call: PreparedCall, context: TargetContext) -> PolicyDecision:
         arguments = call.tool_call().arguments
-        start, length = arguments["address"], arguments["length"]
+        start = arguments["address"]
+        length = (
+            MAX_ADDRESS_ANALYSIS_BYTES if call.name == "analyze_address" else arguments["length"]
+        )
         if not isinstance(start, int) or not isinstance(length, int):
             return PolicyDecision(PolicyOutcome.DENY, ("memory read requires integer bounds",))
+        if call.name == "analyze_address":
+            # The GDB-side analysis clamps the observed window to the address domain.
+            length = min(length, 2**64 - start)
         end = start + length
         prohibited = [
             _describe(region)
@@ -316,8 +324,13 @@ class ProtectionPolicy:
                 PolicyOutcome.DENY,
                 tuple(f"read overlaps locally prohibited range: {region}" for region in prohibited),
             )
+        read = (
+            f"address analysis reads up to {length} bytes"
+            if call.name == "analyze_address"
+            else f"read {length} bytes"
+        )
         reasons = [
-            f"read {length} bytes from [0x{start:x}, 0x{end:x}); auditor approval is required",
+            f"{read} from [0x{start:x}, 0x{end:x}); auditor approval is required",
             "memory reads may clear status bits or consume FIFO data; RAM/ROM/flash labels "
             "and access protections are not evidence of side-effect-free access",
         ]

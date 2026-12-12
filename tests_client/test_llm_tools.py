@@ -86,6 +86,13 @@ from silicore_dashboard.llm.tools import (
             (ActionEffect.READ_MEMORY,),
         ),
         (
+            "analyze_address",
+            {"address": 0x08000134},
+            "analyze.address",
+            {"address": 0x08000134},
+            (ActionEffect.READ_MEMORY,),
+        ),
+        (
             "toolkit_command",
             {"command": "svd list"},
             "command.execute",
@@ -320,6 +327,13 @@ def test_knowledge_tools_are_opt_in_and_use_fixed_local_routes() -> None:
         ("memory_read", {"address": 2**64 - 1, "length": 2}),
         ("memory_read", {"address": 2**64, "length": 1}),
         ("memory_read", {"address": 0, "length": 1, "command": "-exec-continue"}),
+        ("analyze_address", {}),
+        ("analyze_address", {"address": "0x"}),
+        ("analyze_address", {"address": "0x10000000000000000"}),
+        ("analyze_address", {"address": 2**64}),
+        ("analyze_address", {"address": -1}),
+        ("analyze_address", {"address": True}),
+        ("analyze_address", {"address": 0x1000, "length": 4}),
         ("gdb_command", {"command": ""}),
         ("gdb_command", {"command": " "}),
         ("gdb_command", {"command": "info registers\ncontinue"}),
@@ -374,6 +388,17 @@ def test_hex_memory_addresses_are_normalized_before_policy_and_rpc(
         f"-data-read-memory-bytes {expected:#x} 1"
     )
     assert call.arguments["address"] == address
+
+
+def test_analyze_address_normalizes_hex_addresses_for_the_fixed_rpc_route() -> None:
+    """The correlation tool shares the hexadecimal address domain of memory reads."""
+    call = ToolCall("analyze", "analyze_address", {"address": "0x08000134"})
+    prepared = ToolCatalogue().prepare(call)
+    assert prepared.method == "analyze.address"
+    assert prepared.effects == (ActionEffect.READ_MEMORY,)
+    assert json.loads(prepared.params_json) == {"address": 0x08000134, "timeout": 30}
+    assert prepared.tool_call().arguments["address"] == 0x08000134
+    assert call.arguments["address"] == "0x08000134"
 
 
 @pytest.mark.parametrize(
