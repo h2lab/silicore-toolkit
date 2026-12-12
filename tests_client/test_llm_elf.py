@@ -206,6 +206,36 @@ def test_elf_sections_reports_flags_and_paginates(tmp_path: Path) -> None:
         ToolCatalogue().prepare(ToolCall("sections", "elf_sections", {"limit": 101}))
 
 
+def test_elf_symbols_reads_tables_and_paginates(tmp_path: Path) -> None:
+    inspector = ElfInspector(_project(tmp_path))
+    result = _call(inspector, "elf_symbols", offset=1, limit=1)
+    assert result["total"] == 3
+    assert result["tables"] == [
+        {"name": ".symtab", "section_index": 3, "symbol_count": 3}
+    ]
+    assert result["has_more"] is True
+    assert result["symbols"] == [
+        {
+            "table": ".symtab",
+            "table_section_index": 3,
+            "index": 1,
+            "name": "main",
+            "value": "0x8000101",
+            "size": 4,
+            "type": "STT_FUNC",
+            "binding": "STB_GLOBAL",
+            "visibility": "STV_DEFAULT",
+            "section": ".text",
+        }
+    ]
+    selected = _call(inspector, "elf_symbols", table=".symtab", offset=2, limit=1)
+    assert selected["symbols"][0]["name"] == "counter"
+    assert selected["symbols"][0]["section"] == ".data"
+    assert _call(inspector, "elf_symbols", offset=3)["symbols"] == []
+    with pytest.raises(ElfError, match="unknown symbol table .dynsym"):
+        _call(inspector, "elf_symbols", table=".dynsym")
+
+
 def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     catalogue = ToolCatalogue()
     normal = {definition.name for definition in catalogue.definitions(include_project=True)}
@@ -215,8 +245,10 @@ def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     }
     assert "elf_inspect" not in normal
     assert "elf_sections" not in normal
+    assert "elf_symbols" not in normal
     assert "elf_inspect" in with_elf
     assert "elf_sections" in with_elf
+    assert "elf_symbols" in with_elf
 
 
 def test_file_selection_requires_one_transferred_executable(tmp_path: Path) -> None:
@@ -276,6 +308,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
         context = _context()
         inspect = ToolCall("inspect", "elf_inspect", {})
         sections = ToolCall("sections", "elf_sections", {"offset": 1, "limit": 1})
+        symbols = ToolCall("symbols", "elf_symbols", {"offset": 1, "limit": 1})
         plan = ActionPlan(
             "p",
             context.context_id,
@@ -283,6 +316,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
             (
                 PlannedAction(inspect, "Inspect ELF"),
                 PlannedAction(sections, "Read ELF sections"),
+                PlannedAction(symbols, "Read ELF symbols"),
             ),
         )
         current = True
@@ -290,10 +324,12 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
         gateway = ToolGateway(
             requester, ProtectionPolicy(), elf=inspector, elf_current=lambda: current
         )
-        inspect_result, sections_result = await gateway.execute(plan, context)
+        inspect_result, sections_result, symbols_result = await gateway.execute(plan, context)
         assert not inspect_result.is_error and not sections_result.is_error
+        assert not symbols_result.is_error
         assert json.loads(inspect_result.content)["result"]["machine"] == "EM_ARM"
         assert json.loads(sections_result.content)["result"]["sections"][0]["name"] == ".text"
+        assert json.loads(symbols_result.content)["result"]["symbols"][0]["name"] == "main"
         assert all(method == "target.context" for method in requester.methods)
         current = False
         with pytest.raises(GatewayError, match="loaded project changed"):

@@ -250,7 +250,11 @@ types, addresses, file offsets, sizes, flags, alignments and entry sizes in
 pages of at most 100 entries; `offset` is zero-based and `limit` defaults to
 50. The results include section link/info indices, preserve unrecognized
 section-flag bits and report when the page is limited by the 16 KiB
-response-size bound.
+response-size bound. `elf_symbols` returns entries from symbol tables with
+their names, values, sizes, type, binding, visibility and associated section.
+It reads all tables by default; `table` selects one exact section name such as
+`.symtab` or `.dynsym`. Symbol results are paginated with the same `offset`,
+`limit` and response-size bound.
 
 ## Conversation persistence
 
@@ -528,6 +532,7 @@ advertised individually when a project is loaded:
 | `project_details` | paginated local audit project metadata, with a loaded project | observe |
 | `elf_inspect` | local ELF header analysis of a transferred project executable, with a loaded project | observe |
 | `elf_sections` | paginated local ELF sections and attributes, with a loaded project | observe |
+| `elf_symbols` | paginated local ELF symbol-table entries, with a loaded project | observe |
 | `read`, `glob`, `grep` | local project source access, advertised with a loaded project to OpenCode, or to Copilot with explicit source-disclosure consent | observe |
 | `knowledge_search` | pyGdbKnowledge `POST /api/v1/search` with exact metadata filters | observe |
 | `knowledge_get_document` | pyGdbKnowledge document metadata and sections endpoints | observe |

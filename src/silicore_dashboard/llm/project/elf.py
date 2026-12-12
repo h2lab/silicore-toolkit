@@ -11,7 +11,7 @@ import struct
 
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
-from elftools.elf.sections import Section
+from elftools.elf.sections import Section, SymbolTableSection
 
 from silicore_dashboard.audit import ProjectContext
 from silicore_dashboard.llm.contracts import JsonObject, JsonValue
@@ -133,6 +133,16 @@ class ElfInspector:
                 ):
                     raise ElfError("section offset and limit must be integers")
                 return self._sections(elf, path, offset, limit)
+            if name == "elf_symbols":
+                offset, limit = arguments.get("offset"), arguments.get("limit")
+                if (
+                    isinstance(offset, bool)
+                    or not isinstance(offset, int)
+                    or isinstance(limit, bool)
+                    or not isinstance(limit, int)
+                ):
+                    raise ElfError("symbol offset and limit must be integers")
+                return self._symbols(elf, path, arguments.get("table"), offset, limit)
             raise ElfError(f"unknown ELF operation: {name}")
         except ElfError:
             raise
@@ -223,13 +233,88 @@ class ElfInspector:
             "info": _integer(header["sh_info"]),
         }
 
+    def _symbol_tables(self, elf: ELFFile) -> list[tuple[int, SymbolTableSection]]:
+        return [
+            (index, section)
+            for index, section in enumerate(elf.iter_sections())
+            if isinstance(section, SymbolTableSection)
+        ]
+
+    def _symbol(
+        self, elf: ELFFile, table: SymbolTableSection, table_index: int, index: int
+    ) -> JsonObject:
+        symbol = table.get_symbol(index)
+        section_index = symbol["st_shndx"]
+        if isinstance(section_index, int) and not isinstance(section_index, bool):
+            if section_index >= elf.num_sections():
+                raise ElfError("symbol references a section outside the ELF section table")
+            section_name = (
+                "SHN_UNDEF" if section_index == 0 else str(elf.get_section(section_index).name)
+            )
+        else:
+            section_name = str(_constant(section_index))
+        info, other = symbol["st_info"], symbol["st_other"]
+        return {
+            "table": table.name,
+            "table_section_index": table_index,
+            "index": index,
+            "name": symbol.name,
+            "value": _hex(symbol["st_value"]),
+            "size": _integer(symbol["st_size"]),
+            "type": _constant(info["type"]),
+            "binding": _constant(info["bind"]),
+            "visibility": _constant(other["visibility"]),
+            "section": section_name,
+        }
+
+    def _page_bounds(self, offset: int, limit: int, kind: str) -> tuple[int, int]:
+        if offset < 0 or limit < 1:
+            raise ElfError(f"{kind} offset must be non-negative and limit must be positive")
+        return offset, min(offset + limit, 2**63 - 1)
+
     def _sections(self, elf: ELFFile, path: str, offset: int, limit: int) -> JsonObject:
         total = int(elf.num_sections())
-        if offset < 0 or limit < 1:
-            raise ElfError("section offset must be non-negative and limit must be positive")
-        stop = min(offset + limit, total)
-        sections = [self._section(elf.get_section(index), index) for index in range(offset, stop)]
+        start, stop = self._page_bounds(offset, limit, "section")
+        stop = min(stop, total)
+        sections = [self._section(elf.get_section(index), index) for index in range(start, stop)]
         return self._page(path, offset, limit, total, "sections", sections)
+
+    def _symbols(
+        self, elf: ELFFile, path: str, table_name: JsonValue, offset: int, limit: int
+    ) -> JsonObject:
+        tables = self._symbol_tables(elf)
+        if not tables:
+            raise ElfError("ELF contains no symbol tables")
+        if table_name is None:
+            selected = tables
+        elif isinstance(table_name, str):
+            selected = [(index, table) for index, table in tables if table.name == table_name]
+            if not selected:
+                available = ", ".join(table.name for _, table in tables)
+                raise ElfError(f"unknown symbol table {table_name}; available tables: {available}")
+        else:
+            raise ElfError("symbol table must be a string")
+        start, requested_stop = self._page_bounds(offset, limit, "symbol")
+        total = sum(table.num_symbols() for _, table in selected)
+        stop = min(requested_stop, total)
+        symbols: list[JsonObject] = []
+        table_offset = 0
+        for table_index, table in selected:
+            table_count = table.num_symbols()
+            local_start = max(start - table_offset, 0)
+            local_stop = min(stop - table_offset, table_count)
+            for symbol_index in range(local_start, local_stop):
+                symbols.append(self._symbol(elf, table, table_index, symbol_index))
+            table_offset += table_count
+            if table_offset >= stop:
+                break
+        metadata: JsonObject = {
+            "tables": [
+                {"name": table.name, "section_index": index, "symbol_count": table.num_symbols()}
+                for index, table in selected
+            ],
+        }
+        return self._page(path, offset, limit, total, "symbols", symbols, metadata=metadata)
 
     def _page(
         self,
@@ -239,6 +324,8 @@ class ElfInspector:
         total: int,
         key: str,
         items: list[JsonObject],
+        *,
+        metadata: JsonObject | None = None,
     ) -> JsonObject:
         selected: list[JsonValue] = []
         page: JsonObject = {
@@ -251,6 +338,10 @@ class ElfInspector:
             "byte_limited": False,
             "note": _ANALYSIS_NOTE,
         }
+        if metadata is not None:
+            page.update(metadata)
+        if len(json.dumps(page, ensure_ascii=True).encode("utf-8")) > MAX_ELF_PAGE_BYTES:
+            raise ElfError(f"ELF {key} page metadata exceeds the {MAX_ELF_PAGE_BYTES}-byte limit")
         for item in items:
             selected.append(item)
             page["has_more"] = offset + len(selected) < total

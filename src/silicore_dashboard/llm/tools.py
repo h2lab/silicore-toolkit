@@ -600,6 +600,13 @@ _ELF_OFFSET = _Parameter(
 _ELF_LIMIT = _Parameter(
     "limit", "integer", "Maximum ELF table items on this page (1-100).", False, 1, 100, default=50
 )
+_ELF_TABLE = _Parameter(
+    "table",
+    "string",
+    "Exact symbol table section name, such as .symtab or .dynsym; omit to read all tables.",
+    False,
+    max_length=64,
+)
 
 _ELF_TOOLS = (
     _Tool(
@@ -616,6 +623,13 @@ _ELF_TOOLS = (
         "artifact, not the running target.",
         "local.elf.sections",
         parameters=(_ELF_FILE, _ELF_OFFSET, _ELF_LIMIT),
+    ),
+    _Tool(
+        "elf_symbols",
+        "Read one bounded page of symbol-table entries, including names, values, sizes, bindings, "
+        "visibility and section associations. Omit table to include all symbol tables.",
+        "local.elf.symbols",
+        parameters=(_ELF_FILE, _ELF_TABLE, _ELF_OFFSET, _ELF_LIMIT),
     ),
 )
 
