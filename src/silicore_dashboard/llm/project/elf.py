@@ -21,6 +21,7 @@ MAX_ELF_BYTES = 64 * 1024 * 1024
 MAX_LISTED_EXECUTABLES = 16
 MAX_ELF_PAGE_BYTES = 16 * 1024
 MAX_FUNCTION_DISASSEMBLY_BYTES = 512
+MAX_SYMBOL_TABLES = 64
 _SECTION_FLAGS = {
     0x1: "SHF_WRITE",
     0x2: "SHF_ALLOC",
@@ -157,6 +158,19 @@ class ElfInspector:
                 ):
                     raise ElfError("symbol name, offset or limit is invalid")
                 return self._symbol_lookup(elf, path, symbol, table_name, offset, limit)
+            if name == "elf_address_lookup":
+                address, table_name = arguments.get("address"), arguments.get("table")
+                offset, limit = arguments.get("offset"), arguments.get("limit")
+                if (
+                    isinstance(address, bool)
+                    or not isinstance(address, int)
+                    or isinstance(offset, bool)
+                    or not isinstance(offset, int)
+                    or isinstance(limit, bool)
+                    or not isinstance(limit, int)
+                ):
+                    raise ElfError("address, offset or limit is invalid")
+                return self._address_lookup(elf, path, address, table_name, offset, limit)
             if name == "elf_function_disassemble":
                 function, table_name = arguments.get("function"), arguments.get("table")
                 offset, max_bytes = arguments.get("offset"), arguments.get("max_bytes")
@@ -262,11 +276,13 @@ class ElfInspector:
         }
 
     def _symbol_tables(self, elf: ELFFile) -> list[tuple[int, SymbolTableSection]]:
-        return [
-            (index, section)
-            for index, section in enumerate(elf.iter_sections())
-            if isinstance(section, SymbolTableSection)
-        ]
+        tables: list[tuple[int, SymbolTableSection]] = []
+        for index, section in enumerate(elf.iter_sections()):
+            if isinstance(section, SymbolTableSection):
+                if len(tables) >= MAX_SYMBOL_TABLES:
+                    raise ElfError(f"ELF contains more than {MAX_SYMBOL_TABLES} symbol tables")
+                tables.append((index, section))
+        return tables
 
     def _symbol(
         self, elf: ELFFile, table: SymbolTableSection, table_index: int, index: int
@@ -305,6 +321,16 @@ class ElfInspector:
         if index is not None:
             result["index"] = index
         return result
+
+    def _symbol_address(self, elf: ELFFile, symbol: Symbol) -> int:
+        address = _integer(symbol["st_value"])
+        if (
+            elf.header["e_machine"] in ("EM_ARM", 40)
+            and symbol["st_info"]["type"] == "STT_FUNC"
+            and address & 1
+        ):
+            return address & ~1
+        return address
 
     def _page_bounds(self, offset: int, limit: int, kind: str) -> tuple[int, int]:
         if offset < 0 or limit < 1:
@@ -369,6 +395,89 @@ class ElfInspector:
         }
         return self._page(path, offset, limit, total, "symbols", symbols, metadata=metadata)
 
+    def _address_lookup(
+        self, elf: ELFFile, path: str, address: int, table_name: JsonValue, offset: int, limit: int
+    ) -> JsonObject:
+        selected = self._select_symbol_tables(elf, table_name)
+        start, stop = self._page_bounds(offset, limit, "symbol")
+        sections: list[tuple[int, Section]] = []
+        for index, section in enumerate(elf.iter_sections()):
+            section_flags = _integer(section["sh_flags"])
+            section_address = _integer(section["sh_addr"])
+            section_size = _integer(section["sh_size"])
+            if (
+                section_flags & 0x2
+                and section_size
+                and section_address <= address < section_address + section_size
+            ):
+                if len(sections) >= 64:
+                    raise ElfError("address overlaps too many allocated sections to report safely")
+                sections.append((index, section))
+        section_indices = {index for index, _ in sections}
+        if not section_indices:
+            unmapped_metadata: JsonObject = {
+                "address": _hex(address),
+                "mapped_sections": [],
+                "tables": [
+                    {"name": table.name, "section_index": index} for index, table in selected
+                ],
+            }
+            return self._page(path, offset, limit, 0, "symbols", [], metadata=unmapped_metadata)
+        best: dict[tuple[int, int], int] = {}
+        for table_index, table in selected:
+            for symbol_index in range(table.num_symbols()):
+                symbol = table.get_symbol(symbol_index)
+                section_index = symbol["st_shndx"]
+                symbol_type = symbol["st_info"]["type"]
+                if (
+                    not symbol.name
+                    or symbol_type in ("STT_SECTION", "STT_FILE")
+                    or isinstance(section_index, bool)
+                    or not isinstance(section_index, int)
+                    or section_index not in section_indices
+                ):
+                    continue
+                symbol_address = self._symbol_address(elf, symbol)
+                if symbol_address <= address:
+                    key = (table_index, section_index)
+                    if symbol_address > best.get(key, -1):
+                        best[key] = symbol_address
+        symbols: list[JsonObject] = []
+        total = 0
+        for table_index, table in selected:
+            for symbol_index in range(table.num_symbols()):
+                symbol = table.get_symbol(symbol_index)
+                section_index = symbol["st_shndx"]
+                if (
+                    not symbol.name
+                    or symbol["st_info"]["type"] in ("STT_SECTION", "STT_FILE")
+                    or isinstance(section_index, bool)
+                    or not isinstance(section_index, int)
+                ):
+                    continue
+                symbol_address = self._symbol_address(elf, symbol)
+                if best.get((table_index, section_index)) != symbol_address:
+                    continue
+                if start <= total < stop:
+                    entry = self._symbol_entry(elf, table, table_index, symbol, symbol_index)
+                    entry["match"] = (
+                        "exact"
+                        if _integer(symbol["st_value"]) == address or symbol_address == address
+                        else "nearest_preceding"
+                    )
+                    entry["offset_from_symbol"] = address - symbol_address
+                    entry["covers_address"] = _integer(
+                        symbol["st_size"]
+                    ) > 0 and address < symbol_address + _integer(symbol["st_size"])
+                    symbols.append(entry)
+                total += 1
+        metadata: JsonObject = {
+            "address": _hex(address),
+            "mapped_sections": [self._section(section, index) for index, section in sections],
+            "tables": [{"name": table.name, "section_index": index} for index, table in selected],
+        }
+        return self._page(path, offset, limit, total, "symbols", symbols, metadata=metadata)
+
     def _symbol_lookup(
         self,
         elf: ELFFile,
@@ -427,7 +536,7 @@ class ElfInspector:
                 or section_index >= elf.num_sections()
             ):
                 continue
-            key = (_integer(symbol["st_value"]), section_index)
+            key = (self._symbol_address(elf, symbol), section_index)
             if identity is not None and key != identity:
                 raise ElfError(
                     f"multiple function definitions named {function_name}; select a symbol table"
@@ -453,7 +562,7 @@ class ElfInspector:
             raise ElfError(f"function {function_name} is in a compressed section")
         raw_address = _integer(symbol["st_value"])
         thumb = elf.header["e_machine"] in ("EM_ARM", 40) and bool(raw_address & 1)
-        address = raw_address & ~1 if thumb else raw_address
+        address = self._symbol_address(elf, symbol)
         section_address = _integer(section["sh_addr"])
         section_size = _integer(section["sh_size"])
         function_size = _integer(symbol["st_size"])

@@ -613,6 +613,12 @@ _ELF_SYMBOL = _Parameter(
 _ELF_FUNCTION = _Parameter(
     "function", "string", "Exact name of a defined function symbol to disassemble.", max_length=256
 )
+_ELF_ADDRESS = _Parameter(
+    "address",
+    "address",
+    "Address to map to its allocated ELF section and nearest symbol.",
+    maximum=2**64 - 1,
+)
 _ELF_BYTE_OFFSET = _Parameter(
     "offset",
     "integer",
@@ -674,6 +680,13 @@ _ELF_TOOLS = (
             _ELF_BYTE_OFFSET,
             _ELF_DISASSEMBLY_LIMIT,
         ),
+    ),
+    _Tool(
+        "elf_address_lookup",
+        "Map an address to allocated ELF sections and the nearest preceding symbol in each. "
+        "Results distinguish exact/nearest symbols and whether their size covers the address.",
+        "local.elf.address_lookup",
+        parameters=(_ELF_FILE, _ELF_ADDRESS, _ELF_TABLE, _ELF_OFFSET, _ELF_LIMIT),
     ),
 )
 
@@ -915,7 +928,7 @@ class ToolCatalogue:
         if tool is None:
             raise ToolValidationError(f"unknown tool: {call.name}")
         arguments = tool.arguments(call.arguments)
-        if tool.name in ("memory_read", "svd_read_register") and isinstance(
+        if tool.name in ("memory_read", "svd_read_register", "elf_address_lookup") and isinstance(
             arguments["address"], str
         ):
             arguments["address"] = int(arguments["address"], 16)

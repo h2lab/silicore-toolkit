@@ -282,6 +282,29 @@ def test_elf_function_disassemble_is_bounded_and_resumable(tmp_path: Path) -> No
         _call(inspector, "elf_function_disassemble", function="missing")
 
 
+def test_elf_address_lookup_maps_sections_and_nearest_symbols(tmp_path: Path) -> None:
+    inspector = ElfInspector(_project(tmp_path))
+    result = _call(inspector, "elf_address_lookup", address="0x08000102")
+    assert result["address"] == "0x8000102"
+    assert result["mapped_sections"][0]["name"] == ".text"
+    assert result["total"] == 1
+    symbol = result["symbols"][0]
+    assert symbol["name"] == "main"
+    assert symbol["match"] == "nearest_preceding"
+    assert symbol["offset_from_symbol"] == 2
+    assert symbol["covers_address"] is True
+    exact = _call(inspector, "elf_address_lookup", address="0x08000100")
+    assert exact["symbols"][0]["match"] == "exact"
+    data = _call(inspector, "elf_address_lookup", address="0x20000002")
+    assert data["mapped_sections"][0]["name"] == ".data"
+    assert data["symbols"][0]["name"] == "counter"
+    assert data["symbols"][0]["covers_address"] is True
+    unmapped = _call(inspector, "elf_address_lookup", address="0xdeadbeef")
+    assert unmapped["mapped_sections"] == []
+    assert unmapped["symbols"] == []
+    assert unmapped["total"] == 0
+
+
 def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     catalogue = ToolCatalogue()
     normal = {definition.name for definition in catalogue.definitions(include_project=True)}
@@ -294,11 +317,13 @@ def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     assert "elf_symbols" not in normal
     assert "elf_symbol_lookup" not in normal
     assert "elf_function_disassemble" not in normal
+    assert "elf_address_lookup" not in normal
     assert "elf_inspect" in with_elf
     assert "elf_sections" in with_elf
     assert "elf_symbols" in with_elf
     assert "elf_symbol_lookup" in with_elf
     assert "elf_function_disassemble" in with_elf
+    assert "elf_address_lookup" in with_elf
 
 
 def test_file_selection_requires_one_transferred_executable(tmp_path: Path) -> None:
@@ -363,6 +388,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
         disassemble = ToolCall(
             "disassemble", "elf_function_disassemble", {"function": "main"}
         )
+        address = ToolCall("address", "elf_address_lookup", {"address": "0x8000102"})
         plan = ActionPlan(
             "p",
             context.context_id,
@@ -373,6 +399,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
                 PlannedAction(symbols, "Read ELF symbols"),
                 PlannedAction(lookup, "Look up a symbol"),
                 PlannedAction(disassemble, "Disassemble a function"),
+                PlannedAction(address, "Map an ELF address"),
             ),
         )
         current = True
@@ -380,12 +407,18 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
         gateway = ToolGateway(
             requester, ProtectionPolicy(), elf=inspector, elf_current=lambda: current
         )
-        inspect_result, sections_result, symbols_result, lookup_result, disassembly_result = (
-            await gateway.execute(plan, context)
-        )
+        (
+            inspect_result,
+            sections_result,
+            symbols_result,
+            lookup_result,
+            disassembly_result,
+            address_result,
+        ) = await gateway.execute(plan, context)
         assert not inspect_result.is_error and not sections_result.is_error
         assert not symbols_result.is_error and not lookup_result.is_error
         assert not disassembly_result.is_error
+        assert not address_result.is_error
         assert json.loads(inspect_result.content)["result"]["machine"] == "EM_ARM"
         assert json.loads(sections_result.content)["result"]["sections"][0]["name"] == ".text"
         assert json.loads(symbols_result.content)["result"]["symbols"][0]["name"] == "main"
@@ -394,6 +427,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
             json.loads(disassembly_result.content)["result"]["instructions"][0]["mnemonic"]
             == "movs"
         )
+        assert json.loads(address_result.content)["result"]["symbols"][0]["name"] == "main"
         assert all(method == "target.context" for method in requester.methods)
         current = False
         with pytest.raises(GatewayError, match="loaded project changed"):

@@ -262,6 +262,10 @@ AArch64, x86, x86-64 or little-endian RISC-V ELF images. It requires the optiona
 `disassembly` extra, processes at most 512 bytes per call and returns
 `next_offset` when more function bytes remain; use that offset to continue.
 The result reports incomplete decoding and response-size truncation explicitly.
+`elf_address_lookup` reports allocated sections containing the address and
+the nearest preceding symbol in each selected table. Its `covers_address` flag
+distinguishes a symbol range containing the address from a merely nearest
+preceding symbol; results can be paginated with `offset` and `limit`.
 
 ## Conversation persistence
 
@@ -542,6 +546,7 @@ advertised individually when a project is loaded:
 | `elf_symbols` | paginated local ELF symbol-table entries, with a loaded project | observe |
 | `elf_symbol_lookup` | exact local ELF symbol-name lookup, with a loaded project | observe |
 | `elf_function_disassemble` | local disassembly of a defined ELF function, with a loaded project | observe |
+| `elf_address_lookup` | local address-to-section and symbol mapping, with a loaded project | observe |
 | `read`, `glob`, `grep` | local project source access, advertised with a loaded project to OpenCode, or to Copilot with explicit source-disclosure consent | observe |
 | `knowledge_search` | pyGdbKnowledge `POST /api/v1/search` with exact metadata filters | observe |
 | `knowledge_get_document` | pyGdbKnowledge document metadata and sections endpoints | observe |
