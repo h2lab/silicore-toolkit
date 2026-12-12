@@ -709,7 +709,14 @@ class AgentOrchestrator:
         composite_ids = {
             call.call_id
             for call in calls
-            if call.name in ("inspect_core", "inspect_peripheral", "inspect_fault")
+            if call.name
+            in (
+                "inspect_core",
+                "inspect_peripheral",
+                "inspect_fault",
+                "investigate_function",
+                "investigate_peripheral",
+            )
             or (
                 call.name == "target_inspect"
                 and isinstance(call.arguments, dict)

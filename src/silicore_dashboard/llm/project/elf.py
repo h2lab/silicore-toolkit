@@ -19,11 +19,14 @@ from elftools.elf.sections import Section, Symbol, SymbolTableSection
 
 from silicore_dashboard.audit import ProjectContext
 from silicore_dashboard.llm.contracts import JsonObject, JsonValue
+from .function import investigate
 
 MAX_ELF_BYTES = 64 * 1024 * 1024
 MAX_LISTED_EXECUTABLES = 16
 MAX_ELF_PAGE_BYTES = 16 * 1024
 MAX_FUNCTION_DISASSEMBLY_BYTES = 512
+MAX_INVESTIGATED_FUNCTION_BYTES = 8192
+MAX_INVESTIGATED_DISASSEMBLY_BYTES = 32 * 1024
 MAX_SYMBOL_TABLES = 64
 MAX_RELOCATION_SECTIONS = 64
 MAX_MAPPED_SECTIONS_PER_SEGMENT = 32
@@ -136,6 +139,17 @@ class ElfInspector:
         """
         elf, path = self._open(arguments.get("file"))
         try:
+            if name == "investigate_function":
+                function = arguments["function"]
+                if not isinstance(function, str):
+                    raise ElfError("function must be a string")
+                root = self._investigation_disassemble(elf, path, function, arguments.get("table"))
+                return investigate(
+                    elf,
+                    arguments,
+                    root,
+                    lambda name, table: self._investigation_disassemble(elf, path, name, table),
+                )
             if name == "elf_inspect":
                 return self._inspect(elf, path)
             if name == "elf_sections":
@@ -726,6 +740,62 @@ class ElfInspector:
             "tables": [{"name": table.name, "section_index": index} for index, table in selected],
         }
         return self._page(path, offset, limit, total, "matches", matches, metadata=metadata)
+
+    def _investigation_disassemble(
+        self, elf: ELFFile, path: str, function: str, table: JsonValue
+    ) -> JsonObject:
+        """Combine ordinary disassembly pages without claiming truncated code is complete."""
+        result = self._function_disassemble(
+            elf, path, function, table, 0, MAX_FUNCTION_DISASSEMBLY_BYTES
+        )
+        instructions = result["instructions"]
+        if not isinstance(instructions, list):
+            raise ElfError("invalid function disassembly instruction list")
+        decoded = result["decoded_bytes"]
+        if not isinstance(decoded, int):
+            raise ElfError("invalid function disassembly byte count")
+        while result["has_more"] and decoded < MAX_INVESTIGATED_FUNCTION_BYTES:
+            offset = result["next_offset"]
+            if not isinstance(offset, int) or offset <= 0:
+                break
+            page = self._function_disassemble(
+                elf,
+                path,
+                function,
+                table,
+                offset,
+                min(MAX_FUNCTION_DISASSEMBLY_BYTES, MAX_INVESTIGATED_FUNCTION_BYTES - decoded),
+            )
+            additions, count = page["instructions"], page["decoded_bytes"]
+            if not isinstance(additions, list) or not isinstance(count, int):
+                raise ElfError("invalid function disassembly page")
+            if (
+                len(json.dumps([*instructions, *additions], ensure_ascii=True).encode("ascii"))
+                > MAX_INVESTIGATED_DISASSEMBLY_BYTES
+            ):
+                result["response_limited"] = True
+                break
+            instructions.extend(additions)
+            decoded += count
+            for key in (
+                "complete",
+                "has_more",
+                "next_offset",
+                "byte_limited",
+                "response_limited",
+                "undecoded_bytes",
+            ):
+                result[key] = page[key]
+            if count == 0:
+                break
+        result["instructions"] = instructions
+        undecoded = result["undecoded_bytes"]
+        if not isinstance(undecoded, int):
+            raise ElfError("invalid undecoded function byte count")
+        result["bytes_read"] = decoded + undecoded
+        result["decoded_bytes"] = decoded
+        result["max_bytes"] = MAX_INVESTIGATED_FUNCTION_BYTES
+        return result
 
     def _function_disassemble(
         self,

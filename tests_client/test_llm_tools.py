@@ -93,6 +93,13 @@ from silicore_dashboard.llm.tools import (
             (ActionEffect.READ_MEMORY,),
         ),
         (
+            "investigate_fault",
+            {},
+            "command.execute",
+            {"command": "fault_info"},
+            (ActionEffect.READ_MEMORY,),
+        ),
+        (
             "toolkit_command",
             {"command": "svd list"},
             "command.execute",
@@ -334,6 +341,8 @@ def test_knowledge_tools_are_opt_in_and_use_fixed_local_routes() -> None:
         ("analyze_address", {"address": -1}),
         ("analyze_address", {"address": True}),
         ("analyze_address", {"address": 0x1000, "length": 4}),
+        ("investigate_fault", {"command": "fault_info"}),
+        ("investigate_fault", {"ranges": []}),
         ("gdb_command", {"command": ""}),
         ("gdb_command", {"command": " "}),
         ("gdb_command", {"command": "info registers\ncontinue"}),

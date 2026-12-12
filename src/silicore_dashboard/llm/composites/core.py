@@ -10,6 +10,7 @@ from uuid import NAMESPACE_OID, uuid5
 from ..contracts import ActionPlan, PlannedAction, ToolCall, ToolResult
 from ..tools import ToolCatalogue
 from .fault import fault_children
+from .investigation import peripheral_children
 
 
 def bound_disclosed_core_result(result: ToolResult, limit: int) -> ToolResult:
@@ -44,6 +45,7 @@ class CompositeGroup:
 
     parent: str
     children: tuple[ToolCall, ...]
+    summary_json: str = "{}"
 
 
 @dataclass(frozen=True)
@@ -85,7 +87,11 @@ class CompositePlan:
             )
             operations: list[dict[str, object]] = []
             truncated = False
-            summary: dict[str, object] = {"complete": complete, "operations": operations}
+            summary: dict[str, object] = {
+                **json.loads(group.summary_json),
+                "complete": complete,
+                "operations": operations,
+            }
             if not complete and interruption is not None:
                 summary["interruption"] = interruption[:1024]
                 if len(interruption) > 1024:
@@ -111,9 +117,14 @@ class CompositePlan:
 
 
 def expand_composite_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> CompositePlan | None:
-    """Validate all calls and expand core and fault inspection before policy and approval."""
+    """Validate calls and expand investigations before policy assessment and approval."""
     if not any(
-        step.call.name in ("inspect_core", "inspect_fault")
+        step.call.name in ("inspect_core", "inspect_fault", "investigate_peripheral")
+        or (
+            step.call.name == "investigate_function"
+            and isinstance(step.call.arguments, dict)
+            and step.call.arguments.get("analysis_mode") == "dynamic"
+        )
         or (
             step.call.name == "target_inspect"
             and isinstance(step.call.arguments, dict)
@@ -127,6 +138,70 @@ def expand_composite_plan(plan: ActionPlan, catalogue: ToolCatalogue) -> Composi
     expanded: list[PlannedAction] = []
     groups: list[CompositeGroup] = []
     for step, prepared in zip(plan.steps, calls):
+        if prepared.name == "investigate_peripheral":
+            peripheral = peripheral_children(plan, prepared, used, catalogue)
+            expanded.extend(PlannedAction(child, step.purpose) for child in peripheral)
+            arguments = prepared.tool_call().arguments
+            groups.append(
+                CompositeGroup(
+                    step.call.call_id,
+                    peripheral,
+                    json.dumps(
+                        {
+                            "peripheral": arguments["peripheral"],
+                            "analysis_mode": arguments["analysis_mode"],
+                            "requested_evidence": {
+                                "svd": arguments["include_svd"],
+                                "firmware_usage": arguments["include_firmware_usage"],
+                                "technical_documents": arguments["include_datasheet"],
+                                "register_values": arguments["include_register_values"],
+                            },
+                            "sections": {
+                                "svd_and_register_state": "inspect_peripheral",
+                                "firmware_configuration_evidence": "investigation_firmware",
+                                "operation_and_documentation": "knowledge_search",
+                            },
+                            "note": "Interpret only the returned evidence. Metadata and source "
+                            "references do not establish actual hardware state. "
+                            "Document passages require device applicability verification.",
+                        }
+                    ),
+                )
+            )
+            continue
+        if (
+            prepared.name == "investigate_function"
+            and prepared.tool_call().arguments["analysis_mode"] == "dynamic"
+        ):
+            arguments = prepared.tool_call().arguments
+            function_children: list[ToolCall] = []
+            for name in ("investigate_function", "target_status", "register_values"):
+                child_id = f"composite-{uuid5(NAMESPACE_OID, f'{plan.plan_id}:{step.call.call_id}:{name}').hex}"
+                while child_id in used:
+                    child_id += "-"
+                used.add(child_id)
+                params = (
+                    {**arguments, "analysis_mode": "static"}
+                    if name == "investigate_function"
+                    else {"timeout": arguments["timeout"]}
+                )
+                child = ToolCall(child_id, name, params)
+                function_children.append(child)
+                expanded.append(PlannedAction(child, step.purpose))
+            groups.append(
+                CompositeGroup(
+                    step.call.call_id,
+                    tuple(function_children),
+                    json.dumps(
+                        {
+                            "analysis_mode": "dynamic",
+                            "note": "Stopped-target snapshot only, not a function execution "
+                            "trace or proof that this function is active.",
+                        }
+                    ),
+                )
+            )
+            continue
         if prepared.name == "inspect_fault":
             fault = fault_children(plan, prepared, used)
             ranges = prepared.tool_call().arguments["ranges"]

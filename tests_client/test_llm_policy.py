@@ -108,6 +108,7 @@ def test_knowledge_queries_are_allowed_only_when_configured() -> None:
     [
         ("memory_read", {"address": 0x20000000, "length": 4}),
         ("analyze_address", {"address": 0x20000000}),
+        ("investigate_fault", {}),
         ("register_values", {}),
         ("target_select_core", {"core": 1}),
         ("workspace_erase", {"filename": "dump.bin"}),
@@ -134,6 +135,9 @@ def test_target_access_and_opaque_commands_require_approval(
             f"address analysis reads up to {MAX_ADDRESS_ANALYSIS_BYTES} bytes" in reason
             for reason in action.decision.reasons
         )
+    elif name == "investigate_fault":
+        assert action.effects == (ActionEffect.READ_MEMORY,)
+        assert any("fault_info" in reason for reason in action.decision.reasons)
     elif name == "target_select_core":
         assert action.effects == (ActionEffect.EXECUTION_CONTROL, ActionEffect.UNKNOWN)
     elif name == "workspace_erase":
@@ -155,10 +159,12 @@ def test_every_current_catalogue_tool_has_an_explicit_policy_expectation() -> No
         "toolkit_help",
         "register_names",
         "workspace_list",
+        "investigate_peripheral",
     }
     approval = {
         "memory_read",
         "analyze_address",
+        "investigate_fault",
         "register_values",
         "target_select_core",
         "workspace_erase",
@@ -302,6 +308,22 @@ def test_analyze_address_cannot_bypass_a_memory_read_prohibition() -> None:
     decision = policy.evaluate(_plan(call), _context())
     assert decision.outcome is PolicyOutcome.DENY
     assert any("underlying tool is prohibited" in reason for reason in decision.reasons)
+
+
+@pytest.mark.parametrize("restriction", ["memory_read", "register_values", "range"])
+def test_fault_investigation_cannot_bypass_configured_prohibitions(restriction: str) -> None:
+    """The fixed fault_info command reads register-selected addresses no local rule can bound."""
+    policy = (
+        ProtectionPolicy(denied_memory=(_prohibited(),))
+        if restriction == "range"
+        else ProtectionPolicy(denied_tools=(restriction,))
+    )
+    decision = policy.evaluate(_plan(ToolCall("fault", "investigate_fault", {})), _context())
+    assert decision.outcome is PolicyOutcome.DENY
+    assert any(
+        "prohibited by local configuration" in reason or "cannot be enforced" in reason
+        for reason in decision.reasons
+    )
 
 
 @pytest.mark.parametrize(

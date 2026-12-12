@@ -53,6 +53,7 @@ _ELF_TOOLS = frozenset(
         "elf_address_lookup",
         "elf_relocations",
         "elf_memory_map",
+        "investigate_function",
     }
 )
 _PRECEDENCE = {
@@ -144,7 +145,8 @@ class ProtectionPolicy:
         denied_composites = tuple(
             step.call
             for step in plan.steps
-            if step.call.name == "inspect_fault" and "inspect_fault" in self._denied_tools
+            if step.call.name in ("inspect_fault", "investigate_function", "investigate_peripheral")
+            and step.call.name in self._denied_tools
         )
         try:
             composite = expand_composite_plan(plan, self._catalogue)
@@ -205,6 +207,42 @@ class ProtectionPolicy:
             return PolicyDecision(
                 PolicyOutcome.DENY, ("tool is prohibited by local configuration",)
             )
+        if call.name == "investigation_firmware":
+            if self._denied_tools & {"grep", "read", "elf_symbol_lookup"}:
+                return PolicyDecision(
+                    PolicyOutcome.DENY,
+                    ("underlying firmware evidence tool is prohibited by local configuration",),
+                )
+            return PolicyDecision(
+                PolicyOutcome.ALLOW,
+                ("read-only authorized sources and transferred ELF symbol evidence",),
+            )
+        if call.name == "investigation_unavailable":
+            return PolicyDecision(
+                PolicyOutcome.ALLOW, ("explicit unavailable evidence, without target access",)
+            )
+        if call.name == "inspect_peripheral":
+            arguments = call.tool_call().arguments
+            if "svd_peripherals" in self._denied_tools:
+                return PolicyDecision(
+                    PolicyOutcome.DENY,
+                    ("underlying SVD tool is prohibited by local configuration",),
+                )
+            if arguments["include_values"]:
+                if "memory_read" in self._denied_tools:
+                    return PolicyDecision(
+                        PolicyOutcome.DENY,
+                        ("underlying memory tool is prohibited by local configuration",),
+                    )
+                return PolicyDecision(
+                    PolicyOutcome.REQUIRE_APPROVAL,
+                    (
+                        "prepare SVD metadata, then assess and approve exact selected register reads",
+                    ),
+                )
+            return PolicyDecision(
+                PolicyOutcome.ALLOW, ("SVD metadata inspection without peripheral memory access",)
+            )
         if (
             call.name == "svd_inspect"
             and "svd_peripherals" in self._denied_tools
@@ -224,6 +262,23 @@ class ProtectionPolicy:
                 ),
             )
         if call.name in _ELF_TOOLS:
+            if call.name == "investigate_function":
+                arguments = call.tool_call().arguments
+                if arguments["include_source"] and self._denied_tools & {"grep", "read"}:
+                    return PolicyDecision(
+                        PolicyOutcome.DENY,
+                        ("underlying source tool is prohibited by local configuration",),
+                    )
+                if arguments["analysis_mode"] == "dynamic":
+                    if "register_values" in self._denied_tools:
+                        return PolicyDecision(
+                            PolicyOutcome.DENY,
+                            ("underlying register tool is prohibited by local configuration",),
+                        )
+                    return PolicyDecision(
+                        PolicyOutcome.REQUIRE_APPROVAL,
+                        ("dynamic investigation reads stopped-target CPU register values",),
+                    )
             return PolicyDecision(
                 PolicyOutcome.ALLOW,
                 (
@@ -243,6 +298,26 @@ class ProtectionPolicy:
                     "opaque command may write memory, resume/reset cores, modify flash/OTP "
                     "or debug protection, and execute host scripts or access host files",
                     "command text and model safety claims cannot establish safe effects",
+                ),
+            )
+        if call.name == "investigate_fault":
+            if "memory_read" in self._denied_tools or "register_values" in self._denied_tools:
+                return PolicyDecision(
+                    PolicyOutcome.DENY, ("underlying tool is prohibited by local configuration",)
+                )
+            if self._denied_memory:
+                return PolicyDecision(
+                    PolicyOutcome.DENY,
+                    (
+                        "fault_info reads fault registers and register-selected stacked memory, "
+                        "so configured address prohibitions cannot be enforced",
+                    ),
+                )
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    "the fixed fault_info toolkit command reads fault status registers and "
+                    "stacked exception memory on the halted target",
                 ),
             )
         if call.name in ("memory_read", "svd_read_register", "analyze_address"):

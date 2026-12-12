@@ -30,7 +30,7 @@ DATA_ADDRESS = 0x20000000
 TEXT = bytes.fromhex("01207047") + b"\x00\x00\x00\x00"
 
 
-def _elf_bytes(*, rela: bool = False, mpu_symbols: bool = False) -> bytes:
+def _elf_bytes(*, rela: bool = False, mpu_symbols: bool = False, calls: bool = False) -> bytes:
     """Build a minimal, valid little-endian ELF32 ARM executable.
 
     The image contains Thumb code, one data word, a symbol table with the
@@ -41,11 +41,14 @@ def _elf_bytes(*, rela: bool = False, mpu_symbols: bool = False) -> bytes:
     symtab = b"".join(
         (
             struct.pack("<IIIBBH", 0, 0, 0, 0, 0, 0),
-            struct.pack("<IIIBBH", 1, TEXT_ADDRESS | 1, 4, 0x12, 0, 1),
+            struct.pack("<IIIBBH", 1, TEXT_ADDRESS | 1, 6 if calls else 4, 0x12, 0, 1),
             struct.pack("<IIIBBH", 6, DATA_ADDRESS, 4, 0x11, 0, 2),
         )
     )
     strtab = b"\x00main\x00counter\x00"
+    if calls:
+        symtab += struct.pack("<IIIBBH", len(strtab), (TEXT_ADDRESS + 6) | 1, 2, 0x12, 0, 1)
+        strtab += b"leaf\x00"
     if mpu_symbols:
         for name in ("mpu_init", "arm_mpu_setup"):
             symtab += struct.pack("<IIIBBH", len(strtab), 0, 0, 0x10, 0, 0)
@@ -59,7 +62,7 @@ def _elf_bytes(*, rela: bool = False, mpu_symbols: bool = False) -> bytes:
     section_names = (".text", ".data", ".symtab", ".strtab", relocation_name, ".shstrtab")
     shstrtab = b"\x00" + b"\x00".join(name.encode() for name in section_names) + b"\x00"
     blobs = (
-        (".text", TEXT, 4),
+        (".text", bytes.fromhex("00f001f870477047") if calls else TEXT, 4),
         (".data", data, 4),
         (".symtab", symtab, 4),
         (".strtab", strtab, 1),
