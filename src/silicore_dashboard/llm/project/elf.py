@@ -11,7 +11,7 @@ import struct
 
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
-from elftools.elf.sections import Section, SymbolTableSection
+from elftools.elf.sections import Section, Symbol, SymbolTableSection
 
 from silicore_dashboard.audit import ProjectContext
 from silicore_dashboard.llm.contracts import JsonObject, JsonValue
@@ -143,6 +143,18 @@ class ElfInspector:
                 ):
                     raise ElfError("symbol offset and limit must be integers")
                 return self._symbols(elf, path, arguments.get("table"), offset, limit)
+            if name == "elf_symbol_lookup":
+                symbol, table_name = arguments.get("symbol"), arguments.get("table")
+                offset, limit = arguments.get("offset"), arguments.get("limit")
+                if (
+                    not isinstance(symbol, str)
+                    or isinstance(offset, bool)
+                    or not isinstance(offset, int)
+                    or isinstance(limit, bool)
+                    or not isinstance(limit, int)
+                ):
+                    raise ElfError("symbol name, offset or limit is invalid")
+                return self._symbol_lookup(elf, path, symbol, table_name, offset, limit)
             raise ElfError(f"unknown ELF operation: {name}")
         except ElfError:
             raise
@@ -243,7 +255,16 @@ class ElfInspector:
     def _symbol(
         self, elf: ELFFile, table: SymbolTableSection, table_index: int, index: int
     ) -> JsonObject:
-        symbol = table.get_symbol(index)
+        return self._symbol_entry(elf, table, table_index, table.get_symbol(index), index)
+
+    def _symbol_entry(
+        self,
+        elf: ELFFile,
+        table: SymbolTableSection,
+        table_index: int,
+        symbol: Symbol,
+        index: int | None,
+    ) -> JsonObject:
         section_index = symbol["st_shndx"]
         if isinstance(section_index, int) and not isinstance(section_index, bool):
             if section_index >= elf.num_sections():
@@ -254,10 +275,9 @@ class ElfInspector:
         else:
             section_name = str(_constant(section_index))
         info, other = symbol["st_info"], symbol["st_other"]
-        return {
+        result: JsonObject = {
             "table": table.name,
             "table_section_index": table_index,
-            "index": index,
             "name": symbol.name,
             "value": _hex(symbol["st_value"]),
             "size": _integer(symbol["st_size"]),
@@ -266,6 +286,9 @@ class ElfInspector:
             "visibility": _constant(other["visibility"]),
             "section": section_name,
         }
+        if index is not None:
+            result["index"] = index
+        return result
 
     def _page_bounds(self, offset: int, limit: int, kind: str) -> tuple[int, int]:
         if offset < 0 or limit < 1:
@@ -279,21 +302,26 @@ class ElfInspector:
         sections = [self._section(elf.get_section(index), index) for index in range(start, stop)]
         return self._page(path, offset, limit, total, "sections", sections)
 
-    def _symbols(
-        self, elf: ELFFile, path: str, table_name: JsonValue, offset: int, limit: int
-    ) -> JsonObject:
+    def _select_symbol_tables(
+        self, elf: ELFFile, table_name: JsonValue
+    ) -> list[tuple[int, SymbolTableSection]]:
         tables = self._symbol_tables(elf)
         if not tables:
             raise ElfError("ELF contains no symbol tables")
         if table_name is None:
-            selected = tables
-        elif isinstance(table_name, str):
-            selected = [(index, table) for index, table in tables if table.name == table_name]
-            if not selected:
-                available = ", ".join(table.name for _, table in tables)
-                raise ElfError(f"unknown symbol table {table_name}; available tables: {available}")
-        else:
+            return tables
+        if not isinstance(table_name, str):
             raise ElfError("symbol table must be a string")
+        selected = [(index, table) for index, table in tables if table.name == table_name]
+        if not selected:
+            available = ", ".join(table.name for _, table in tables)
+            raise ElfError(f"unknown symbol table {table_name}; available tables: {available}")
+        return selected
+
+    def _symbols(
+        self, elf: ELFFile, path: str, table_name: JsonValue, offset: int, limit: int
+    ) -> JsonObject:
+        selected = self._select_symbol_tables(elf, table_name)
         start, requested_stop = self._page_bounds(offset, limit, "symbol")
         total = sum(table.num_symbols() for _, table in selected)
         stop = min(requested_stop, total)
@@ -315,6 +343,34 @@ class ElfInspector:
             ],
         }
         return self._page(path, offset, limit, total, "symbols", symbols, metadata=metadata)
+
+    def _symbol_lookup(
+        self,
+        elf: ELFFile,
+        path: str,
+        symbol_name: str,
+        table_name: JsonValue,
+        offset: int,
+        limit: int,
+    ) -> JsonObject:
+        if not symbol_name.strip():
+            raise ElfError("symbol name must not be empty")
+        selected = self._select_symbol_tables(elf, table_name)
+        start, requested_stop = self._page_bounds(offset, limit, "symbol")
+        matches: list[JsonObject] = []
+        total = 0
+        for table_index, table in selected:
+            for index in range(table.num_symbols()):
+                symbol = table.get_symbol(index)
+                if symbol.name == symbol_name:
+                    if start <= total < requested_stop:
+                        matches.append(self._symbol_entry(elf, table, table_index, symbol, None))
+                    total += 1
+        metadata: JsonObject = {
+            "symbol": symbol_name,
+            "tables": [{"name": table.name, "section_index": index} for index, table in selected],
+        }
+        return self._page(path, offset, limit, total, "matches", matches, metadata=metadata)
 
     def _page(
         self,
