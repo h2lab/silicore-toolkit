@@ -49,6 +49,7 @@ _ELF_TOOLS = frozenset(
         "elf_symbol_lookup",
         "elf_function_disassemble",
         "elf_address_lookup",
+        "elf_relocations",
     }
 )
 _PRECEDENCE = {

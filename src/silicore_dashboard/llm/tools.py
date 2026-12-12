@@ -619,6 +619,13 @@ _ELF_ADDRESS = _Parameter(
     "Address to map to its allocated ELF section and nearest symbol.",
     maximum=2**64 - 1,
 )
+_ELF_RELOCATION_SECTION = _Parameter(
+    "relocation_section",
+    "string",
+    "Exact relocation section name, such as .rel.text or .rela.dyn; omit to read all.",
+    False,
+    max_length=64,
+)
 _ELF_BYTE_OFFSET = _Parameter(
     "offset",
     "integer",
@@ -687,6 +694,13 @@ _ELF_TOOLS = (
         "Results distinguish exact/nearest symbols and whether their size covers the address.",
         "local.elf.address_lookup",
         parameters=(_ELF_FILE, _ELF_ADDRESS, _ELF_TABLE, _ELF_OFFSET, _ELF_LIMIT),
+    ),
+    _Tool(
+        "elf_relocations",
+        "Read bounded ELF relocation entries, including relocation type, target section, "
+        "linked symbol and explicit or implicit addend. Optionally select one relocation section.",
+        "local.elf.relocations",
+        parameters=(_ELF_FILE, _ELF_RELOCATION_SECTION, _ELF_OFFSET, _ELF_LIMIT),
     ),
 )
 

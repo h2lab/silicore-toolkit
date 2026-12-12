@@ -30,7 +30,7 @@ DATA_ADDRESS = 0x20000000
 TEXT = bytes.fromhex("01207047") + b"\x00\x00\x00\x00"
 
 
-def _elf_bytes() -> bytes:
+def _elf_bytes(*, rela: bool = False) -> bytes:
     """Build a minimal, valid little-endian ELF32 ARM executable.
 
     The image contains Thumb code, one data word, a symbol table with the
@@ -46,14 +46,20 @@ def _elf_bytes() -> bytes:
         )
     )
     strtab = b"\x00main\x00counter\x00"
-    rel = struct.pack("<II", TEXT_ADDRESS + 4, (2 << 8) | 2)
-    shstrtab = b"\x00.text\x00.data\x00.symtab\x00.strtab\x00.rel.text\x00.shstrtab\x00"
+    relocation_name = ".rela.text" if rela else ".rel.text"
+    relocation = (
+        struct.pack("<IIi", TEXT_ADDRESS + 4, (2 << 8) | 2, -4)
+        if rela
+        else struct.pack("<II", TEXT_ADDRESS + 4, (2 << 8) | 2)
+    )
+    section_names = (".text", ".data", ".symtab", ".strtab", relocation_name, ".shstrtab")
+    shstrtab = b"\x00" + b"\x00".join(name.encode() for name in section_names) + b"\x00"
     blobs = (
         (".text", TEXT, 4),
         (".data", data, 4),
         (".symtab", symtab, 4),
         (".strtab", strtab, 1),
-        (".rel.text", rel, 4),
+        (relocation_name, relocation, 4),
         (".shstrtab", shstrtab, 1),
     )
     layout: dict[str, tuple[int, int]] = {}
@@ -91,7 +97,11 @@ def _elf_bytes() -> bytes:
     ) + struct.pack(
         "<IIIIIIII", 1, layout[".data"][0], DATA_ADDRESS, TEXT_ADDRESS + 8, 4, 8, 6, 4
     )
-    names = {".text": 1, ".data": 7, ".symtab": 13, ".strtab": 21, ".rel.text": 29, ".shstrtab": 39}
+    names: dict[str, int] = {}
+    name_offset = 1
+    for name in section_names:
+        names[name] = name_offset
+        name_offset += len(name) + 1
 
     def shdr(
         name: str,
@@ -115,7 +125,16 @@ def _elf_bytes() -> bytes:
             shdr(".data", 1, 0x3, DATA_ADDRESS, align=4),
             shdr(".symtab", 2, 0, 0, link=4, info=1, align=4, entsize=16),
             shdr(".strtab", 3, 0, 0),
-            shdr(".rel.text", 9, 0, 0, link=3, info=1, align=4, entsize=8),
+            shdr(
+                relocation_name,
+                4 if rela else 9,
+                0,
+                0,
+                link=3,
+                info=1,
+                align=4,
+                entsize=12 if rela else 8,
+            ),
             shdr(".shstrtab", 3, 0, 0),
         )
     )
@@ -305,6 +324,61 @@ def test_elf_address_lookup_maps_sections_and_nearest_symbols(tmp_path: Path) ->
     assert unmapped["total"] == 0
 
 
+def test_elf_relocations_reports_linked_symbol_and_implicit_addend(tmp_path: Path) -> None:
+    inspector = ElfInspector(_project(tmp_path))
+    result = _call(inspector, "elf_relocations", offset=0, limit=1)
+    assert result["total"] == 1
+    assert result["relocation_sections"] == [
+        {
+            "name": ".rel.text",
+            "section_index": 5,
+            "format": "REL",
+            "target_section": {"index": 1, "name": ".text"},
+            "symbol_table": {"name": ".symtab", "section_index": 3},
+            "relocation_count": 1,
+        }
+    ]
+    assert result["relocations"] == [
+        {
+            "relocation_section": ".rel.text",
+            "relocation_section_index": 5,
+            "target_section": {"index": 1, "name": ".text"},
+            "format": "REL",
+            "offset": "0x8000104",
+            "type": "R_ARM_ABS32",
+            "type_id": 2,
+            "symbol_index": 2,
+            "symbol": {
+                "table": ".symtab",
+                "table_section_index": 3,
+                "index": 2,
+                "name": "counter",
+                "value": "0x20000000",
+                "size": 4,
+                "type": "STT_OBJECT",
+                "binding": "STB_GLOBAL",
+                "visibility": "STV_DEFAULT",
+                "section": ".data",
+            },
+            "addend": None,
+            "addend_kind": "implicit",
+        }
+    ]
+    assert _call(inspector, "elf_relocations", offset=1)["relocations"] == []
+    selected = _call(inspector, "elf_relocations", relocation_section=".rel.text")
+    assert selected["total"] == 1
+    with pytest.raises(ElfError, match="unknown relocation section .rela.text"):
+        _call(inspector, "elf_relocations", relocation_section=".rela.text")
+
+
+def test_elf_relocations_preserves_signed_rela_addend(tmp_path: Path) -> None:
+    inspector = ElfInspector(_project(tmp_path, {"zephyr/zephyr.elf": _elf_bytes(rela=True)}))
+    result = _call(inspector, "elf_relocations", relocation_section=".rela.text")
+    assert result["relocations"][0]["format"] == "RELA"
+    assert result["relocations"][0]["addend"] == -4
+    assert result["relocations"][0]["addend_kind"] == "explicit"
+
+
 def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     catalogue = ToolCatalogue()
     normal = {definition.name for definition in catalogue.definitions(include_project=True)}
@@ -318,12 +392,14 @@ def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     assert "elf_symbol_lookup" not in normal
     assert "elf_function_disassemble" not in normal
     assert "elf_address_lookup" not in normal
+    assert "elf_relocations" not in normal
     assert "elf_inspect" in with_elf
     assert "elf_sections" in with_elf
     assert "elf_symbols" in with_elf
     assert "elf_symbol_lookup" in with_elf
     assert "elf_function_disassemble" in with_elf
     assert "elf_address_lookup" in with_elf
+    assert "elf_relocations" in with_elf
 
 
 def test_file_selection_requires_one_transferred_executable(tmp_path: Path) -> None:
@@ -389,6 +465,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
             "disassemble", "elf_function_disassemble", {"function": "main"}
         )
         address = ToolCall("address", "elf_address_lookup", {"address": "0x8000102"})
+        relocations = ToolCall("relocations", "elf_relocations", {})
         plan = ActionPlan(
             "p",
             context.context_id,
@@ -400,6 +477,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
                 PlannedAction(lookup, "Look up a symbol"),
                 PlannedAction(disassemble, "Disassemble a function"),
                 PlannedAction(address, "Map an ELF address"),
+                PlannedAction(relocations, "Read ELF relocations"),
             ),
         )
         current = True
@@ -414,11 +492,13 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
             lookup_result,
             disassembly_result,
             address_result,
+            relocation_result,
         ) = await gateway.execute(plan, context)
         assert not inspect_result.is_error and not sections_result.is_error
         assert not symbols_result.is_error and not lookup_result.is_error
         assert not disassembly_result.is_error
         assert not address_result.is_error
+        assert not relocation_result.is_error
         assert json.loads(inspect_result.content)["result"]["machine"] == "EM_ARM"
         assert json.loads(sections_result.content)["result"]["sections"][0]["name"] == ".text"
         assert json.loads(symbols_result.content)["result"]["symbols"][0]["name"] == "main"
@@ -428,6 +508,10 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
             == "movs"
         )
         assert json.loads(address_result.content)["result"]["symbols"][0]["name"] == "main"
+        assert (
+            json.loads(relocation_result.content)["result"]["relocations"][0]["type"]
+            == "R_ARM_ABS32"
+        )
         assert all(method == "target.context" for method in requester.methods)
         current = False
         with pytest.raises(GatewayError, match="loaded project changed"):

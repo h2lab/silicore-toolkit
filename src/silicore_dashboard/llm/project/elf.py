@@ -11,7 +11,9 @@ from pathlib import Path
 import struct
 
 from elftools.common.exceptions import ELFError
+from elftools.elf.descriptions import describe_reloc_type
 from elftools.elf.elffile import ELFFile
+from elftools.elf.relocation import RelocationSection
 from elftools.elf.sections import Section, Symbol, SymbolTableSection
 
 from silicore_dashboard.audit import ProjectContext
@@ -22,6 +24,7 @@ MAX_LISTED_EXECUTABLES = 16
 MAX_ELF_PAGE_BYTES = 16 * 1024
 MAX_FUNCTION_DISASSEMBLY_BYTES = 512
 MAX_SYMBOL_TABLES = 64
+MAX_RELOCATION_SECTIONS = 64
 _SECTION_FLAGS = {
     0x1: "SHF_WRITE",
     0x2: "SHF_ALLOC",
@@ -47,6 +50,12 @@ class ElfError(ValueError):
 
 def _integer(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ElfError("malformed ELF numeric field")
+    return value
+
+
+def _signed_integer(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
         raise ElfError("malformed ELF numeric field")
     return value
 
@@ -171,6 +180,17 @@ class ElfInspector:
                 ):
                     raise ElfError("address, offset or limit is invalid")
                 return self._address_lookup(elf, path, address, table_name, offset, limit)
+            if name == "elf_relocations":
+                section_name = arguments.get("relocation_section")
+                offset, limit = arguments.get("offset"), arguments.get("limit")
+                if (
+                    isinstance(offset, bool)
+                    or not isinstance(offset, int)
+                    or isinstance(limit, bool)
+                    or not isinstance(limit, int)
+                ):
+                    raise ElfError("relocation offset or limit is invalid")
+                return self._relocations(elf, path, section_name, offset, limit)
             if name == "elf_function_disassemble":
                 function, table_name = arguments.get("function"), arguments.get("table")
                 offset, max_bytes = arguments.get("offset"), arguments.get("max_bytes")
@@ -477,6 +497,114 @@ class ElfInspector:
             "tables": [{"name": table.name, "section_index": index} for index, table in selected],
         }
         return self._page(path, offset, limit, total, "symbols", symbols, metadata=metadata)
+
+    def _relocations(
+        self, elf: ELFFile, path: str, section_name: JsonValue, offset: int, limit: int
+    ) -> JsonObject:
+        relocation_sections = [
+            (index, section)
+            for index, section in enumerate(elf.iter_sections())
+            if isinstance(section, RelocationSection)
+        ]
+        if len(relocation_sections) > MAX_RELOCATION_SECTIONS:
+            raise ElfError(f"ELF contains more than {MAX_RELOCATION_SECTIONS} relocation sections")
+        if section_name is not None:
+            if not isinstance(section_name, str):
+                raise ElfError("relocation section must be a string")
+            selected = [
+                (index, section)
+                for index, section in relocation_sections
+                if section.name == section_name
+            ]
+            if not selected:
+                available = ", ".join(section.name for _, section in relocation_sections)
+                raise ElfError(
+                    f"unknown relocation section {section_name}; available sections: {available}"
+                )
+        else:
+            selected = relocation_sections
+
+        details: list[tuple[int, RelocationSection, int, SymbolTableSection, JsonObject]] = []
+        for section_index, section in selected:
+            symbol_table_index = _integer(section["sh_link"])
+            if symbol_table_index >= elf.num_sections():
+                raise ElfError("relocation section links outside the ELF section table")
+            symbol_table = elf.get_section(symbol_table_index)
+            if not isinstance(symbol_table, SymbolTableSection):
+                raise ElfError("relocation section does not link to a symbol table")
+            target_index = _integer(section["sh_info"])
+            if target_index >= elf.num_sections():
+                raise ElfError("relocation section targets outside the ELF section table")
+            target_section: JsonObject | None = None
+            if target_index:
+                target = elf.get_section(target_index)
+                target_section = {"index": target_index, "name": target.name}
+            section_metadata: JsonObject = {
+                "name": section.name,
+                "section_index": section_index,
+                "format": "RELA" if section.is_RELA() else "REL",
+                "target_section": target_section,
+                "symbol_table": {
+                    "name": symbol_table.name,
+                    "section_index": symbol_table_index,
+                },
+                "relocation_count": section.num_relocations(),
+            }
+            details.append(
+                (section_index, section, symbol_table_index, symbol_table, section_metadata)
+            )
+
+        start, requested_stop = self._page_bounds(offset, limit, "relocation")
+        total = sum(section.num_relocations() for _, section, _, _, _ in details)
+        stop = min(requested_stop, total)
+        relocations: list[JsonObject] = []
+        section_offset = 0
+        for section_index, section, symbol_table_index, symbol_table, section_metadata in details:
+            section_count = section.num_relocations()
+            local_start = max(start - section_offset, 0)
+            local_stop = min(stop - section_offset, section_count)
+            for relocation_index in range(local_start, local_stop):
+                relocation = section.get_relocation(relocation_index)
+                symbol_index = _integer(relocation["r_info_sym"])
+                if symbol_index >= symbol_table.num_symbols():
+                    raise ElfError("relocation references a symbol outside its linked table")
+                symbol = (
+                    None
+                    if symbol_index == 0
+                    else self._symbol_entry(
+                        elf,
+                        symbol_table,
+                        symbol_table_index,
+                        symbol_table.get_symbol(symbol_index),
+                        symbol_index,
+                    )
+                )
+                relocation_type = _integer(relocation["r_info_type"])
+                is_rela = relocation.is_RELA()
+                addend = _signed_integer(relocation["r_addend"]) if is_rela else None
+                target_section_value = section_metadata["target_section"]
+                relocations.append(
+                    {
+                        "relocation_section": section.name,
+                        "relocation_section_index": section_index,
+                        "target_section": target_section_value,
+                        "format": "RELA" if is_rela else "REL",
+                        "offset": _hex(relocation["r_offset"]),
+                        "type": describe_reloc_type(relocation_type, elf),
+                        "type_id": relocation_type,
+                        "symbol_index": symbol_index,
+                        "symbol": symbol,
+                        "addend": addend,
+                        "addend_kind": "explicit" if is_rela else "implicit",
+                    }
+                )
+            section_offset += section_count
+            if section_offset >= stop:
+                break
+        metadata: JsonObject = {
+            "relocation_sections": [section_metadata for *_, section_metadata in details],
+        }
+        return self._page(path, offset, limit, total, "relocations", relocations, metadata=metadata)
 
     def _symbol_lookup(
         self,
