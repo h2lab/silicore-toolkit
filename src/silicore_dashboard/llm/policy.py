@@ -41,7 +41,7 @@ _METADATA_TOOLS = frozenset(
 )
 _OPAQUE_TOOLS = frozenset({"toolkit_command", "gdb_command", "ocd_command", "mi_command"})
 _SOURCE_TOOLS = frozenset({"read", "glob", "grep"})
-_ELF_TOOLS = frozenset({"elf_inspect"})
+_ELF_TOOLS = frozenset({"elf_inspect", "elf_sections"})
 _PRECEDENCE = {
     PolicyOutcome.ALLOW: 0,
     PolicyOutcome.REQUIRE_APPROVAL: 1,

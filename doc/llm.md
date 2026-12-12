@@ -245,7 +245,12 @@ access until the project is reloaded. `elf_inspect` reads the general ELF
 header information (class, byte order, type, machine, entry point, flags and
 section/segment counts) of one executable, selected with the optional `file`
 argument when several were transferred. Results describe the analyzed build
-artifact, never the running target.
+artifact, never the running target. `elf_sections` returns section names,
+types, addresses, file offsets, sizes, flags, alignments and entry sizes in
+pages of at most 100 entries; `offset` is zero-based and `limit` defaults to
+50. The results include section link/info indices, preserve unrecognized
+section-flag bits and report when the page is limited by the 16 KiB
+response-size bound.
 
 ## Conversation persistence
 
@@ -522,6 +527,7 @@ advertised individually when a project is loaded:
 | `mi_command` | `mi.execute`, command must start with `-` | unknown |
 | `project_details` | paginated local audit project metadata, with a loaded project | observe |
 | `elf_inspect` | local ELF header analysis of a transferred project executable, with a loaded project | observe |
+| `elf_sections` | paginated local ELF sections and attributes, with a loaded project | observe |
 | `read`, `glob`, `grep` | local project source access, advertised with a loaded project to OpenCode, or to Copilot with explicit source-disclosure consent | observe |
 | `knowledge_search` | pyGdbKnowledge `POST /api/v1/search` with exact metadata filters | observe |
 | `knowledge_get_document` | pyGdbKnowledge document metadata and sections endpoints | observe |

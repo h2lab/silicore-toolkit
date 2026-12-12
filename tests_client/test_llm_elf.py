@@ -18,7 +18,7 @@ from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, PolicyOu
 from silicore_dashboard.llm.gateway import GatewayError, ToolGateway
 from silicore_dashboard.llm.policy import ProtectionPolicy
 from silicore_dashboard.llm.project.elf import ElfError, ElfInspector
-from silicore_dashboard.llm.tools import ToolCatalogue
+from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
 from silicore_dashboard.project import LoadedProject, ProjectArtifact
 from pyGdbToolkit.shared.rtos import ProjectComponent, ProjectDescription
 from test_llm_contracts import _context
@@ -94,21 +94,28 @@ def _elf_bytes() -> bytes:
     names = {".text": 1, ".data": 7, ".symtab": 13, ".strtab": 21, ".rel.text": 29, ".shstrtab": 39}
 
     def shdr(
-        name: str, kind: int, flags: int, addr: int, link: int = 0, info: int = 0, entsize: int = 0
+        name: str,
+        kind: int,
+        flags: int,
+        addr: int,
+        link: int = 0,
+        info: int = 0,
+        align: int = 1,
+        entsize: int = 0,
     ) -> bytes:
         start, size = layout[name]
         return struct.pack(
-            "<IIIIIIIIII", names[name], kind, flags, addr, start, size, link, info, 1, entsize
+            "<IIIIIIIIII", names[name], kind, flags, addr, start, size, link, info, align, entsize
         )
 
     shdrs = b"".join(
         (
             struct.pack("<IIIIIIIIII", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-            shdr(".text", 1, 0x6, TEXT_ADDRESS),
-            shdr(".data", 1, 0x3, DATA_ADDRESS),
-            shdr(".symtab", 2, 0, 0, link=4, info=1, entsize=16),
+            shdr(".text", 1, 0x6, TEXT_ADDRESS, align=4),
+            shdr(".data", 1, 0x3, DATA_ADDRESS, align=4),
+            shdr(".symtab", 2, 0, 0, link=4, info=1, align=4, entsize=16),
             shdr(".strtab", 3, 0, 0),
-            shdr(".rel.text", 9, 0, 0, link=3, info=1, entsize=8),
+            shdr(".rel.text", 9, 0, 0, link=3, info=1, align=4, entsize=8),
             shdr(".shstrtab", 3, 0, 0),
         )
     )
@@ -168,6 +175,37 @@ def test_elf_inspect_reports_verified_header_information(tmp_path: Path) -> None
     assert "not evidence" in result["note"]
 
 
+def test_elf_sections_reports_flags_and_paginates(tmp_path: Path) -> None:
+    inspector = ElfInspector(_project(tmp_path))
+    result = _call(inspector, "elf_sections", offset=1, limit=1)
+    assert result["total"] == 7
+    assert result["offset"] == 1
+    assert result["has_more"] is True
+    assert result["sections"] == [
+        {
+            "index": 1,
+            "name": ".text",
+            "type": "SHT_PROGBITS",
+            "address": "0x8000100",
+            "offset": "0x74",
+            "size": "0x8",
+            "flags": ["SHF_ALLOC", "SHF_EXECINSTR"],
+            "flags_raw": "0x6",
+            "unknown_flags": "0x0",
+            "alignment": 4,
+            "entry_size": 0,
+            "link": 0,
+            "info": 0,
+        }
+    ]
+    final_page = _call(inspector, "elf_sections", offset=7)
+    assert final_page["sections"] == []
+    assert final_page["has_more"] is False
+    assert final_page["total"] == 7
+    with pytest.raises(ToolValidationError, match="invalid argument limit"):
+        ToolCatalogue().prepare(ToolCall("sections", "elf_sections", {"limit": 101}))
+
+
 def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     catalogue = ToolCatalogue()
     normal = {definition.name for definition in catalogue.definitions(include_project=True)}
@@ -176,7 +214,9 @@ def test_elf_tools_are_advertised_only_with_elf_access() -> None:
         for definition in catalogue.definitions(include_project=True, include_elf=True)
     }
     assert "elf_inspect" not in normal
+    assert "elf_sections" not in normal
     assert "elf_inspect" in with_elf
+    assert "elf_sections" in with_elf
 
 
 def test_file_selection_requires_one_transferred_executable(tmp_path: Path) -> None:
@@ -195,9 +235,11 @@ def test_file_selection_requires_one_transferred_executable(tmp_path: Path) -> N
 
 def test_artifact_integrity_failures_are_explicit(tmp_path: Path) -> None:
     project = _project(tmp_path)
+    inspector = ElfInspector(project)
+    _call(inspector, "elf_inspect")
     (tmp_path / "zephyr/zephyr.elf").write_bytes(_elf_bytes() + b"\x00")
     with pytest.raises(ElfError, match="changed since the project was loaded"):
-        _call(ElfInspector(project), "elf_inspect")
+        _call(inspector, "elf_sections")
     (tmp_path / "zephyr/zephyr.elf").unlink()
     with pytest.raises(ElfError, match="cannot read ELF artifact"):
         _call(ElfInspector(project), "elf_inspect")
@@ -232,16 +274,26 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
 
     async def run() -> None:
         context = _context()
-        call = ToolCall("inspect", "elf_inspect", {})
-        plan = ActionPlan("p", context.context_id, "Inspect", (PlannedAction(call, "Inspect"),))
+        inspect = ToolCall("inspect", "elf_inspect", {})
+        sections = ToolCall("sections", "elf_sections", {"offset": 1, "limit": 1})
+        plan = ActionPlan(
+            "p",
+            context.context_id,
+            "Inspect",
+            (
+                PlannedAction(inspect, "Inspect ELF"),
+                PlannedAction(sections, "Read ELF sections"),
+            ),
+        )
         current = True
         requester = Requester()
         gateway = ToolGateway(
             requester, ProtectionPolicy(), elf=inspector, elf_current=lambda: current
         )
-        (result,) = await gateway.execute(plan, context)
-        assert not result.is_error
-        assert json.loads(result.content)["result"]["machine"] == "EM_ARM"
+        inspect_result, sections_result = await gateway.execute(plan, context)
+        assert not inspect_result.is_error and not sections_result.is_error
+        assert json.loads(inspect_result.content)["result"]["machine"] == "EM_ARM"
+        assert json.loads(sections_result.content)["result"]["sections"][0]["name"] == ".text"
         assert all(method == "target.context" for method in requester.methods)
         current = False
         with pytest.raises(GatewayError, match="loaded project changed"):

@@ -594,6 +594,12 @@ _ELF_FILE = _Parameter(
     False,
     max_length=1024,
 )
+_ELF_OFFSET = _Parameter(
+    "offset", "integer", "Zero-based first item in the ELF table.", False, 0, 2**31 - 1, default=0
+)
+_ELF_LIMIT = _Parameter(
+    "limit", "integer", "Maximum ELF table items on this page (1-100).", False, 1, 100, default=50
+)
 
 _ELF_TOOLS = (
     _Tool(
@@ -602,6 +608,14 @@ _ELF_TOOLS = (
         "without target access. Results describe the build artifact, not the running target.",
         "local.elf.inspect",
         parameters=(_ELF_FILE,),
+    ),
+    _Tool(
+        "elf_sections",
+        "Read one bounded page of ELF sections and their type, address, offset, size, flags "
+        "alignment, entry size, link and info attributes. Results describe the transferred build "
+        "artifact, not the running target.",
+        "local.elf.sections",
+        parameters=(_ELF_FILE, _ELF_OFFSET, _ELF_LIMIT),
     ),
 )
 
