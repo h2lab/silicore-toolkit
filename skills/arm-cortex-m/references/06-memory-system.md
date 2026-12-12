@@ -1,5 +1,9 @@
 # 06 — Memory System
 
+For target-specific map reconstruction, aliases, usage and protection
+analysis, consult
+[arm-cortex-m-memory-analysis](../../arm-cortex-m-memory-analysis/SKILL.md).
+
 ## Architectural memory map (4 GB, fixed regions)
 
 | Range | Name | Default attributes | Typical use |

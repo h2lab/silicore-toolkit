@@ -89,10 +89,27 @@ def test_installed_skill_is_available_with_explicit_opt_in(tmp_path: Path) -> No
     settings = agent_settings(parser, arguments, registry, {})
     assert settings is not None
     assert settings.skills_directory == bundled_skills_directory()
-    listing = SkillBrowser(settings.skills_directory).execute(
-        "skill_list", {"offset": 0, "limit": 10}
-    )
+    browser = SkillBrowser(settings.skills_directory)
+    listing = browser.execute("skill_list", {"offset": 0, "limit": 10})
     assert any(item["name"] == "arm-cortex-m" for item in listing["skills"])
+    assert any(item["name"] == "arm-cortex-m-memory-analysis" for item in listing["skills"])
+    source_references = (
+        Path(__file__).resolve().parents[1] / "skills/arm-cortex-m-memory-analysis/references"
+    )
+    installed_references = settings.skills_directory / "arm-cortex-m-memory-analysis/references"
+    reference_names = {path.name for path in source_references.glob("*.md")}
+    assert "01-memory-map.md" in reference_names
+    assert {path.name for path in installed_references.glob("*.md")} == reference_names
+    reference = browser.execute(
+        "skill_reference",
+        {
+            "skill": "arm-cortex-m-memory-analysis",
+            "reference": "references/01-memory-map.md",
+            "offset": 1,
+            "limit": 10,
+        },
+    )
+    assert "Memory map" in reference["content"]
     parser, arguments = _parse(
         registry,
         "--llm",

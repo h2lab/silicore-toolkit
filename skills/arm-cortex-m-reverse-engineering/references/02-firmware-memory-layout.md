@@ -90,3 +90,5 @@ Cross-check the map against:
 
 Load `03-vector-table-and-startup.md` to identify the entry sequence, or
 `08-peripheral-reverse-engineering.md` for MMIO regions.
+For detailed memory-map validation, ELF placement and aliases, consult
+[arm-cortex-m-memory-analysis](../../arm-cortex-m-memory-analysis/SKILL.md).

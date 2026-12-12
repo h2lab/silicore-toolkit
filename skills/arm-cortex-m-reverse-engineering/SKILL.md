@@ -33,10 +33,11 @@ The objective is to determine, as far as evidence permits:
 - Which security mechanisms it implements.
 - What remains unknown.
 
-## Relationship with `arm-cortex-m`
+## Companion skills
 
 This skill describes *how to investigate existing firmware*.
-The `arm-cortex-m` skill is the architectural reference for:
+The [arm-cortex-m](../arm-cortex-m/SKILL.md) skill is the architectural
+reference for:
 
 - Cortex-M profiles and core registers.
 - Thumb/Thumb-2 instruction semantics and encoding.
@@ -47,6 +48,10 @@ The `arm-cortex-m` skill is the architectural reference for:
 
 Consult `arm-cortex-m` when architectural semantics are needed. Do not
 duplicate its instruction or register reference material here.
+
+For detailed memory maps, ELF placement, stack and heap usage, protection,
+or memory-corruption diagnostics, use
+[arm-cortex-m-memory-analysis](../arm-cortex-m-memory-analysis/SKILL.md).
 
 ## Investigation principles
 

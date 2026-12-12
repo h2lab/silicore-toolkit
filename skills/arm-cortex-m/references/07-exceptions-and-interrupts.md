@@ -1,5 +1,10 @@
 # 07 — Exceptions and Interrupts
 
+For investigation of existing firmware's handlers and fault context, see
+[interrupt and fault analysis](../../arm-cortex-m-reverse-engineering/references/10-interrupt-and-fault-analysis.md).
+For memory-specific fault diagnosis, see
+[memory fault diagnostics](../../arm-cortex-m-memory-analysis/references/11-memory-fault-diagnostics.md).
+
 ## Vector table
 
 Array of 32-bit entries at VTOR (0x00000000 at reset on most parts):

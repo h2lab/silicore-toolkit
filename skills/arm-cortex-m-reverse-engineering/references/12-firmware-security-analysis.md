@@ -28,6 +28,10 @@ privilege transitions, stack protections, peripheral access controls
 and debug restrictions. Consult `arm-cortex-m` for architectural
 MPU/TrustZone details.
 
+For deriving effective memory permissions and separating CPU access from
+debug-port access, see
+[memory protection analysis](../../arm-cortex-m-memory-analysis/references/08-memory-protection.md).
+
 ## Sensitive data
 
 Search for embedded credentials, cryptographic keys, certificates,

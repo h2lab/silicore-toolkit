@@ -21,6 +21,16 @@ system, exceptions, FPU/DSP extensions, security, and code generation.
 For any question about Cortex-M embedded code (assembly, bare-metal C,
 startup, NVIC, disassembly), consult these references **before** answering.
 
+## Companion skills
+
+- [arm-cortex-m-reverse-engineering](../arm-cortex-m-reverse-engineering/SKILL.md):
+  reconstruct existing firmware behavior from binaries and runtime evidence.
+- [arm-cortex-m-memory-analysis](../arm-cortex-m-memory-analysis/SKILL.md):
+  investigate memory maps, placement, usage, protection and corruption.
+
+Use this skill for architectural semantics; consult the relevant companion
+when the task calls for its investigation methodology.
+
 ## Covered profiles
 
 | Architecture | Cores | Instruction set |

@@ -105,8 +105,9 @@ server startup, authentication and the structured response protocol.
 ## Common options
 
 Without `--llm-store`, conversations are kept in memory only and cannot be
-resumed after the dashboard closes. To enable the bundled `arm-cortex-m` and
-`arm-cortex-m-reverse-engineering` skills for any provider, add
+resumed after the dashboard closes. To enable the bundled `arm-cortex-m`,
+`arm-cortex-m-memory-analysis` and `arm-cortex-m-reverse-engineering` skills
+for any provider, add
 `--llm-skills`; to use another skill directory, also add
 `--llm-skills-dir DIR`. Selected skill files may be sent to the
 provider. A bounded summary of available skill names and descriptions is sent
