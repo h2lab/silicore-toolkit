@@ -259,6 +259,29 @@ def test_elf_symbol_lookup_returns_exact_matches_and_empty_results(tmp_path: Pat
         _call(inspector, "elf_symbol_lookup", symbol="main", table=".dynsym")
 
 
+def test_elf_function_disassemble_is_bounded_and_resumable(tmp_path: Path) -> None:
+    inspector = ElfInspector(_project(tmp_path))
+    first = _call(inspector, "elf_function_disassemble", function="main", max_bytes=2)
+    assert first["architecture"] == "ARM Thumb"
+    assert first["address"] == "0x8000100"
+    assert first["function_size"] == 4
+    assert first["instructions"][0]["mnemonic"] == "movs"
+    assert first["decoded_bytes"] == 2
+    assert first["complete"] is False
+    assert first["has_more"] is True
+    assert first["next_offset"] == 2
+    second = _call(
+        inspector, "elf_function_disassemble", function="main", offset=first["next_offset"]
+    )
+    assert second["instructions"][0]["mnemonic"] == "bx"
+    assert second["instructions"][0]["address"] == "0x8000102"
+    assert second["byte_offset"] == 2
+    assert second["complete"] is True
+    assert second["has_more"] is False
+    with pytest.raises(ElfError, match="no defined function named missing"):
+        _call(inspector, "elf_function_disassemble", function="missing")
+
+
 def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     catalogue = ToolCatalogue()
     normal = {definition.name for definition in catalogue.definitions(include_project=True)}
@@ -270,10 +293,12 @@ def test_elf_tools_are_advertised_only_with_elf_access() -> None:
     assert "elf_sections" not in normal
     assert "elf_symbols" not in normal
     assert "elf_symbol_lookup" not in normal
+    assert "elf_function_disassemble" not in normal
     assert "elf_inspect" in with_elf
     assert "elf_sections" in with_elf
     assert "elf_symbols" in with_elf
     assert "elf_symbol_lookup" in with_elf
+    assert "elf_function_disassemble" in with_elf
 
 
 def test_file_selection_requires_one_transferred_executable(tmp_path: Path) -> None:
@@ -335,6 +360,9 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
         sections = ToolCall("sections", "elf_sections", {"offset": 1, "limit": 1})
         symbols = ToolCall("symbols", "elf_symbols", {"offset": 1, "limit": 1})
         lookup = ToolCall("lookup", "elf_symbol_lookup", {"symbol": "main"})
+        disassemble = ToolCall(
+            "disassemble", "elf_function_disassemble", {"function": "main"}
+        )
         plan = ActionPlan(
             "p",
             context.context_id,
@@ -344,6 +372,7 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
                 PlannedAction(sections, "Read ELF sections"),
                 PlannedAction(symbols, "Read ELF symbols"),
                 PlannedAction(lookup, "Look up a symbol"),
+                PlannedAction(disassemble, "Disassemble a function"),
             ),
         )
         current = True
@@ -351,15 +380,20 @@ def test_gateway_executes_elf_analysis_locally(tmp_path: Path) -> None:
         gateway = ToolGateway(
             requester, ProtectionPolicy(), elf=inspector, elf_current=lambda: current
         )
-        inspect_result, sections_result, symbols_result, lookup_result = await gateway.execute(
-            plan, context
+        inspect_result, sections_result, symbols_result, lookup_result, disassembly_result = (
+            await gateway.execute(plan, context)
         )
         assert not inspect_result.is_error and not sections_result.is_error
         assert not symbols_result.is_error and not lookup_result.is_error
+        assert not disassembly_result.is_error
         assert json.loads(inspect_result.content)["result"]["machine"] == "EM_ARM"
         assert json.loads(sections_result.content)["result"]["sections"][0]["name"] == ".text"
         assert json.loads(symbols_result.content)["result"]["symbols"][0]["name"] == "main"
         assert json.loads(lookup_result.content)["result"]["matches"][0]["name"] == "main"
+        assert (
+            json.loads(disassembly_result.content)["result"]["instructions"][0]["mnemonic"]
+            == "movs"
+        )
         assert all(method == "target.context" for method in requester.methods)
         current = False
         with pytest.raises(GatewayError, match="loaded project changed"):

@@ -257,6 +257,11 @@ It reads all tables by default; `table` selects one exact section name such as
 `limit` and response-size bound.
 `elf_symbol_lookup` searches exact names across all tables by default (or one
 selected by `table`) and returns every matching definition in bounded pages.
+`elf_function_disassemble` disassembles defined function symbols from ARM/Thumb,
+AArch64, x86, x86-64 or little-endian RISC-V ELF images. It requires the optional
+`disassembly` extra, processes at most 512 bytes per call and returns
+`next_offset` when more function bytes remain; use that offset to continue.
+The result reports incomplete decoding and response-size truncation explicitly.
 
 ## Conversation persistence
 
@@ -536,6 +541,7 @@ advertised individually when a project is loaded:
 | `elf_sections` | paginated local ELF sections and attributes, with a loaded project | observe |
 | `elf_symbols` | paginated local ELF symbol-table entries, with a loaded project | observe |
 | `elf_symbol_lookup` | exact local ELF symbol-name lookup, with a loaded project | observe |
+| `elf_function_disassemble` | local disassembly of a defined ELF function, with a loaded project | observe |
 | `read`, `glob`, `grep` | local project source access, advertised with a loaded project to OpenCode, or to Copilot with explicit source-disclosure consent | observe |
 | `knowledge_search` | pyGdbKnowledge `POST /api/v1/search` with exact metadata filters | observe |
 | `knowledge_get_document` | pyGdbKnowledge document metadata and sections endpoints | observe |

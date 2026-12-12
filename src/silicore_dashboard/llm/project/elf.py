@@ -6,6 +6,7 @@
 import hashlib
 import io
 import json
+from collections.abc import Iterator
 from pathlib import Path
 import struct
 
@@ -19,6 +20,7 @@ from silicore_dashboard.llm.contracts import JsonObject, JsonValue
 MAX_ELF_BYTES = 64 * 1024 * 1024
 MAX_LISTED_EXECUTABLES = 16
 MAX_ELF_PAGE_BYTES = 16 * 1024
+MAX_FUNCTION_DISASSEMBLY_BYTES = 512
 _SECTION_FLAGS = {
     0x1: "SHF_WRITE",
     0x2: "SHF_ALLOC",
@@ -155,6 +157,20 @@ class ElfInspector:
                 ):
                     raise ElfError("symbol name, offset or limit is invalid")
                 return self._symbol_lookup(elf, path, symbol, table_name, offset, limit)
+            if name == "elf_function_disassemble":
+                function, table_name = arguments.get("function"), arguments.get("table")
+                offset, max_bytes = arguments.get("offset"), arguments.get("max_bytes")
+                if (
+                    not isinstance(function, str)
+                    or isinstance(offset, bool)
+                    or not isinstance(offset, int)
+                    or isinstance(max_bytes, bool)
+                    or not isinstance(max_bytes, int)
+                ):
+                    raise ElfError("function name, offset or byte limit is invalid")
+                return self._function_disassemble(
+                    elf, path, function, table_name, offset, max_bytes
+                )
             raise ElfError(f"unknown ELF operation: {name}")
         except ElfError:
             raise
@@ -318,6 +334,15 @@ class ElfInspector:
             raise ElfError(f"unknown symbol table {table_name}; available tables: {available}")
         return selected
 
+    def _named_symbols(
+        self, tables: list[tuple[int, SymbolTableSection]], name: str
+    ) -> Iterator[tuple[int, SymbolTableSection, int, Symbol]]:
+        for table_index, table in tables:
+            for index in range(table.num_symbols()):
+                symbol = table.get_symbol(index)
+                if symbol.name == name:
+                    yield table_index, table, index, symbol
+
     def _symbols(
         self, elf: ELFFile, path: str, table_name: JsonValue, offset: int, limit: int
     ) -> JsonObject:
@@ -359,18 +384,257 @@ class ElfInspector:
         start, requested_stop = self._page_bounds(offset, limit, "symbol")
         matches: list[JsonObject] = []
         total = 0
-        for table_index, table in selected:
-            for index in range(table.num_symbols()):
-                symbol = table.get_symbol(index)
-                if symbol.name == symbol_name:
-                    if start <= total < requested_stop:
-                        matches.append(self._symbol_entry(elf, table, table_index, symbol, None))
-                    total += 1
+        for table_index, table, _, symbol in self._named_symbols(selected, symbol_name):
+            if start <= total < requested_stop:
+                matches.append(self._symbol_entry(elf, table, table_index, symbol, None))
+            total += 1
         metadata: JsonObject = {
             "symbol": symbol_name,
             "tables": [{"name": table.name, "section_index": index} for index, table in selected],
         }
         return self._page(path, offset, limit, total, "matches", matches, metadata=metadata)
+
+    def _function_disassemble(
+        self,
+        elf: ELFFile,
+        path: str,
+        function_name: str,
+        table_name: JsonValue,
+        byte_offset: int,
+        max_bytes: int,
+    ) -> JsonObject:
+        if not function_name.strip():
+            raise ElfError("function name must not be empty")
+        if byte_offset < 0 or max_bytes < 1 or max_bytes > MAX_FUNCTION_DISASSEMBLY_BYTES:
+            raise ElfError(
+                f"function offset must be non-negative and max_bytes must be 1-"
+                f"{MAX_FUNCTION_DISASSEMBLY_BYTES}"
+            )
+        selected = self._select_symbol_tables(elf, table_name)
+        candidate: tuple[int, SymbolTableSection, int, Symbol] | None = None
+        identity: tuple[int, int] | None = None
+        saw_function_symbol = False
+        for match in self._named_symbols(selected, function_name):
+            symbol = match[3]
+            if symbol["st_info"]["type"] != "STT_FUNC":
+                continue
+            saw_function_symbol = True
+            section_index = symbol["st_shndx"]
+            if (
+                isinstance(section_index, bool)
+                or not isinstance(section_index, int)
+                or section_index <= 0
+                or section_index >= elf.num_sections()
+            ):
+                continue
+            key = (_integer(symbol["st_value"]), section_index)
+            if identity is not None and key != identity:
+                raise ElfError(
+                    f"multiple function definitions named {function_name}; select a symbol table"
+                )
+            identity = key
+            if candidate is None:
+                candidate = match
+            elif _integer(symbol["st_size"]) > _integer(candidate[3]["st_size"]):
+                candidate = match
+        if candidate is None:
+            if saw_function_symbol:
+                raise ElfError(f"function {function_name} has no defined executable section")
+            raise ElfError(f"no defined function named {function_name}")
+        _, table, _, symbol = candidate
+        section_index = symbol["st_shndx"]
+        if not isinstance(section_index, int) or isinstance(section_index, bool):
+            raise ElfError(f"function {function_name} has no defined section")
+        section = elf.get_section(section_index)
+        section_flags = _integer(section["sh_flags"])
+        if section["sh_type"] == "SHT_NOBITS" or not section_flags & 0x4:
+            raise ElfError(f"function {function_name} is not in an executable file-backed section")
+        if section_flags & 0x800:
+            raise ElfError(f"function {function_name} is in a compressed section")
+        raw_address = _integer(symbol["st_value"])
+        thumb = elf.header["e_machine"] in ("EM_ARM", 40) and bool(raw_address & 1)
+        address = raw_address & ~1 if thumb else raw_address
+        section_address = _integer(section["sh_addr"])
+        section_size = _integer(section["sh_size"])
+        function_size = _integer(symbol["st_size"])
+        section_end = section_address + section_size
+        if function_size == 0:
+            raise ElfError(f"function {function_name} has no recorded size")
+        if not section_address <= address < section_end or address + function_size > section_end:
+            raise ElfError(f"function {function_name} lies outside its executable section")
+        if byte_offset >= function_size:
+            raise ElfError("function offset is past the recorded function size")
+        if thumb and byte_offset % 2:
+            raise ElfError("Thumb function offset must be halfword-aligned")
+        data_offset = address - section_address + byte_offset
+        byte_count = min(max_bytes, function_size - byte_offset)
+        data = section.data()[data_offset : data_offset + byte_count]
+        if len(data) != byte_count:
+            raise ElfError(f"cannot read the full byte range of function {function_name}")
+        result = self._disassemble_function_bytes(
+            elf,
+            path,
+            function_name,
+            table.name,
+            section.name,
+            address + byte_offset,
+            function_size,
+            byte_offset,
+            data,
+            max_bytes,
+            thumb,
+        )
+        return result
+
+    def _disassemble_function_bytes(
+        self,
+        elf: ELFFile,
+        path: str,
+        function_name: str,
+        table_name: str,
+        section_name: str,
+        address: int,
+        function_size: int,
+        byte_offset: int,
+        data: bytes,
+        max_bytes: int,
+        thumb: bool,
+    ) -> JsonObject:
+        try:
+            import capstone  # type: ignore[import-untyped]
+        except ImportError as error:
+            raise ElfError(
+                "Capstone is unavailable; install silicore-toolkit[disassembly]"
+            ) from error
+        machine = elf.header["e_machine"]
+        endian_mode = 0 if elf.little_endian else capstone.CS_MODE_BIG_ENDIAN
+        if machine in ("EM_ARM", 40):
+            architecture = capstone.CS_ARCH_ARM
+            mode = (capstone.CS_MODE_THUMB if thumb else capstone.CS_MODE_ARM) | endian_mode
+            architecture_name = "ARM Thumb" if thumb else "ARM"
+        elif machine in ("EM_AARCH64", 183):
+            architecture = capstone.CS_ARCH_ARM64
+            mode = endian_mode
+            architecture_name = "AArch64"
+        elif machine in ("EM_X86_64", 62):
+            architecture = capstone.CS_ARCH_X86
+            mode = capstone.CS_MODE_64
+            architecture_name = "x86-64"
+        elif machine in ("EM_386", 3):
+            architecture = capstone.CS_ARCH_X86
+            mode = capstone.CS_MODE_32
+            architecture_name = "x86"
+        elif machine in ("EM_RISCV", 243) and elf.little_endian:
+            architecture = capstone.CS_ARCH_RISCV
+            mode = capstone.CS_MODE_RISCV64 if elf.elfclass == 64 else capstone.CS_MODE_RISCV32
+            architecture_name = f"RISC-V {elf.elfclass}"
+        else:
+            raise ElfError(f"unsupported ELF machine for disassembly: {machine}")
+        instructions: list[JsonValue] = []
+        decoded = 0
+        response_limited = False
+        try:
+            decoder = capstone.Cs(architecture, mode)
+            for instruction in decoder.disasm(data, address):
+                size = int(instruction.size)
+                if size < 1 or decoded + size > len(data):
+                    raise ElfError("Capstone returned an invalid instruction size")
+                raw = bytes(instruction.bytes)
+                instructions.append(
+                    {
+                        "address": _hex(int(instruction.address)),
+                        "bytes": raw.hex(),
+                        "mnemonic": str(instruction.mnemonic),
+                        "operands": str(instruction.op_str),
+                    }
+                )
+                decoded += size
+                candidate = self._disassembly_result(
+                    path,
+                    function_name,
+                    table_name,
+                    section_name,
+                    architecture_name,
+                    address - byte_offset,
+                    function_size,
+                    byte_offset,
+                    len(data),
+                    max_bytes,
+                    decoded,
+                    instructions,
+                    response_limited,
+                )
+                if (
+                    len(json.dumps(candidate, ensure_ascii=True).encode("utf-8"))
+                    > MAX_ELF_PAGE_BYTES
+                ):
+                    instructions.pop()
+                    decoded -= size
+                    if not instructions:
+                        raise ElfError(
+                            "one disassembled instruction exceeds the "
+                            f"{MAX_ELF_PAGE_BYTES}-byte result limit"
+                        )
+                    response_limited = True
+                    break
+        except capstone.CsError as error:
+            raise ElfError(f"function disassembly failed: {error}") from error
+        return self._disassembly_result(
+            path,
+            function_name,
+            table_name,
+            section_name,
+            architecture_name,
+            address - byte_offset,
+            function_size,
+            byte_offset,
+            len(data),
+            max_bytes,
+            decoded,
+            instructions,
+            response_limited,
+        )
+
+    def _disassembly_result(
+        self,
+        path: str,
+        function_name: str,
+        table_name: str,
+        section_name: str,
+        architecture: str,
+        function_address: int,
+        function_size: int,
+        byte_offset: int,
+        bytes_read: int,
+        max_bytes: int,
+        decoded: int,
+        instructions: list[JsonValue],
+        response_limited: bool,
+    ) -> JsonObject:
+        byte_limited = byte_offset + bytes_read < function_size
+        has_more = byte_limited or response_limited
+        next_offset = byte_offset + decoded if has_more and decoded else None
+        return {
+            "file": path,
+            "function": function_name,
+            "table": table_name,
+            "section": section_name,
+            "architecture": architecture,
+            "address": _hex(function_address),
+            "function_size": function_size,
+            "byte_offset": byte_offset,
+            "max_bytes": max_bytes,
+            "bytes_read": bytes_read,
+            "decoded_bytes": decoded,
+            "undecoded_bytes": bytes_read - decoded,
+            "instructions": instructions,
+            "complete": not has_more and decoded == bytes_read,
+            "has_more": has_more,
+            "next_offset": next_offset,
+            "byte_limited": byte_limited,
+            "response_limited": response_limited,
+            "note": _ANALYSIS_NOTE,
+        }
 
     def _page(
         self,

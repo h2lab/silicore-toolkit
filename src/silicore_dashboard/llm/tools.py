@@ -610,6 +610,27 @@ _ELF_TABLE = _Parameter(
 _ELF_SYMBOL = _Parameter(
     "symbol", "string", "Exact symbol name to look up in the ELF symbol tables.", max_length=256
 )
+_ELF_FUNCTION = _Parameter(
+    "function", "string", "Exact name of a defined function symbol to disassemble.", max_length=256
+)
+_ELF_BYTE_OFFSET = _Parameter(
+    "offset",
+    "integer",
+    "Zero-based byte offset within the function; use next_offset to continue a truncated result.",
+    False,
+    0,
+    2**31 - 1,
+    default=0,
+)
+_ELF_DISASSEMBLY_LIMIT = _Parameter(
+    "max_bytes",
+    "integer",
+    "Maximum function bytes to disassemble in this call (1-512).",
+    False,
+    1,
+    512,
+    default=128,
+)
 
 _ELF_TOOLS = (
     _Tool(
@@ -640,6 +661,19 @@ _ELF_TOOLS = (
         "all tables unless table selects one.",
         "local.elf.symbol_lookup",
         parameters=(_ELF_FILE, _ELF_SYMBOL, _ELF_TABLE, _ELF_OFFSET, _ELF_LIMIT),
+    ),
+    _Tool(
+        "elf_function_disassemble",
+        "Disassemble a bounded byte range of a defined function in a transferred ELF executable. "
+        "Results are local analysis of the build artifact, not the running target.",
+        "local.elf.function_disassemble",
+        parameters=(
+            _ELF_FILE,
+            _ELF_FUNCTION,
+            _ELF_TABLE,
+            _ELF_BYTE_OFFSET,
+            _ELF_DISASSEMBLY_LIMIT,
+        ),
     ),
 )
 
