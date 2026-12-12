@@ -73,9 +73,9 @@ analysed with a local model on trusted equipment. See the
 [LLM user guide](doc/llm-usage.md).
 
 Optional, provider-independent skills can be enabled with `--llm-skills`;
-the agent loads only the references it needs. The included `arm-cortex-m`
-skill and custom skill directories are described in the
-[LLM integration guide](doc/llm.md#skills).
+the agent loads only the references it needs. The included `arm-cortex-m` and
+`arm-cortex-m-reverse-engineering` skills and custom skill directories are
+described in the [LLM integration guide](doc/llm.md#skills).
 
 The optional `silicore-toolkit[disassembly]` extra adds local Thumb disassembly
 for explicitly selected code captures; see the [LLM user guide](doc/llm-usage.md).

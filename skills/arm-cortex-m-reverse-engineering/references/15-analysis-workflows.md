@@ -1,0 +1,119 @@
+# 15 — End-to-end analysis workflows
+
+Choose a workflow based on available evidence. Adapt it rather than
+blindly executing every step. Check tool availability and target safety.
+
+## A. Unknown raw firmware image
+
+1. Identify format, size and hash.
+2. Establish candidate architecture and base address.
+3. Search for vector table candidates.
+4. Validate initial SP and reset handler.
+5. Build a provisional memory map.
+6. Identify executable regions.
+7. Disassemble selected code ranges.
+8. Reconstruct startup.
+9. Identify function and peripheral candidates.
+10. Record confidence and unresolved regions.
+
+Deliver: metadata, memory map, vector table, startup sequence and
+initial function inventory.
+
+## B. Stripped ELF
+
+1. Inspect ELF headers, segments and architecture attributes.
+2. Extract strings, constants and executable ranges.
+3. Identify entry point and runtime initialization.
+4. Recover function candidates and call relationships.
+5. Infer data structures.
+6. Identify MMIO and software components.
+7. Assign provisional semantic names.
+
+Deliver: function inventory, call graph, memory map, structure hypotheses
+and component identification.
+
+## C. Connected target, no firmware image
+
+1. Identify target and debug capabilities.
+2. Record current run/halt/fault state.
+3. Collect core registers without resetting.
+4. Use safe memory discovery.
+5. Locate vector table candidates.
+6. Inspect startup/application code.
+7. Identify peripheral references.
+8. Use breakpoints/watchpoints only when justified and safe.
+9. Reconstruct behavior incrementally.
+
+Deliver: target identity, memory map, candidate entry point, runtime state
+and initial software model.
+
+## D. Crash/fault investigation
+
+1. Preserve fault state.
+2. Collect core and SCB fault registers.
+3. Reconstruct the exception frame.
+4. Recover stacked PC/LR where valid.
+5. Disassemble the faulting instruction.
+6. Map the accessed address.
+7. Reconstruct caller and relevant state.
+8. Consider stack corruption, invalid pointers, access permissions,
+   bus faults, alignment and peripheral side effects.
+9. Record root-cause confidence and alternatives.
+
+Deliver: fault context, relevant code, probable cause and next steps.
+
+## E. Peripheral reverse engineering
+
+1. Identify candidate MMIO addresses.
+2. Correlate with SVD and device documentation.
+3. Inspect initialization code.
+4. Identify register access sequences and side effects.
+5. Find associated IRQ handlers and DMA buffers.
+6. Reconstruct configuration order.
+7. Validate only with safe runtime observations.
+
+Deliver: peripheral inventory, register access map, initialization
+sequence and confidence.
+
+## F. RTOS reconstruction
+
+1. Identify candidate kernel and version.
+2. Find scheduler and context-switch code.
+3. Identify task structures and entry functions.
+4. Recover stacks, states and priorities where possible.
+5. Identify IPC objects and synchronization.
+6. Reconstruct scheduling relationships.
+7. Validate against runtime inspection if supported.
+
+Deliver: task inventory, scheduler model, IPC inventory and limitations.
+
+## G. Authorized security assessment
+
+1. Identify boot chain and image verification.
+2. Trace whether verification gates execution.
+3. Identify update and recovery mechanisms.
+4. Inspect key storage and sensitive-data handling.
+5. Identify MPU/SAU/TrustZone boundaries.
+6. Inspect debug access restrictions.
+7. Document weaknesses with evidence and impact.
+8. Recommend remediation and state uncertainty.
+
+Deliver: security architecture, protection inventory, findings and
+remediation recommendations.
+
+## Choosing the next observation
+
+Prefer the observation that most reduces uncertainty while introducing
+the least risk. Examples:
+
+- Unknown code boundary: inspect incoming branches before dumping more
+  memory.
+- Suspected function: inspect call sites and ABI usage before naming it.
+- Suspected peripheral: correlate SVD and initialization before reading
+  live registers.
+- Suspected state machine: find all state-variable writes before
+  attempting runtime tracing.
+- Suspected fault: collect fault registers before resetting.
+
+Every workflow should finish with unresolved questions and a proposed
+next step, not an unsupported claim of completeness.
