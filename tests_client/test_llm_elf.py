@@ -30,7 +30,7 @@ DATA_ADDRESS = 0x20000000
 TEXT = bytes.fromhex("01207047") + b"\x00\x00\x00\x00"
 
 
-def _elf_bytes(*, rela: bool = False) -> bytes:
+def _elf_bytes(*, rela: bool = False, mpu_symbols: bool = False) -> bytes:
     """Build a minimal, valid little-endian ELF32 ARM executable.
 
     The image contains Thumb code, one data word, a symbol table with the
@@ -46,6 +46,10 @@ def _elf_bytes(*, rela: bool = False) -> bytes:
         )
     )
     strtab = b"\x00main\x00counter\x00"
+    if mpu_symbols:
+        for name in ("mpu_init", "arm_mpu_setup"):
+            symtab += struct.pack("<IIIBBH", len(strtab), 0, 0, 0x10, 0, 0)
+            strtab += name.encode() + b"\x00"
     relocation_name = ".rela.text" if rela else ".rel.text"
     relocation = (
         struct.pack("<IIi", TEXT_ADDRESS + 4, (2 << 8) | 2, -4)
@@ -255,8 +259,10 @@ def test_elf_symbols_reads_tables_and_paginates(tmp_path: Path) -> None:
         _call(inspector, "elf_symbols", table=".dynsym")
 
 
-def test_elf_symbol_lookup_returns_exact_matches_and_empty_results(tmp_path: Path) -> None:
-    inspector = ElfInspector(_project(tmp_path))
+def test_elf_symbol_lookup_returns_substring_matches_and_empty_results(tmp_path: Path) -> None:
+    inspector = ElfInspector(
+        _project(tmp_path, {"zephyr/zephyr.elf": _elf_bytes(mpu_symbols=True)})
+    )
     result = _call(inspector, "elf_symbol_lookup", symbol="main")
     assert result["total"] == 1
     assert result["symbol"] == "main"
@@ -273,6 +279,13 @@ def test_elf_symbol_lookup_returns_exact_matches_and_empty_results(tmp_path: Pat
             "section": ".text",
         }
     ]
+    partial = _call(inspector, "elf_symbol_lookup", symbol="mpu", limit=1)
+    assert partial["total"] == 2
+    assert [entry["name"] for entry in partial["matches"]] == ["mpu_init"]
+    assert partial["has_more"] is True
+    next_page = _call(inspector, "elf_symbol_lookup", symbol="mpu", offset=1, limit=1)
+    assert [entry["name"] for entry in next_page["matches"]] == ["arm_mpu_setup"]
+    assert _call(inspector, "elf_symbol_lookup", symbol="MPU")["matches"] == []
     assert _call(inspector, "elf_symbol_lookup", symbol="missing")["matches"] == []
     with pytest.raises(ElfError, match="unknown symbol table .dynsym"):
         _call(inspector, "elf_symbol_lookup", symbol="main", table=".dynsym")

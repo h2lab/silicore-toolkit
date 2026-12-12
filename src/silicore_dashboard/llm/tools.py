@@ -608,7 +608,10 @@ _ELF_TABLE = _Parameter(
     max_length=64,
 )
 _ELF_SYMBOL = _Parameter(
-    "symbol", "string", "Exact symbol name to look up in the ELF symbol tables.", max_length=256
+    "symbol",
+    "string",
+    "Case-sensitive substring to search for in ELF symbol names.",
+    max_length=256,
 )
 _ELF_FUNCTION = _Parameter(
     "function", "string", "Exact name of a defined function symbol to disassemble.", max_length=256
@@ -670,8 +673,8 @@ _ELF_TOOLS = (
     ),
     _Tool(
         "elf_symbol_lookup",
-        "Find exact symbol-name matches in the ELF symbol tables. Returns every match across "
-        "all tables unless table selects one.",
+        "Find symbol names containing a case-sensitive substring. Returns every match across all "
+        "tables unless table selects one.",
         "local.elf.symbol_lookup",
         parameters=(_ELF_FILE, _ELF_SYMBOL, _ELF_TABLE, _ELF_OFFSET, _ELF_LIMIT),
     ),

@@ -255,8 +255,9 @@ their names, values, sizes, type, binding, visibility and associated section.
 It reads all tables by default; `table` selects one exact section name such as
 `.symtab` or `.dynsym`. Symbol results are paginated with the same `offset`,
 `limit` and response-size bound.
-`elf_symbol_lookup` searches exact names across all tables by default (or one
-selected by `table`) and returns every matching definition in bounded pages.
+`elf_symbol_lookup` searches case-sensitive substrings across all tables by
+default (or one selected by `table`) and returns every matching definition in
+bounded pages. For example, `symbol: "mpu"` finds names containing `mpu`.
 `elf_function_disassemble` disassembles defined function symbols from ARM/Thumb,
 AArch64, x86, x86-64 or little-endian RISC-V ELF images. It requires the optional
 `disassembly` extra, processes at most 512 bytes per call and returns
@@ -552,7 +553,7 @@ advertised individually when a project is loaded:
 | `elf_inspect` | local ELF header analysis of a transferred project executable, with a loaded project | observe |
 | `elf_sections` | paginated local ELF sections and attributes, with a loaded project | observe |
 | `elf_symbols` | paginated local ELF symbol-table entries, with a loaded project | observe |
-| `elf_symbol_lookup` | exact local ELF symbol-name lookup, with a loaded project | observe |
+| `elf_symbol_lookup` | case-sensitive ELF symbol-name substring search, with a loaded project | observe |
 | `elf_function_disassemble` | local disassembly of a defined ELF function, with a loaded project | observe |
 | `elf_address_lookup` | local address-to-section and symbol mapping, with a loaded project | observe |
 | `elf_relocations` | paginated local ELF relocation entries and linked symbols, with a loaded project | observe |

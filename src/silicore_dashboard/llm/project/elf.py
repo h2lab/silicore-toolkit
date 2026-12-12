@@ -394,12 +394,13 @@ class ElfInspector:
         return selected
 
     def _named_symbols(
-        self, tables: list[tuple[int, SymbolTableSection]], name: str
+        self, tables: list[tuple[int, SymbolTableSection]], name: str, *, substring: bool = False
     ) -> Iterator[tuple[int, SymbolTableSection, int, Symbol]]:
         for table_index, table in tables:
             for index in range(table.num_symbols()):
                 symbol = table.get_symbol(index)
-                if symbol.name == name:
+                matches = name in symbol.name if substring else symbol.name == name
+                if matches:
                     yield table_index, table, index, symbol
 
     def _symbols(
@@ -714,7 +715,9 @@ class ElfInspector:
         start, requested_stop = self._page_bounds(offset, limit, "symbol")
         matches: list[JsonObject] = []
         total = 0
-        for table_index, table, _, symbol in self._named_symbols(selected, symbol_name):
+        for table_index, table, _, symbol in self._named_symbols(
+            selected, symbol_name, substring=True
+        ):
             if start <= total < requested_stop:
                 matches.append(self._symbol_entry(elf, table, table_index, symbol, None))
             total += 1
