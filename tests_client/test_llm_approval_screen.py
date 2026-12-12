@@ -38,13 +38,33 @@ def _request() -> ApprovalRequest:
         json.dumps(
             {
                 "plan": {
-                    "steps": [{"command": "monitor reset halt"}],
+                    "plan_id": "plan-1",
+                    "target_context_id": "ctx-1",
                     "rationale": "[bold]literal[/]",
+                    "steps": [
+                        {
+                            "call": {
+                                "call_id": "call-1",
+                                "name": "gdb_command",
+                                "arguments": {"command": "monitor reset halt"},
+                            },
+                            "purpose": "Reset the target",
+                            "effects": ["execution_control"],
+                        }
+                    ],
                 },
-                "policy": {"reasons": ["May reset target"]},
-                "context": {"mcu": "Test MCU", "context_id": "ctx-1"},
+                "policy": {"outcome": "require_approval", "reasons": ["May reset target"]},
+                "context": {
+                    "context_id": "ctx-1",
+                    "mcu": {"value": "Test MCU", "source": "target.context"},
+                },
                 "rpc_calls": [
-                    {"method": "command.execute", "params": {"command": "monitor reset halt"}}
+                    {
+                        "call_id": "call-1",
+                        "method": "command.execute",
+                        "params": {"command": "monitor reset halt"},
+                        "timeout": 30,
+                    }
                 ],
             }
         ),
@@ -67,8 +87,16 @@ def test_explicit_consent_and_safe_keyboard_default(action: str) -> None:
                 "[bold]literal[/]",
                 "Test MCU",
                 "May reset target",
+                "1. gdb_command",
+                "Purpose: Reset the target",
+                "Effects: execution control",
+                "Command: monitor reset halt",
+                "1. command.execute",
+                "Timeout: 30 seconds",
             ]:
                 assert expected in text
+            assert '"rationale":' not in text
+            assert '"method":' not in text
             assert text.index("COMPLETE ORDERED PLAN") < text.index("TARGET CONTEXT")
             if action in ("escape", "enter"):
                 await pilot.press(action)
