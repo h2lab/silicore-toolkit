@@ -248,6 +248,7 @@ class AgentController:
         self._lifecycle = asyncio.Lock()
         self._orchestrator: AgentOrchestrator | None = None
         self._session: OpenedSession | None = None
+        self._tools: tuple[ToolDefinition, ...] = ()
         self._store: ContextStore | None = None
         self._recollection: str | None = None
         self._used = 0
@@ -263,6 +264,11 @@ class AgentController:
     def session(self) -> OpenedSession | None:
         """Return the open conversation, if any."""
         return self._session
+
+    @property
+    def tools(self) -> tuple[ToolDefinition, ...]:
+        """Return the tool definitions advertised to the current conversation."""
+        return self._tools
 
     @property
     def running(self) -> bool:
@@ -606,6 +612,7 @@ class AgentController:
                 skills_enabled=skills is not None,
                 metrics=metrics,
             )
+            self._tools = tools
         except BaseException:
             await session.close()
             raise
@@ -703,6 +710,7 @@ class AgentController:
 
     async def _close_session(self) -> None:
         orchestrator, self._orchestrator, self._session = self._orchestrator, None, None
+        self._tools = ()
         self._recollection = None
         self._used = 0
         self._tokens = TokenUsage()

@@ -4,11 +4,12 @@
 """Literal console rendering of agent events, independent of the dashboard toolkit."""
 
 import json
+from textwrap import shorten
 
 from rich.text import Text
 
 from ..audit import AuditContext, AuditObservation
-from .contracts import ContextFact, JsonObject, JsonValue, TargetContext
+from .contracts import ContextFact, JsonObject, JsonValue, TargetContext, ToolDefinition
 from .controller import ContextUsage, ModelListing, OpenedSession, TokenUsage
 from .orchestrator import (
     AgentEvent,
@@ -25,6 +26,7 @@ from .store import StoredSession
 MAX_RESULT_DISPLAY_CHARS = 2000
 MAX_DISPLAYED_REGIONS = 16
 MAX_BUFFERED_TEXT_CHARS = 4000
+MAX_TOOL_DESCRIPTION_CHARS = 120
 
 _TEXT_STYLE = "green"
 _ERROR_STYLE = "bold red"
@@ -190,6 +192,21 @@ def describe_session(session: OpenedSession) -> list[Text]:
             else "no recorded history to recollect"
         )
         lines.append(Text(printable(f"  Continues {session.continues}: {detail}"), style="yellow"))
+    return lines
+
+
+def describe_tools(tools: tuple[ToolDefinition, ...]) -> list[Text]:
+    """List the current session's advertised tools with short, literal descriptions."""
+    if not tools:
+        return [Text("No agent session is open; tools will be listed after one is opened.")]
+    lines = [Text(f"LLM tools exposed to the current session ({len(tools)})", style=_INFO_STYLE)]
+    lines.extend(
+        Text(
+            f"  {printable(tool.name)}: "
+            f"{shorten(printable(tool.description), MAX_TOOL_DESCRIPTION_CHARS, placeholder='...')}"
+        )
+        for tool in tools
+    )
     return lines
 
 
