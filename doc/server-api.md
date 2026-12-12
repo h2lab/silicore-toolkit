@@ -447,6 +447,26 @@ source separately from the captured observations. Missing inputs are reported in
 words as little-endian; it does not detect the target byte order. Errors are
 returned in an `error` field. Both methods accept an optional `timeout`.
 
+### `analyze.address`
+
+Correlates one address inside GDB and returns every view in a single result:
+the nearest symbol (`info symbol`), the enclosing debug-information function,
+the source file and line, the disassembled instruction, ELF context
+(executable, object file and section) and the bytes actually observed on the
+target. Supply `address`, an integer within the 64-bit address domain, and an
+optional `timeout`. Each part is resolved independently and reports an
+explicit `unavailable_reason` when it cannot be resolved; one missing source
+of information never hides the others. The observed bytes are read directly
+through the selected GDB remote connection, in ascending address order: 16
+bytes, or fewer at the end of the 64-bit address space. Disassembly uses only
+the captured bytes. With no target connected, GDB can instead disassemble its
+file-backed memory view, labeled `gdb-file-memory`, without treating it as a
+target observation. A missing remote connection, failed or incomplete read, or
+unsupported GDB disassembler API is reported as unavailable. Symbol and source
+metadata describe GDB's loaded symbol view, not evidence of what is running.
+This is target access; the endpoint does not implement dashboard approval.
+Invalid parameters are rejected by the RPC.
+
 ### `toolkit.commands`
 
 Lists the pyGdbToolkit commands loaded in GDB, each with its `name` and

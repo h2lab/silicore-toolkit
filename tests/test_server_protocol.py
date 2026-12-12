@@ -1176,6 +1176,45 @@ def test_diagnostic_capture_rpc_validates_before_dispatch(tmp_path: Path) -> Non
     asyncio.run(exercise())
 
 
+def test_analyze_address_rpc_validates_before_dispatch(tmp_path: Path) -> None:
+    """Only a validated integer address is embedded in the fixed GDB-side analysis call."""
+    server, _ = _server(tmp_path)
+
+    class AnalyzeMiSession(FakeMiSession):
+        async def console(self, command: str, timeout: float = 30.0) -> MiResult:
+            self.calls.append(("console", command, timeout))
+            return MiResult(
+                "done", "done", ('PYGDBSERVER_ANALYZE_ADDRESS_JSON:{"address":"0x8000134"}',)
+            )
+
+    agent = AnalyzeMiSession()
+    server.mi = agent  # type: ignore[assignment]
+
+    async def exercise() -> None:
+        result, _ = await server._dispatch(
+            "analyze.address", {"address": 0x08000134, "timeout": 12}
+        )
+        assert result == {"address": "0x8000134"}
+        assert agent.calls[0][2] == 12
+        assert "analyze_address_request" in agent.calls[0][1]
+        assert repr(0x08000134) in agent.calls[0][1]
+        for invalid in (
+            {},
+            {"address": "0x10"},
+            {"address": True},
+            {"address": -1},
+            {"address": 2**64},
+            {"address": 1.0},
+            {"address": None},
+            {"address": 1, "extra": True},
+        ):
+            with pytest.raises(ValueError):
+                await server._dispatch("analyze.address", invalid)
+        assert len(agent.calls) == 1
+
+    asyncio.run(exercise())
+
+
 def test_core_rpc_returns_structured_metadata(tmp_path: Path) -> None:
     """CLI and dedicated RPC select through the same GDB-side runtime."""
     core = {

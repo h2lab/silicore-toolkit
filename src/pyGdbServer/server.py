@@ -379,6 +379,9 @@ class PyGdbServer:
         if method in ("diagnostics.registers", "diagnostics.decode_fault"):
             arguments = _diagnostic_capture_arguments(method, params)
             return await self.diagnostic_capture(method, arguments, _timeout(params)), False
+        if method == "analyze.address":
+            address = _analyze_address_argument(params)
+            return await self.analyze_address(address, _timeout(params)), False
         if method == "toolkit.commands":
             return await self.toolkit_commands(), False
         if method == "toolkit.help":
@@ -631,6 +634,19 @@ class PyGdbServer:
             raise RuntimeError("GDB did not return structured diagnostic capture data")
         return data
 
+    async def analyze_address(self, address: int, timeout: float) -> dict[str, Any]:
+        """Correlate symbol, function, source line, instruction and observed bytes in GDB."""
+        marker = "PYGDBSERVER_ANALYZE_ADDRESS_JSON:"
+        command = (
+            "python import json; "
+            "from pyGdbToolkit.address_analysis import analyze_address_request; "
+            f"print('{marker}' + json.dumps(analyze_address_request({address!r})))"
+        )
+        data = await self._python_json(marker, command, timeout)
+        if not isinstance(data, dict):
+            raise RuntimeError("GDB did not return structured address analysis data")
+        return data
+
     async def toolkit_commands(self) -> dict[str, Any]:
         """Return the name and summary of every pyGdbToolkit command loaded in GDB."""
         commands = await self._toolkit_command_helps()
@@ -788,6 +804,15 @@ def _diagnostic_capture_arguments(method: str, params: dict[str, Any]) -> dict[s
         if total > 4096:
             raise ValueError("diagnostic capture exceeds the byte limit")
     return arguments
+
+
+def _analyze_address_argument(params: dict[str, Any]) -> int:
+    if set(params) - {"address", "timeout"}:
+        raise ValueError("invalid parameters for analyze.address")
+    address = params.get("address")
+    if isinstance(address, bool) or not isinstance(address, int) or not 0 <= address < 2**64:
+        raise ValueError("address must be an integer within the 64-bit address domain")
+    return address
 
 
 def _svd_agent_arguments(method: str, params: dict[str, Any]) -> dict[str, Any]:

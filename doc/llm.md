@@ -541,6 +541,7 @@ advertised individually when a project is loaded:
 | `register_names` | MI `-data-list-register-names` | observe |
 | `register_values` | MI `-data-list-register-values x` | observe |
 | `memory_read` | MI `-data-read-memory-bytes <address> <length>` | read memory |
+| `analyze_address` | `analyze.address` correlated GDB analysis: nearest symbol, enclosing function, source line, disassembled instruction, ELF section/file and observed target bytes | read memory |
 | `workspace_list` | `workspace.list` with no RPC parameters | observe filenames and entry types |
 | `workspace_upload` | `workspace.upload` with a plain `filename` and generated UTF-8 `content`, encoded as base64 by the client | persistent change on the server |
 | `workspace_download` | chunked `workspace.download` with a plain `filename` | local file creation; metadata-only result |
@@ -600,6 +601,27 @@ Incomplete or unrecognized trailing bytes are explicitly reported; the decoder
 does not validate instruction availability on a specific core. No additional
 target read is performed, and data reads are not disassembled. The decoded output
 and raw memory result are disclosed to the provider.
+
+`analyze_address` correlates one address in a single GDB round trip so the
+model does not have to combine separate symbol, source, disassembly and memory
+calls itself. Its schema advertises the same hexadecimal string address as
+`memory_read`. The server-side analysis independently resolves the nearest
+symbol (`info symbol`), the enclosing debug-information function, the source
+file and line, the disassembled instruction at the address, ELF context
+(executable, object file and section) and the bytes actually observed on the
+target, read in ascending address order (16 bytes, or fewer at the end of the
+64-bit address space). Disassembly uses only those captured bytes; it performs
+no additional memory reads. The read uses the selected GDB remote connection
+directly, rather than GDB's potentially file-backed memory view. An unsupported
+connection, incomplete or failed read makes the bytes and disassembly
+unavailable. When no target is connected, GDB may instead disassemble bytes
+from its file-backed memory view, labeled `gdb-file-memory`; those bytes are
+never reported as target observations. Each part that cannot be resolved — stripped
+debug information, no loaded ELF, or unreadable target memory — carries an
+explicit `unavailable_reason` instead of hiding the other parts. The observed
+bytes are a live target read with the same approval and denied-range policy as
+`memory_read`; symbol and source metadata describe GDB's loaded symbol view,
+which is not evidence that the same firmware is running on the target.
 
 The manual `capture-thumb ADDRESS BYTES` dashboard command performs a bounded
 read as an explicit auditor action, not through the agent policy or its
@@ -728,6 +750,7 @@ The default rules are:
 |---|---|---|
 | `target_context`, `target_status`, `target_cores`, `target_core`, `svd_peripherals`, `toolkit_commands`, `toolkit_help`, `register_names`, configured knowledge and skill tools | `allow` | Explicit metadata allowlist, with the expected local `observe` classification. |
 | `memory_read` | `require_approval` | Any target memory read may have side effects, even with a declared RAM/ROM/flash region and read permission. |
+| `analyze_address` | `require_approval` | The correlated analysis reads up to 16 bytes of target memory at the address; a `memory_read` prohibition and denied address ranges apply to the observation window. |
 | `register_values` | `require_approval` | Fetches target values rather than register catalogue metadata. |
 | `target_select_core` | `require_approval` | Attaching may halt the core; selection changes context for later steps. |
 | `workspace_erase` | `require_approval` | Deletes a server workspace file permanently; explicit auditor consent is required and deletion cannot be rolled back. |
