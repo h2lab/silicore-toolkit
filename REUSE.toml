@@ -25,7 +25,7 @@ SPDX-FileCopyrightText = "2026 H2Lab Development Team"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
-path = "skills/arm-cortex-m/**"
+path = "skills/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 H2Lab Development Team"
 SPDX-License-Identifier = "Apache-2.0"
