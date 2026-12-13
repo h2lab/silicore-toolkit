@@ -647,6 +647,7 @@ advertised individually when a project is loaded:
 | `register_values` | MI `-data-list-register-values x` | observe |
 | `memory_read` | MI `-data-read-memory-bytes <address> <length>` | read memory |
 | `analyze_address` | `analyze.address` correlated GDB analysis: nearest symbol, enclosing function, source line, disassembled instruction, ELF section/file and observed target bytes | read memory |
+| `firmware_identity_check` | `analyze.firmware_identity` loaded-ELF/target comparison: ELF SHA-256 and build id, per-load-region digests of bytes read back from the target, symbol spot checks and an explicit verdict | read memory |
 | `investigate_fault` | `command.execute` with the fixed `fault_info` command line | read memory |
 | `investigate_function` | local transferred-ELF technical sheet and authorized sources; dynamic mode additionally expands to `target_status` and `register_values` | observe; approved register access in dynamic mode |
 | `investigate_peripheral` | composite SVD, firmware evidence and optional knowledge search and individually prepared register reads | observe; read memory only when explicitly requested |
@@ -730,6 +731,29 @@ explicit `unavailable_reason` instead of hiding the other parts. The observed
 bytes are a live target read with the same approval and denied-range policy as
 `memory_read`; symbol and source metadata describe GDB's loaded symbol view,
 which is not evidence that the same firmware is running on the target.
+
+`firmware_identity_check` closes that gap on request: it compares the ELF
+executables loaded in GDB with the firmware actually observed on the target.
+The server-side check fingerprints each loaded ELF file (SHA-256, size, GNU
+build id, machine and entry point), reads every file-backed `PT_LOAD` region
+back from the target at its load (flash) address — directly through the GDB
+remote connection, never from GDB's file-backed memory view — and compares it
+byte by byte with the artifact, reporting per-region digests of the compared
+bytes, the first divergence address and bounded spot checks of globally unique
+function symbol addresses. The result is an explicit verdict: `confirmed`
+covers only the verified regions (every loadable region fully compared and
+matching), `partial` means all compared bytes match but some content remains
+unverified, `divergent` means observed bytes or symbol addresses contradict
+the artifacts, and `unverifiable` means nothing could be compared; every
+unverified part carries an explicit `unavailable_reason`. At most 4 MiB is
+read in total. The SHA-256 of a transferred artifact proves local ELF
+integrity, not the identity of the executing firmware: correlate the reported
+ELF digests with the transferred artifact digests from `project_details` or
+`elf_inspect`, and never extend a verdict beyond the compared regions, to RAM
+contents, or past later reprogramming. The tool takes no arguments, so the
+regions it reads are determined by the loaded artifacts; it requires auditor
+approval and is denied when `memory_read` is prohibited or denied address
+ranges are configured.
 
 The manual `capture-thumb ADDRESS BYTES` dashboard command performs a bounded
 read as an explicit auditor action, not through the agent policy or its
@@ -859,6 +883,7 @@ The default rules are:
 | `target_context`, `target_status`, `target_cores`, `target_core`, `svd_peripherals`, `toolkit_commands`, `toolkit_help`, `register_names`, configured knowledge and skill tools | `allow` | Explicit metadata allowlist, with the expected local `observe` classification. |
 | `memory_read` | `require_approval` | Any target memory read may have side effects, even with a declared RAM/ROM/flash region and read permission. |
 | `analyze_address` | `require_approval` | The correlated analysis reads up to 16 bytes of target memory at the address; a `memory_read` prohibition and denied address ranges apply to the observation window. |
+| `firmware_identity_check` | `require_approval` | The identity check reads back every file-backed loadable ELF region (up to 4 MiB in total); it is denied when `memory_read` is prohibited or denied address ranges are configured, because the compared regions come from the loaded artifacts rather than plan arguments. |
 | `investigate_fault` | `require_approval` | The fixed `fault_info` command reads fault registers and register-selected stacked memory; it is denied when `memory_read` or `register_values` is prohibited or denied address ranges are configured. |
 | `investigate_function` | `allow` in static mode; `require_approval` for dynamic registers | Local ELF/source evidence preserves underlying source prohibitions; dynamic register access preserves `register_values` prohibitions. |
 | `investigate_peripheral` | Depends on expanded operations | Static evidence is read-only; explicit dynamic register reads require exact SVD preparation and the normal memory-read policy. |

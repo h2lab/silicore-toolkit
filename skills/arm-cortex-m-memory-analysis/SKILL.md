@@ -67,6 +67,9 @@ Relevant commands include:
 - GDB memory examination commands.
 - ELF section and symbol inspection.
 - DAP and SVD inspection where relevant.
+- The `firmware_identity_check` dashboard agent tool, to confirm that the
+  analyzed ELF matches the target flash before correlating static placement
+  with runtime observations.
 
 Do not assume that a successful memory read proves write or execute
 permissions.

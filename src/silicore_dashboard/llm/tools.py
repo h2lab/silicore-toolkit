@@ -11,6 +11,7 @@ import re
 from typing import Literal
 
 from pyGdbToolkit.shared.address_analysis import MAX_ADDRESS_ANALYSIS_BYTES
+from pyGdbToolkit.shared.firmware_identity import MAX_FIRMWARE_COMPARE_BYTES
 from silicore_dashboard.workspace import (
     AGENT_DOWNLOAD_MAX_BYTES,
     WORKSPACE_DOWNLOAD_CHUNK_SIZE,
@@ -553,6 +554,21 @@ _TOOLS = (
                 maximum=2**64 - 1,
             ),
         ),
+    ),
+    _Tool(
+        "firmware_identity_check",
+        "Verify that the firmware present on the target matches the ELF executables loaded "
+        "in GDB. Reads every file-backed loadable ELF region back from the target at its "
+        "load (flash) address through the remote connection, compares it byte by byte with "
+        "the artifact, reports each ELF's SHA-256 fingerprint and GNU build id, per-region "
+        "comparison digests and bounded symbol address spot checks, and returns an explicit "
+        f"verdict: confirmed on the verified regions, partial, divergent or unverifiable, "
+        f"reading at most {MAX_FIRMWARE_COMPARE_BYTES} bytes in total. A transferred "
+        "artifact's SHA-256 proves local ELF integrity only; correlate the reported ELF "
+        "digests with project_details/elf_inspect digests. Unverified content stays "
+        "explicit; never extend a verdict beyond the compared regions.",
+        "analyze.firmware_identity",
+        (ActionEffect.READ_MEMORY,),
     ),
     _Tool(
         "investigate_fault",
