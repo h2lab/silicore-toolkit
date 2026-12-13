@@ -38,6 +38,7 @@ https://github.com/camelot-os/shield, https://github.com/camelot-os/barbican.
 - `arm-cortex-m`: Cortex-M architecture, exception model and instructions.
 - `arm-cortex-m-memory-analysis`: generic memory-map and MPU methodology.
 - `arm-cortex-m-reverse-engineering`: firmware investigation workflow.
+- `rtos-zephyr`: the Zephyr RTOS equivalent of this skill.
 
 This skill adds the Camelot-specific layer on top of them.
 

@@ -48,7 +48,10 @@ producer/consumer relationships and synchronization where possible.
 If silicore-toolkit provides RTOS inspection for the identified kernel,
 prefer that supported functionality. Check the installed version,
 supported RTOS/version and command help. Do not assume all RTOSes or
-kernel versions are supported.
+kernel versions are supported. Dedicated skills exist for supported
+kernels — `rtos-camelot` (Camelot-OS/Sentry) and `rtos-zephyr` (Zephyr
+on Cortex-M) — with symbol-level structure references; prefer them over
+generic reconstruction once the kernel is identified.
 
 If native inspection is unavailable, reconstruct structures from
 evidence and mark version/configuration assumptions explicitly.
