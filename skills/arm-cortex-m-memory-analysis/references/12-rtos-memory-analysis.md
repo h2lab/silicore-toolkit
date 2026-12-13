@@ -9,7 +9,9 @@ tasks.
 RTOS structural reverse engineering (identifying the kernel, TCB layout
 recovery) is covered by `arm-cortex-m-reverse-engineering`
 `11-rtos-reverse-engineering.md`. This reference assumes the RTOS is
-identified and focuses on memory assessment.
+identified and focuses on memory assessment. For kernels with a
+dedicated skill (`rtos-camelot`, `rtos-zephyr`), use that skill's memory
+and stack references for structure-level facts.
 
 ## Toolkit workflow
 
