@@ -467,6 +467,31 @@ metadata describe GDB's loaded symbol view, not evidence of what is running.
 This is target access; the endpoint does not implement dashboard approval.
 Invalid parameters are rejected by the RPC.
 
+### `analyze.firmware_identity`
+
+Verifies inside GDB that the firmware observed on the target matches the
+loaded ELF executables, and returns an explicit `verdict`: `confirmed` (every
+file-backed loadable region was fully read back and matches), `partial`
+(everything compared matches but some content could not be verified),
+`divergent` (observed bytes or symbol addresses contradict the artifacts) or
+`unverifiable` (nothing could be compared), with explicit `verdict_reasons`.
+The only parameter is an optional `timeout`; unexpected parameters are
+rejected. For each loaded ELF the result reports the file's SHA-256
+fingerprint and size, its GNU build id when present, machine and entry point,
+and each file-backed `PT_LOAD` region compared at its load (flash) address:
+`compared_bytes`, SHA-256 digests of the compared artifact and observed bytes,
+`match`, the `first_divergence` address, and an explicit `unavailable_reason`
+when verification was impossible. A bounded sample of globally unique function
+symbols is also checked against GDB's resolved addresses (bit 0 is tolerated
+as an interworking bit). Observed bytes are read directly through the selected
+GDB remote connection, never from GDB's file-backed memory view, and at most
+4 MiB is read in total; a missing remote connection makes every region
+explicitly unverifiable. The SHA-256 of a local or transferred ELF proves file
+integrity only — correlate the reported digests with the transferred artifact
+digests — and a confirmed verdict covers only the regions compared during the
+check. This is target access; the endpoint does not implement dashboard
+approval.
+
 ### `toolkit.commands`
 
 Lists the pyGdbToolkit commands loaded in GDB, each with its `name` and

@@ -382,6 +382,10 @@ class PyGdbServer:
         if method == "analyze.address":
             address = _analyze_address_argument(params)
             return await self.analyze_address(address, _timeout(params)), False
+        if method == "analyze.firmware_identity":
+            if set(params) - {"timeout"}:
+                raise ValueError("Unexpected parameters for analyze.firmware_identity")
+            return await self.firmware_identity(_timeout(params)), False
         if method == "toolkit.commands":
             return await self.toolkit_commands(), False
         if method == "toolkit.help":
@@ -645,6 +649,19 @@ class PyGdbServer:
         data = await self._python_json(marker, command, timeout)
         if not isinstance(data, dict):
             raise RuntimeError("GDB did not return structured address analysis data")
+        return data
+
+    async def firmware_identity(self, timeout: float) -> dict[str, Any]:
+        """Compare the loaded ELF artifacts with the target's observed load regions in GDB."""
+        marker = "PYGDBSERVER_FIRMWARE_IDENTITY_JSON:"
+        command = (
+            "python import json; "
+            "from pyGdbToolkit.firmware_identity import firmware_identity_check_request; "
+            f"print('{marker}' + json.dumps(firmware_identity_check_request()))"
+        )
+        data = await self._python_json(marker, command, timeout)
+        if not isinstance(data, dict):
+            raise RuntimeError("GDB did not return structured firmware identity data")
         return data
 
     async def toolkit_commands(self) -> dict[str, Any]:

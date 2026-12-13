@@ -57,6 +57,20 @@ Use `memmap` to reconstruct the physical map, then overlay `layout.json`
 regions: every task text/ram region must fall inside real flash/SRAM.
 Mismatches indicate a stale `layout.json` or wrong ELF set.
 
+## `firmware_identity_check` — loaded ELFs vs. target flash
+
+Task metadata, `layout.json` and local sources never prove that the firmware
+in flash is the analyzed build. Before trusting symbol-based reasoning (task
+decoding, fault attribution, scheduler traces), run the remote
+`firmware_identity_check` agent tool (RPC `analyze.firmware_identity`): it
+fingerprints every ELF loaded in GDB (kernel plus relinked applications),
+reads their loadable `PT_LOAD` regions back from target flash, spot-checks
+symbol addresses, and returns an explicit verdict — confirmed on the verified
+regions, partial, divergent, or unverifiable — with per-region reasons. A
+transferred artifact's SHA-256 only proves the file arrived intact; correlate
+it with the digests this check reports for the ELFs GDB actually loaded. On
+divergence, reload the matching project before any further Camelot analysis.
+
 ## `svd` — device-side correlation
 
 Task IRQ events carry raw IRQ numbers; `svd` (with the board's SVD loaded)

@@ -93,6 +93,13 @@ from silicore_dashboard.llm.tools import (
             (ActionEffect.READ_MEMORY,),
         ),
         (
+            "firmware_identity_check",
+            {},
+            "analyze.firmware_identity",
+            {},
+            (ActionEffect.READ_MEMORY,),
+        ),
+        (
             "investigate_fault",
             {},
             "command.execute",

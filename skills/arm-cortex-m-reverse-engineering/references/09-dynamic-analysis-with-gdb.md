@@ -57,6 +57,14 @@ Prefer toolkit-native GDB inspection and analysis features when present.
 Inspect installed command help and version first. Do not invent command
 names or assume optional features are installed.
 
+When the Silicore dashboard drives the session, establish firmware/ELF
+identity first with the `firmware_identity_check` agent tool: it compares
+the loaded ELF's loadable regions and symbol addresses against bytes read
+back from the target and yields an explicit confirmed / partial /
+divergent / unverifiable verdict. Static conclusions transfer to the live
+target only for the regions it confirmed; a local ELF hash alone does not
+establish what is running.
+
 ## Safety
 
 Resuming execution can activate actuators, transmit data, trigger DMA,

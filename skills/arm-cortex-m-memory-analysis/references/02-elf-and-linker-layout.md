@@ -32,6 +32,13 @@ are conventions. Analyze in this order:
    (debug, comment, no-load).
 4. Only then interpret section names.
 
+The ELF describes the build artifact, not the device. When a live target is
+connected through the Silicore dashboard, the `firmware_identity_check` agent
+tool reads these `PT_LOAD` segments back from the target at their LMA,
+compares digests and returns an explicit confirmed / partial / divergent /
+unverifiable verdict — use it before treating the ELF layout as evidence of
+target contents.
+
 ## Section classification
 
 | Category | Typical sections | Placement |

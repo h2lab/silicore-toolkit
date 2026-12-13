@@ -61,6 +61,16 @@ code referencing fixed addresses.
 - Partially 0xFF tails inside a page may just be padding; do not infer
   erase operations from them.
 
+## Firmware identity cross-check
+
+An ELF image, map file or local metadata never proves what is programmed in
+flash. With the Silicore dashboard connected, run the
+`firmware_identity_check` agent tool: it reads each loadable ELF region back
+from the target at its LMA, compares content digests and symbol addresses,
+and reports an explicit confirmed / partial / divergent / unverifiable
+verdict with per-region reasons. Record the verdict and the compared ranges
+as evidence; it covers only the regions actually read back.
+
 ## Protection and lock state
 
 Readout protection (RDP-style), write protection, secure/hide-protect

@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from pyGdbToolkit.shared.address_analysis import MAX_ADDRESS_ANALYSIS_BYTES
+from pyGdbToolkit.shared.firmware_identity import MAX_FIRMWARE_COMPARE_BYTES
 
 from .composites.core import expand_composite_plan
 from .composites.fault import cached_cpuid
@@ -246,7 +247,7 @@ class ProtectionPolicy:
         if (
             call.name == "svd_inspect"
             and "svd_peripherals" in self._denied_tools
-            or call.name in ("svd_read_register", "analyze_address")
+            or call.name in ("svd_read_register", "analyze_address", "firmware_identity_check")
             and "memory_read" in self._denied_tools
             or call.name == "diagnostic_registers"
             and "register_values" in self._denied_tools
@@ -318,6 +319,26 @@ class ProtectionPolicy:
                 (
                     "the fixed fault_info toolkit command reads fault status registers and "
                     "stacked exception memory on the halted target",
+                ),
+            )
+        if call.name == "firmware_identity_check":
+            if self._denied_memory:
+                return PolicyDecision(
+                    PolicyOutcome.DENY,
+                    (
+                        "firmware identity verification reads back every loadable ELF region, "
+                        "determined by the loaded artifacts rather than plan arguments, so "
+                        "configured address prohibitions cannot be enforced",
+                    ),
+                )
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    "reads back every file-backed loadable ELF region from the target "
+                    f"(up to {MAX_FIRMWARE_COMPARE_BYTES} bytes in total) to compare the "
+                    "observed firmware with the loaded ELF artifacts",
+                    "memory reads may clear status bits or consume FIFO data; declared "
+                    "flash regions are not evidence of side-effect-free access",
                 ),
             )
         if call.name in ("memory_read", "svd_read_register", "analyze_address"):

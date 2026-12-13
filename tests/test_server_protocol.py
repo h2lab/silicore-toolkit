@@ -1215,6 +1215,35 @@ def test_analyze_address_rpc_validates_before_dispatch(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+def test_firmware_identity_rpc_validates_before_dispatch(tmp_path: Path) -> None:
+    """The identity check takes no parameters and runs the fixed GDB-side function."""
+    server, _ = _server(tmp_path)
+
+    class FirmwareMiSession(FakeMiSession):
+        async def console(self, command: str, timeout: float = 30.0) -> MiResult:
+            self.calls.append(("console", command, timeout))
+            return MiResult(
+                "done",
+                "done",
+                ('PYGDBSERVER_FIRMWARE_IDENTITY_JSON:{"verdict":"confirmed"}',),
+            )
+
+    agent = FirmwareMiSession()
+    server.mi = agent  # type: ignore[assignment]
+
+    async def exercise() -> None:
+        result, _ = await server._dispatch("analyze.firmware_identity", {"timeout": 45})
+        assert result == {"verdict": "confirmed"}
+        assert agent.calls[0][2] == 45
+        assert "firmware_identity_check_request" in agent.calls[0][1]
+        for invalid in ({"address": 1}, {"timeout": 30, "extra": True}):
+            with pytest.raises(ValueError):
+                await server._dispatch("analyze.firmware_identity", invalid)
+        assert len(agent.calls) == 1
+
+    asyncio.run(exercise())
+
+
 def test_core_rpc_returns_structured_metadata(tmp_path: Path) -> None:
     """CLI and dedicated RPC select through the same GDB-side runtime."""
     core = {

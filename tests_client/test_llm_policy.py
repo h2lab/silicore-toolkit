@@ -108,6 +108,7 @@ def test_knowledge_queries_are_allowed_only_when_configured() -> None:
     [
         ("memory_read", {"address": 0x20000000, "length": 4}),
         ("analyze_address", {"address": 0x20000000}),
+        ("firmware_identity_check", {}),
         ("investigate_fault", {}),
         ("register_values", {}),
         ("target_select_core", {"core": 1}),
@@ -133,6 +134,12 @@ def test_target_access_and_opaque_commands_require_approval(
         assert action.effects == (ActionEffect.READ_MEMORY,)
         assert any(
             f"address analysis reads up to {MAX_ADDRESS_ANALYSIS_BYTES} bytes" in reason
+            for reason in action.decision.reasons
+        )
+    elif name == "firmware_identity_check":
+        assert action.effects == (ActionEffect.READ_MEMORY,)
+        assert any(
+            "loadable ELF region" in reason and "compare" in reason
             for reason in action.decision.reasons
         )
     elif name == "investigate_fault":
@@ -164,6 +171,7 @@ def test_every_current_catalogue_tool_has_an_explicit_policy_expectation() -> No
     approval = {
         "memory_read",
         "analyze_address",
+        "firmware_identity_check",
         "investigate_fault",
         "register_values",
         "target_select_core",
@@ -319,6 +327,23 @@ def test_fault_investigation_cannot_bypass_configured_prohibitions(restriction: 
         else ProtectionPolicy(denied_tools=(restriction,))
     )
     decision = policy.evaluate(_plan(ToolCall("fault", "investigate_fault", {})), _context())
+    assert decision.outcome is PolicyOutcome.DENY
+    assert any(
+        "prohibited by local configuration" in reason or "cannot be enforced" in reason
+        for reason in decision.reasons
+    )
+
+
+@pytest.mark.parametrize("restriction", ["memory_read", "range"])
+def test_firmware_identity_check_cannot_bypass_configured_prohibitions(restriction: str) -> None:
+    """The verified regions come from the loaded ELF artifacts, not boundable plan arguments."""
+    policy = (
+        ProtectionPolicy(denied_memory=(_prohibited(),))
+        if restriction == "range"
+        else ProtectionPolicy(denied_tools=(restriction,))
+    )
+    call = ToolCall("identity", "firmware_identity_check", {})
+    decision = policy.evaluate(_plan(call), _context())
     assert decision.outcome is PolicyOutcome.DENY
     assert any(
         "prohibited by local configuration" in reason or "cannot be enforced" in reason

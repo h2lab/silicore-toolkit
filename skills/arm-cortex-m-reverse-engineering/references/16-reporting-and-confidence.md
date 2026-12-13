@@ -39,6 +39,9 @@ questions.
 ### 2. Inputs and environment
 
 Identify files, hashes, target, tools, versions and debug conditions.
+A file hash proves artifact integrity, not that the target runs it; when
+a target was connected, include the `firmware_identity_check` verdict and
+the regions it actually compared.
 
 ### 3. Memory map
 

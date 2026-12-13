@@ -96,6 +96,10 @@ Prefer toolkit commands over manual probing:
 - `fault_info`: decode faults; combine with the task mapping to attribute
   a fault to a task.
 - `memmap`, `svd`, `secscan`, `lscpu`, `dap`: generic target inspection.
+- `firmware_identity_check` (remote dashboard agent tool): verify that the
+  loaded kernel/application ELFs match the target flash before relying on
+  symbol-based analysis; the verdict is explicit (confirmed on the verified
+  regions, partial, divergent, or unverifiable).
 
 Reference files explain which symbols and structures these commands rely on,
 and what to inspect manually when a command is unavailable.

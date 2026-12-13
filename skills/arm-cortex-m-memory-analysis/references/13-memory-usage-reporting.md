@@ -57,7 +57,8 @@ analysis reproducible.
 Per the skill's output expectations, a memory analysis report contains:
 
 1. **Target identification** — core, part, signature (`lscpu`),
-   firmware identity/hash, tool versions.
+   firmware identity/hash (with a connected target, the
+   `firmware_identity_check` verdict and compared ranges), tool versions.
 2. **Memory map** — region table with kind, backing, evidence class,
    confidence, boundary status, aliases
    (`01-memory-map.md` format).
