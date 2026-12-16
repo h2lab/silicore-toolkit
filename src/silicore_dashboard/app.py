@@ -19,6 +19,15 @@ from textual.containers import Horizontal, Vertical
 from textual.events import Key, Resize
 from textual.widgets import Button, Footer, Header, Input, RichLog, Select, Static, Tree
 
+from silicore_analysis import (
+    AnalysisImportError,
+    CorrelationError,
+    SvdLoadError,
+    correlate_mmio,
+    import_provider_result,
+    load_svd_device,
+)
+
 from .audit import AuditContextManager
 from .audit_report import make_report, write_report
 from .analysis import (
@@ -704,7 +713,8 @@ class SilicoreDashboardApp(App[None]):
         local_firmware = (
             len(words) > 1
             and words[0].lower() == "firmware"
-            and words[1].lower() in {"help", "import", "list", "analyze", "functions", "decompile"}
+            and words[1].lower()
+            in {"help", "import", "list", "analyze", "functions", "decompile", "correlate"}
         )
         local = local or local_firmware
         if not self._connected and not local:
@@ -946,6 +956,7 @@ class SilicoreDashboardApp(App[None]):
                 "firmware analyze IMAGE_ID (requires --enable-ghidra)",
                 "firmware functions IMAGE_ID [FILTER]",
                 "firmware decompile IMAGE_ID ADDRESS",
+                "firmware correlate IMAGE_ID RESULT_FILE SVD_FILE",
             ):
                 self._append_output(line)
             self._append_output(
@@ -1066,22 +1077,120 @@ class SilicoreDashboardApp(App[None]):
                 "unreadable": len(region["unreadable"]),
             }
 
-        if action in {"analyze", "functions", "decompile"}:
+        if action in {"analyze", "functions", "decompile", "correlate"}:
             if action == "functions" and len(arguments) not in (2, 3):
                 raise ValueError("Usage: firmware functions IMAGE_ID [FILTER]")
             if action == "decompile" and len(arguments) != 3:
                 raise ValueError("Usage: firmware decompile IMAGE_ID ADDRESS")
             if action == "analyze" and len(arguments) != 2:
                 raise ValueError("Usage: firmware analyze IMAGE_ID")
-            provider = self._analysis_provider
-            if provider is None:
-                raise AnalysisError("Ghidra is disabled; relaunch with --enable-ghidra")
+            if action == "correlate" and len(arguments) != 4:
+                raise ValueError("Usage: firmware correlate IMAGE_ID RESULT_FILE SVD_FILE")
             images = await asyncio.to_thread(self._firmware_workspace.list_images)
             selected_image = next(
                 (candidate for candidate in images if candidate.image_id == arguments[1]), None
             )
             if selected_image is None:
                 raise ValueError(f"firmware image not found: {arguments[1]}")
+            if action == "correlate":
+                analysis_directory = selected_image.directory / "analysis"
+                try:
+                    image_root = selected_image.directory.resolve(strict=True)
+                    analysis_root = analysis_directory.resolve(strict=True)
+                    analysis_root.relative_to(image_root)
+                except FileNotFoundError as error:
+                    raise AnalysisError(
+                        f"analysis results are missing for {selected_image.image_id}; "
+                        "run `firmware analyze IMAGE_ID` first"
+                    ) from error
+                except ValueError as error:
+                    raise AnalysisError(
+                        "the image's analysis directory must remain inside its image directory"
+                    ) from error
+                except RuntimeError as error:
+                    raise AnalysisError(
+                        f"cannot resolve image analysis directory: {error}"
+                    ) from error
+                result_path = Path(arguments[2]).expanduser()
+                if not result_path.is_absolute():
+                    result_path = analysis_root / result_path
+                try:
+                    result_path = result_path.resolve()
+                    result_path.relative_to(analysis_root)
+                except ValueError as error:
+                    raise AnalysisError(
+                        "RESULT_FILE must name a file inside the image's analysis directory"
+                    ) from error
+                except RuntimeError as error:
+                    raise AnalysisError(f"cannot resolve analysis result path: {error}") from error
+                if not result_path.is_file():
+                    raise AnalysisError(f"analysis result file does not exist: {result_path}")
+                try:
+                    result_text = await asyncio.to_thread(result_path.read_text, encoding="utf-8")
+                    result_data = await asyncio.to_thread(json.loads, result_text)
+                except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                    raise AnalysisError(
+                        f"cannot read analysis result {result_path}: {error}"
+                    ) from error
+                try:
+                    analysis = await asyncio.to_thread(import_provider_result, result_data)
+                except AnalysisImportError as error:
+                    raise AnalysisError(f"invalid provider analysis result: {error}") from error
+                if analysis.image_id != selected_image.image_id:
+                    raise AnalysisError("analysis result belongs to a different firmware image")
+                svd_path = Path(arguments[3]).expanduser()
+                try:
+                    device = await asyncio.to_thread(load_svd_device, svd_path)
+                except SvdLoadError as error:
+                    raise AnalysisError(f"cannot load SVD file {svd_path}: {error}") from error
+                try:
+                    profile = await asyncio.to_thread(correlate_mmio, analysis, device)
+                except CorrelationError as error:
+                    raise AnalysisError(f"cannot correlate firmware analysis: {error}") from error
+
+                mapping_count = 0
+                function_count = 0
+                for profile_function in profile.functions:
+                    if not profile_function.accesses:
+                        continue
+                    function_count += 1
+                    self._append_output(
+                        f"{profile_function.function_start:#x}  {profile_function.function_name}"
+                    )
+                    for access in profile_function.accesses:
+                        mapping_count += 1
+                        self._append_output(
+                            f"  {access.operation} {access.address:#x} -> "
+                            f"{access.peripheral_name}.{access.register_name} "
+                            f"({access.confidence}; instruction "
+                            f"{access.instruction_address:#x})"
+                        )
+                        if access.field_candidates:
+                            field_names = ", ".join(field.name for field in access.field_candidates)
+                            self._append_output(f"    SVD fields: {field_names}")
+                for reference in profile.unmatched_references:
+                    self._append_output(
+                        f"Unmatched {reference.address:#x} in "
+                        f"{reference.function_name} ({reference.reference_kind}): "
+                        f"{reference.reason}"
+                    )
+                self._append_output(
+                    f"Created {mapping_count} register mapping(s) across {function_count} "
+                    f"function(s); {len(profile.unmatched_references)} reference(s) unmatched. "
+                    "Static evidence only; not proof of runtime access."
+                )
+                return {
+                    "image_id": profile.image_id,
+                    "provider": profile.provider,
+                    "svd_device": profile.svd_device,
+                    "functions_with_access": function_count,
+                    "register_mappings": mapping_count,
+                    "unmatched_references": len(profile.unmatched_references),
+                }
+
+            provider = self._analysis_provider
+            if provider is None:
+                raise AnalysisError("Ghidra is disabled; relaunch with --enable-ghidra")
             if action == "analyze":
                 result = await asyncio.to_thread(provider.analyze, selected_image)
                 analysis_functions = result.get("functions")
@@ -1145,7 +1254,8 @@ class SilicoreDashboardApp(App[None]):
         raise ValueError(
             "Usage: firmware list | import FILE [--address ADDRESS] | "
             "candidates | dump REGION_INDEX | analyze IMAGE_ID | "
-            "functions IMAGE_ID [FILTER] | decompile IMAGE_ID ADDRESS"
+            "functions IMAGE_ID [FILTER] | decompile IMAGE_ID ADDRESS | "
+            "correlate IMAGE_ID RESULT_FILE SVD_FILE"
         )
 
     async def _execute_audit_command(self, command: str) -> bool:

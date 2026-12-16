@@ -488,6 +488,110 @@ def test_dashboard_routes_function_listing_and_decompilation(
     assert "void Reset_Handler(void) {}" in output
 
 
+def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
+    tmp_path: Path,
+) -> None:
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    analysis_directory = image.directory / "analysis"
+    analysis_directory.mkdir()
+    result = {
+        "schema_version": 1,
+        "provider": "fixture",
+        "input": {"image_id": image.image_id, "sha256": "a" * 64},
+        "program": {
+            "name": "firmware",
+            "format": "ELF",
+            "language_id": _LANGUAGE_ID,
+            "compiler_spec_id": "default",
+            "endianness": "little",
+            "image_base": 0x08001000,
+        },
+        "functions": [
+            {
+                "start": 0x08001000,
+                "end": 0x08001004,
+                "name": "read_gpio",
+                "instructions": [
+                    {
+                        "address": 0x08001000,
+                        "bytes": "6800",
+                        "mnemonic": "ldr",
+                        "operands": ["r0", "[r1]"],
+                    }
+                ],
+                "memory_references": [
+                    {
+                        "source": 0x08001000,
+                        "target": 0x40000014,
+                        "kind": "READ",
+                    }
+                ],
+                "calls": [],
+                "basic_blocks": [{"start": 0x08001000, "end": 0x08001004, "successors": []}],
+            }
+        ],
+    }
+    (analysis_directory / "fixture-v1.json").write_text(json.dumps(result), encoding="utf-8")
+    svd_path = tmp_path / "device.svd"
+    svd_path.write_text(
+        """<device>
+  <name>ExampleDevice</name>
+  <addressUnitBits>8</addressUnitBits>
+  <peripherals>
+    <peripheral>
+      <name>GPIOA</name>
+      <baseAddress>0x40000000</baseAddress>
+      <registers>
+        <register>
+          <name>ODR</name>
+          <addressOffset>0x14</addressOffset>
+          <size>32</size>
+          <fields>
+            <field>
+              <name>ODR0</name>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
+""",
+        encoding="utf-8",
+    )
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        firmware_workspace=workspace.root,
+    )
+    app._append_output = Mock()
+
+    asyncio.run(
+        app.execute_command(f"firmware correlate {image.image_id} fixture-v1.json {svd_path}")
+    )
+
+    output = [call.args[0] for call in app._append_output.call_args_list]
+    assert any("GPIOA.ODR" in line and "0x40000014" in line for line in output), output
+    assert any("SVD fields: ODR0" in line for line in output)
+    assert any("1 register mapping(s) across 1 function(s)" in line for line in output)
+
+    outside_result = tmp_path / "outside.json"
+    outside_result.write_text(json.dumps(result), encoding="utf-8")
+    app._append_output.reset_mock()
+    asyncio.run(
+        app.execute_command(
+            f"firmware correlate {image.image_id} {outside_result} {svd_path}"
+        )
+    )
+    assert any(
+        call.kwargs.get("error") is True
+        and "RESULT_FILE must name a file inside" in call.args[0]
+        for call in app._append_output.call_args_list
+    )
+
+
 def test_firmware_analyze_command_runs_offline_and_persists_provider_result(
     tmp_path: Path,
 ) -> None:

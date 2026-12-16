@@ -131,6 +131,26 @@ schema versions instead of guessing at fields.
 The export describes static analysis of the selected image only. It must not
 be presented as evidence of live target contents or actual hardware accesses.
 
+## Provider-independent analysis engine
+
+The `silicore_analysis` package imports the version-1 provider result into
+immutable models without importing Ghidra, the dashboard or an LLM. Its SVD
+correlator consumes the existing `SvdDevice.to_dict()` representation and
+builds per-function profiles from provider-resolved memory references. Its
+local CMSIS-SVD loader produces the same register metadata shape without
+depending on target-side toolkit modules.
+
+Each match retains the source instruction, referenced address, operation
+when the provider identifies one, peripheral/register names, candidate SVD
+fields, mapping confidence and evidence. Exact register-base matches are
+distinguished from in-register offsets and overlapping SVD declarations.
+Unmatched references are preserved with a reason instead of being discarded.
+Field candidates describe the matched register; they do not claim that a
+specific field was read or written. References are static provider evidence,
+not proof that an access executes on a live target. Indirect addresses are
+correlated when the provider supplies their resolved target; the engine does
+not yet perform architecture-specific data-flow reconstruction.
+
 ## Dashboard acquisition and import
 
 The local dashboard commands are:
@@ -143,6 +163,7 @@ firmware dump REGION_INDEX
 firmware analyze IMAGE_ID
 firmware functions IMAGE_ID [FILTER]
 firmware decompile IMAGE_ID ADDRESS
+firmware correlate IMAGE_ID RESULT_FILE SVD_FILE
 ```
 
 `firmware list` and `firmware import` work without a target connection. ELF
@@ -191,3 +212,12 @@ Ghidra's decompilation for a function entry address. These commands do not
 open a separate Ghidra window. The static export contains functions,
 instructions, references, calls and control-flow blocks; it does not claim to
 describe live hardware state.
+
+Use `firmware correlate IMAGE_ID RESULT_FILE SVD_FILE` to correlate a saved
+provider result with a local CMSIS-SVD file. `RESULT_FILE` is relative to the
+image's `analysis/` directory (for example, `ghidra-v1.json`); the SVD path may
+be absolute or relative to the dashboard's current directory. Correlation is
+provider-independent and does not require Ghidra to be enabled. It only uses
+memory-reference targets already present in the provider result; unmatched
+references remain reported, and a match is static evidence rather than proof
+of a runtime hardware access.
