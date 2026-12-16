@@ -458,6 +458,15 @@ description has been loaded, `loaded` is false and `peripherals` is empty.
 {"jsonrpc":"2.0","id":11,"method":"svd.peripherals"}
 ```
 
+### `svd.correlation_snapshot`
+
+Returns versioned register and field metadata for the SVD currently loaded in
+GDB, without reading target memory. The response includes a SHA-256 digest of
+the canonical device metadata. The metadata is limited to 4 MiB; a missing
+SVD or an oversized snapshot is an explicit error. The optional `timeout` is
+limited to 300 seconds. This endpoint does not itself enforce dashboard
+approval or metadata prohibitions.
+
 ### `svd.inspect` and `svd.read_register`
 
 `svd.inspect` returns bounded metadata for one loaded peripheral, including

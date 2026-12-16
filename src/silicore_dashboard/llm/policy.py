@@ -351,6 +351,30 @@ class ProtectionPolicy:
                 PolicyOutcome.ALLOW,
                 ("local firmware image identifiers and metadata are disclosed to the provider",),
             )
+        if call.name == "firmware_hardware_evidence":
+            view = call.tool_call().arguments["view"]
+            if (
+                view not in ("references", "indirect_references", "indirect_failures")
+                and "svd_peripherals" in self._denied_tools
+            ):
+                return PolicyDecision(
+                    PolicyOutcome.DENY, ("underlying SVD metadata is prohibited",)
+                )
+            reasons: tuple[str, ...] = (
+                "discloses firmware-derived static reference and SVD correlation evidence "
+                "to the model provider; no target memory is read",
+                "SVD mappings are candidates, not proof of runtime access or of a match "
+                "between the SVD and the analyzed device",
+            )
+            if isinstance(view, str) and view.startswith("indirect_"):
+                reasons += (
+                    "indirect evidence may disclose values read from the firmware snapshot "
+                    "and inferred call arguments",
+                )
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                reasons,
+            )
         if call.name == "firmware_analyze":
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,
@@ -358,6 +382,16 @@ class ProtectionPolicy:
                     "analyzes the selected local image and persistently modifies its native "
                     "analysis project and result; no target memory is read",
                     "a timed-out or cancelled analysis may continue modifying the native project",
+                ),
+            )
+        if call.name == "firmware_resolve_indirect":
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    "analyzes local firmware and saves reconstructed reference evidence; "
+                    "the result can contain snapshot values and call arguments, "
+                    "but no target memory is read",
+                    "a timed-out or cancelled data-flow scan may continue running",
                 ),
             )
         if call.name in ("firmware_functions", "firmware_decompile"):

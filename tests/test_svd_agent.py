@@ -8,9 +8,10 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+import pyGdbToolkit.svd_agent as svd_agent
 from pyGdbToolkit.svd import SvdDevice, SvdEnumeratedValue, SvdField, SvdPeripheral, SvdRegister
 from pyGdbToolkit.svd import _parse_field
-from pyGdbToolkit.svd_agent import inspect_peripheral, read_register
+from pyGdbToolkit.svd_agent import correlation_snapshot, inspect_peripheral, read_register
 
 
 def _device() -> SvdDevice:
@@ -18,6 +19,36 @@ def _device() -> SvdDevice:
     register = SvdRegister("CR", None, "Control", 4, 32, "read-write", None, None, (field,))
     peripheral = SvdPeripheral("GPIOA", "Port", None, 0x48000000, registers=(register,))
     return SvdDevice("Test", None, "", None, 8, 32, 32, 0, 0, (peripheral,))
+
+
+def test_correlation_snapshot_is_stable_and_includes_register_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = _device()
+    result = correlation_snapshot(device)
+    assert result["schema_version"] == 1
+    metadata = result["device"]
+    assert isinstance(metadata, dict)
+    register = metadata["peripherals"]["GPIOA"]["registers"][0]
+    assert register["size"] == 32
+    assert register["fields"][0]["name"] == "MODE"
+    assert result["sha256"] == correlation_snapshot(device)["sha256"]
+    assert result["sha256"] != correlation_snapshot(replace(device, name="Other"))["sha256"]
+    with pytest.raises(ValueError, match="no SVD"):
+        correlation_snapshot(None)
+    duplicate = replace(device, peripherals=(device.peripherals[0], device.peripherals[0]))
+    with pytest.raises(ValueError, match="duplicate"):
+        correlation_snapshot(duplicate)
+    monkeypatch.setattr(svd_agent, "MAX_CORRELATION_SNAPSHOT_BYTES", 1)
+    with pytest.raises(ValueError, match="exceeds"):
+        correlation_snapshot(device)
+
+
+def test_correlation_snapshot_request_reports_missing_svd(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pyGdbToolkit.cmd_svd import SESSION
+
+    monkeypatch.setattr(SESSION, "device", None)
+    assert svd_agent.correlation_snapshot_request() == {"error": "no SVD device is loaded"}
 
 
 class _Memory:

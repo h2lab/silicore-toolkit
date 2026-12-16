@@ -5,14 +5,18 @@
 
 from .provider import (
     AnalysisError,
+    AnalysisIndirectProvider,
     AnalysisInteractionProvider,
     AnalysisProvider,
     save_analysis_result,
+    verify_analysis_input,
 )
 
 __all__ = [
     "AnalysisError",
+    "AnalysisIndirectProvider",
     "AnalysisInteractionProvider",
     "AnalysisProvider",
     "save_analysis_result",
+    "verify_analysis_input",
 ]

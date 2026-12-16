@@ -1072,6 +1072,39 @@ def test_svd_peripherals_returns_structured_device_metadata(tmp_path: Path) -> N
     assert result["peripherals"][0]["name"] == "GPIOA"
 
 
+def test_svd_correlation_snapshot_rpc_uses_fixed_gdb_operation(tmp_path: Path) -> None:
+    server, _ = _server(tmp_path)
+
+    class SnapshotMiSession(FakeMiSession):
+        response: dict[str, Any] = {
+            "schema_version": 1,
+            "device": {"name": "Test"},
+            "sha256": "a" * 64,
+        }
+
+        async def console(self, command: str, timeout: float = 30.0) -> MiResult:
+            self.calls.append(("console", command, timeout))
+            return MiResult(
+                "done", "done", ("PYGDBSERVER_SVD_CORRELATION_JSON:" + json.dumps(self.response),)
+            )
+
+    mi = SnapshotMiSession()
+    server.mi = mi  # type: ignore[assignment]
+
+    async def exercise() -> None:
+        result, _ = await server._dispatch("svd.correlation_snapshot", {"timeout": 12})
+        assert result["device"]["name"] == "Test"
+        assert "correlation_snapshot_request()" in mi.calls[0][1]
+        assert mi.calls[0][2] == 12
+        with pytest.raises(ValueError, match="Unexpected parameters"):
+            await server._dispatch("svd.correlation_snapshot", {"unexpected": True})
+        mi.response = {"error": "no SVD device is loaded"}
+        with pytest.raises(RuntimeError, match="no SVD device"):
+            await server._dispatch("svd.correlation_snapshot", {})
+
+    asyncio.run(exercise())
+
+
 def test_svd_agent_rpc_validates_arguments_and_escapes_gdb_input(tmp_path: Path) -> None:
     """Only validated data is embedded in the fixed GDB-side agent functions."""
     server, _ = _server(tmp_path)

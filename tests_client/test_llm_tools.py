@@ -196,6 +196,19 @@ def test_firmware_tools_are_optional_and_validate_exact_ranges() -> None:
             catalogue.prepare(ToolCall("d", "firmware_dump_region", invalid))
 
 
+def test_firmware_evidence_rejects_unsafe_provider_and_unbound_pages() -> None:
+    catalogue = ToolCatalogue(include_firmware=True)
+    args = {"image_id": "image-1", "provider": "fixture"}
+    for invalid in (
+        {**args, "provider": "../outside"},
+        {**args, "offset": 1},
+        {**args, "offset": 1, "snapshot": "not-a-token"},
+        {**args, "view": "fabricated"},
+    ):
+        with pytest.raises(ToolValidationError):
+            catalogue.prepare(ToolCall("e", "firmware_hardware_evidence", invalid))
+
+
 def test_firmware_analysis_tools_require_an_enabled_provider() -> None:
     absent = ToolCatalogue(include_firmware=True)
     assert "firmware_list" in {item.name for item in absent.definitions(black_box=True)}

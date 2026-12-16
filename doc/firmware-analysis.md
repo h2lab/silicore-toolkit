@@ -128,6 +128,28 @@ target address and reference kind. Decompilation is not part of the initial
 export and may be requested separately. Consumers must reject unsupported
 schema versions instead of guessing at fields.
 
+For version 1, every provider must set `input.sha256` as follows:
+
+- ELF: the SHA-256 of the entire ELF artifact.
+- BIN or target dump: SHA-256 of the bytes
+  `silicore-firmware-segments-v1\0`, followed by each readable segment in
+  ascending start-address order. Each segment contributes its start address
+  and size as unsigned 64-bit big-endian integers, followed by the 32 raw
+  bytes of its content SHA-256. Segments must not overlap.
+
+The dashboard revalidates the current manifest and artifact/segment bytes and
+compares this digest and image ID before publishing a provider result or using
+a saved result for correlation, suggestions or agent hardware evidence. For
+binary inputs, `program.image_base` must also equal the first segment's load
+address. Results with a different digest convention or an incorrect binary
+base are rejected and must be regenerated with a conforming provider. A
+mismatch prevents publication or evidence disclosure; an
+in-progress analysis may nevertheless already have changed its native
+provider project. These checks are not signatures and cannot prove that a
+provider actually analyzed the declared input or that the image matches a
+live target. They validate the image at the time it is read, not against
+subsequent external modifications.
+
 The export describes static analysis of the selected image only. It must not
 be presented as evidence of live target contents or actual hardware accesses.
 
@@ -152,7 +174,7 @@ Field candidates describe the matched register; they do not claim that a
 specific field was read or written. References are static provider evidence,
 not proof that an access executes on a live target. Indirect addresses are
 correlated when the provider supplies their resolved target; the engine does
-not yet perform architecture-specific data-flow reconstruction.
+not perform architecture-specific data-flow reconstruction.
 
 ## Dashboard acquisition and import
 
@@ -237,6 +259,38 @@ connected target. Its versioned Silicore result is written to
 under `analysis/ghidra/` so subsequent reverse-engineering commands can reuse
 the analysis. Fragmented dumps are loaded as separate memory blocks, preserving
 unreadable gaps rather than filling them. Analysis has a 15-minute timeout.
+For a little-endian Cortex-M target dump whose readable Flash begins at the
+declared region start, a plausible vector table supplies the reset-handler
+entry point before analysis. The initial stack pointer must be aligned, and
+the Thumb reset address must lie within a captured segment. This is a static
+candidate, not proof that the table is active; a partial dump, relocated table,
+bootloader or unsupported metadata may prevent discovery. Reanalyzing an
+existing project adds a missing reset entry and runs Ghidra analysis again.
+Ghidra rejects project paths containing hidden directory components. For such
+workspaces the dashboard uses a temporary local symlink to open the project,
+which remains stored in the workspace; the temporary directory must itself
+have a Ghidra-compatible path and the host must permit directory symlinks.
+Existing projects whose first binary segment was loaded at the wrong address
+are rejected: back up and remove that native project before reanalyzing, or
+import the firmware as a new image. A previously exported result with an
+incorrect binary base is also rejected. For BIN images and dumps, analysis,
+function listing and decompilation compare each image segment with its
+corresponding Ghidra memory block. A project with different bytes is rejected,
+even if its load addresses are correct; back up and remove the native project
+or import the image again. This does not check additional Ghidra memory blocks
+or analysis metadata, does not yet apply to ELF projects and does not
+establish that the image matches a live target.
+
+An optional local integration check exercises the real Ghidra loader, project
+reopening and worker-thread shutdown without a target, source code or ELF.
+Install the `ghidra` extra in the test environment and set a compatible JDK,
+then run:
+
+```console
+SILICORE_TEST_GHIDRA_HOME=/path/to/ghidra \
+JAVA_HOME_OVERRIDE=/path/to/jdk \
+python -m pytest -q tests_client/test_analysis.py -k real_ghidra
+```
 
 Use `firmware functions IMAGE_ID [FILTER]` to browse analyzed functions from
 the dashboard; results are capped at 100 and can be narrowed by a case-
@@ -261,7 +315,64 @@ Cancelling or timing out the agent operation cannot stop a running worker:
 it may continue modifying the native Ghidra project. A timeout before analysis
 completes does not publish the JSON result. Check the workspace before retrying;
 cancellation during result persistence can still complete that write.
-SVD correlation is not yet available as an agent tool.
+
+With Ghidra enabled, `firmware_resolve_indirect` performs a separate, approved
+P-code scan of an already analyzed BIN image or target dump. It persists
+`analysis/ghidra-indirect-v1.json` without changing the existing v1 result
+contract. The sidecar is bound to the firmware digest and the exact saved
+analysis result; if either changes, rerun the analysis and scan. Other
+providers may implement the same optional operation. ELF inputs are not yet
+supported by this scan.
+
+The scanner resolves a limited set of P-code constant operations, snapshot
+loads and direct-call arguments and return values. It examines local accesses
+and one caller-to-callee context; unresolved parameters, ambiguous merges,
+indirect calls and unsupported operations are not guessed. Reads used in
+reconstruction come only from verified image segments, never the live target.
+The Ghidra project must not contain initialized memory blocks outside those
+segments; its segment bytes and initialized blocks are checked again after
+the scan. Each candidate records the access instruction, operation, caller,
+known argument slots, snapshot reads and resolved return calls. Snapshot
+values can differ from runtime memory, and Ghidra's analysis metadata and
+control-flow recovery are not independently proven.
+
+The scan is bounded to 4,096 function lookups, 50,000 P-code operations per
+function, 2 million operation/evaluation steps, 32 expression levels, 10,000 candidates and
+10 minutes, with a 15-second per-function decompiler timeout. The result
+reports scanned functions, unresolved expressions, discarded out-of-body
+operations, decompilation failures and any truncation reason. A time-out or
+cancellation cannot stop an already running worker. These bounds and failures
+mean that an absent peripheral is not evidence that the firmware does not
+use it.
+
+The agent's `firmware_hardware_evidence` tool can inspect a saved provider
+result even when Ghidra is disabled. The `peripherals`, `matches` and
+`unmatched` views correlate it with the SVD currently loaded in the GDB
+session, without reading target memory. The SVD is retrieved from the server,
+not from a dashboard-local interpretation of its filesystem path. If no SVD is
+loaded, these views report an error; `references` remains available to inspect
+raw provider-resolved addresses, which can be investigated with skills and
+retrieved documentation. Each evidence request requires approval for disclosure
+to the model provider.
+
+Results are paginated: pass `next_offset` and `snapshot` to continue the same
+view. A changed analysis result or SVD invalidates the snapshot. Pages preserve
+register matches, operation, instruction addresses, confidence, evidence and
+candidate fields, as well as unmatched references in their own view. These are
+static observations, not proof of execution or field-level access; the loaded
+SVD must be checked against the analyzed device. The result includes the
+verified input digest and a digest of the saved analysis result. An image
+change that alters the analysis input invalidates saved evidence, including
+subsequent pages.
+
+After an indirect scan, use `indirect_matches` to correlate reconstructed
+candidates with the loaded SVD. `indirect_references` and
+`indirect_failures` do not require an SVD. These views use the same approval,
+pagination and snapshot-token rules as other evidence; changing the sidecar,
+base analysis or SVD invalidates the relevant token. Mapping confidence
+describes the address-to-register mapping, not confidence that an access
+occurs at runtime. A single instruction may produce multiple records for
+different call contexts or overlapping SVD register declarations.
 
 The dashboard's capture selector and **Send dump to agent** button are separate
 from this firmware workspace: they handle small, temporary `capture-thumb`

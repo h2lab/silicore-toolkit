@@ -10,7 +10,9 @@ import re
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
-from ..firmware import FirmwareImage
+from silicore_analysis import AnalysisImportError, FirmwareAnalysis, import_provider_result
+
+from ..firmware import FirmwareError, FirmwareImage, firmware_input_identity
 from ..llm.contracts import JsonObject
 
 _PROVIDER_ID = re.compile(r"[a-z][a-z0-9-]*")
@@ -36,7 +38,8 @@ class AnalysisProvider(Protocol):
         Returns
         -------
         JsonObject
-            Provider result conforming to the versioned analysis contract.
+            Provider result conforming to the versioned analysis contract,
+            including the canonical digest of the image input.
 
         Raises
         ------
@@ -61,6 +64,53 @@ class AnalysisInteractionProvider(Protocol):
         ...
 
 
+@runtime_checkable
+class AnalysisIndirectProvider(Protocol):
+    """Optional bounded reconstruction of indirect firmware references."""
+
+    def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
+        """Return static reconstructed references and explicit scan limitations."""
+        ...
+
+
+def verify_analysis_input(
+    image: FirmwareImage, analysis: FirmwareAnalysis, provider_id: str | None = None
+) -> None:
+    """Verify that a provider result belongs to the current validated image.
+
+    Parameters
+    ----------
+    image : FirmwareImage
+        Image whose current input is checked.
+    analysis : FirmwareAnalysis
+        Normalized provider result.
+    provider_id : str or None
+        Expected provider identifier, when selected by the caller.
+
+    Raises
+    ------
+    AnalysisError
+        If the input identity or digest differs, or the image is invalid.
+    OSError
+        If the image cannot be read.
+    """
+    if analysis.image_id != image.image_id or (
+        provider_id is not None and analysis.provider != provider_id
+    ):
+        raise AnalysisError("analysis result does not match the selected image and provider")
+    try:
+        digest, load_address = firmware_input_identity(image)
+    except FirmwareError as error:
+        raise AnalysisError(f"cannot verify firmware analysis input: {error}") from error
+    if analysis.sha256 != digest:
+        raise AnalysisError("analysis input digest does not match the current firmware image")
+    if load_address is not None and analysis.program.image_base != load_address:
+        raise AnalysisError(
+            "analysis image base does not match the firmware load address; "
+            "regenerate the analysis"
+        )
+
+
 def save_analysis_result(image: FirmwareImage, provider_id: str, result: JsonObject) -> Path:
     """Atomically persist a provider result alongside its firmware image.
 
@@ -81,12 +131,17 @@ def save_analysis_result(image: FirmwareImage, provider_id: str, result: JsonObj
     Raises
     ------
     AnalysisError
-        If the provider identifier is invalid.
+        If the provider identifier or result is invalid, or the image has changed.
     OSError
         If the result cannot be written or atomically replaced.
     """
     if _PROVIDER_ID.fullmatch(provider_id) is None:
         raise AnalysisError(f"invalid analysis provider identifier: {provider_id!r}")
+    try:
+        analysis = import_provider_result(result)
+    except AnalysisImportError as error:
+        raise AnalysisError(f"invalid provider analysis result: {error}") from error
+    verify_analysis_input(image, analysis, provider_id)
     analysis_directory = image.directory / "analysis"
     analysis_directory.mkdir(exist_ok=True)
     destination = analysis_directory / f"{provider_id}-v1.json"

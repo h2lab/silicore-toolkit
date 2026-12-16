@@ -1,0 +1,125 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://h2lab.github.io/pyGdbToolkit/schemas/firmware-analysis-v1.schema.json",
+  "title": "Silicore firmware static-analysis result, version 1",
+  "type": "object",
+  "required": ["schema_version", "provider", "input", "program", "functions"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "provider": {"type": "string", "minLength": 1},
+    "input": {
+      "type": "object",
+      "required": ["image_id", "sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "image_id": {"type": "string", "minLength": 1},
+        "sha256": {
+          "$ref": "#/$defs/sha256",
+          "description": "ELF artifact SHA-256, or canonical v1 address/size/content segment digest for BIN and target dumps; see firmware-analysis documentation."
+        }
+      }
+    },
+    "program": {
+      "type": "object",
+      "required": [
+        "name",
+        "format",
+        "language_id",
+        "compiler_spec_id",
+        "endianness",
+        "image_base"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"},
+        "format": {"type": "string"},
+        "language_id": {"type": "string"},
+        "compiler_spec_id": {"type": "string"},
+        "endianness": {"enum": ["little", "big"]},
+        "image_base": {"$ref": "#/$defs/address"}
+      }
+    },
+    "functions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "start",
+          "end",
+          "name",
+          "instructions",
+          "memory_references",
+          "calls",
+          "basic_blocks"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "start": {"$ref": "#/$defs/address"},
+          "end": {"$ref": "#/$defs/address"},
+          "name": {"type": "string", "minLength": 1},
+          "instructions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["address", "bytes", "mnemonic", "operands"],
+              "additionalProperties": false,
+              "properties": {
+                "address": {"$ref": "#/$defs/address"},
+                "bytes": {"type": "string", "pattern": "^(?:[0-9a-f]{2})+$"},
+                "mnemonic": {"type": "string", "minLength": 1},
+                "operands": {"type": "array", "items": {"type": "string"}}
+              }
+            }
+          },
+          "memory_references": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["source", "target", "kind"],
+              "additionalProperties": false,
+              "properties": {
+                "source": {"$ref": "#/$defs/address"},
+                "target": {"$ref": "#/$defs/address"},
+                "kind": {"type": "string", "minLength": 1}
+              }
+            }
+          },
+          "calls": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["source", "target", "target_name"],
+              "additionalProperties": false,
+              "properties": {
+                "source": {"$ref": "#/$defs/address"},
+                "target": {"$ref": "#/$defs/address"},
+                "target_name": {"type": ["string", "null"]}
+              }
+            }
+          },
+          "basic_blocks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["start", "end", "successors"],
+              "additionalProperties": false,
+              "properties": {
+                "start": {"$ref": "#/$defs/address"},
+                "end": {"$ref": "#/$defs/address"},
+                "successors": {
+                  "type": "array",
+                  "items": {"$ref": "#/$defs/address"}
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "address": {"type": "integer", "minimum": 0},
+    "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  }
+}

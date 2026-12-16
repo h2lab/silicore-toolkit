@@ -12,6 +12,65 @@ from .target_memory import TargetMemory, TargetMemoryReader, TargetReadError
 MAX_REGISTERS = 16
 MAX_FIELDS = 64
 MAX_METADATA_BYTES = 48 * 1024
+MAX_CORRELATION_SNAPSHOT_BYTES = 4 * 1024 * 1024
+
+
+def correlation_snapshot(device: SvdDevice | None) -> dict[str, object]:
+    """Capture bounded SVD register metadata without reading target memory.
+
+    Raises
+    ------
+    ValueError
+        If no SVD is loaded, names are ambiguous, or the snapshot is too large.
+    """
+    if device is None:
+        raise ValueError("no SVD device is loaded")
+    peripherals: dict[str, object] = {}
+    for peripheral in device.peripherals:
+        if peripheral.name in peripherals:
+            raise ValueError(f"duplicate SVD peripheral name: {peripheral.name}")
+        peripherals[peripheral.name] = {
+            "name": peripheral.name,
+            "base_address": peripheral.base_address,
+            "registers": [
+                {
+                    "name": register.name,
+                    "address_offset": register.address_offset,
+                    "size": register.size,
+                    "fields": [
+                        {
+                            "name": field.name,
+                            "bit_offset": field.bit_offset,
+                            "bit_width": field.bit_width,
+                            "access": field.access,
+                        }
+                        for field in register.fields
+                    ],
+                }
+                for register in peripheral.registers
+            ],
+        }
+    metadata: dict[str, object] = {
+        "name": device.name,
+        "address_unit_bits": device.address_unit_bits,
+        "peripherals": peripherals,
+    }
+    encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "ascii"
+    )
+    if len(encoded) > MAX_CORRELATION_SNAPSHOT_BYTES:
+        raise ValueError("SVD correlation snapshot exceeds the 4 MiB limit")
+    return {"schema_version": 1, "device": metadata, "sha256": hashlib.sha256(encoded).hexdigest()}
+
+
+def correlation_snapshot_request() -> dict[str, object]:
+    """Capture the SVD currently loaded in the GDB session."""
+    from .cmd_svd import SESSION
+
+    try:
+        return correlation_snapshot(SESSION.device)
+    except ValueError as error:
+        return {"error": str(error)}
 
 
 def _describe_field(field: SvdField) -> dict[str, object]:

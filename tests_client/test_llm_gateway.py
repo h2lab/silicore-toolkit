@@ -7,6 +7,7 @@ import asyncio
 import base64
 from collections.abc import Mapping
 from dataclasses import asdict, replace
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -38,7 +39,7 @@ from silicore_dashboard.llm.gateway import (
 from silicore_dashboard.llm.policy import ProtectionPolicy
 from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
 from silicore_dashboard.analysis import AnalysisError
-from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace
+from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.metrics import JsonlMetricsRecorder
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
@@ -420,10 +421,10 @@ class AnalysisRequester:
 
     def analyze(self, image: FirmwareImage) -> JsonObject:
         self.calls.append(("analyze", image.image_id))
-        return {
-            "functions": [{"name": "Reset_Handler"}],
-            "program": {"language_id": "ARM:LE:32:Cortex"},
-        }
+        result = _static_analysis(image.image_id, firmware_input_digest(image))
+        result["provider"] = self.provider_id
+        result["functions"][0]["name"] = "Reset_Handler"
+        return result
 
     def list_functions(
         self, image: FirmwareImage, filter_text: str = ""
@@ -565,6 +566,43 @@ def test_agent_analysis_denial_and_errors_do_not_publish_results(tmp_path: Path)
     asyncio.run(exercise())
 
 
+def test_agent_does_not_publish_when_image_changes_during_analysis(tmp_path: Path) -> None:
+    class ChangingProvider(AnalysisRequester):
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            result = super().analyze(image)
+            manifest = json.loads(image.manifest_path.read_text())
+            region = manifest["regions"][0]
+            region["start"] += 4
+            region["end"] += 4
+            region["segments"][0]["start"] += 4
+            image.manifest_path.write_text(json.dumps(manifest))
+            return result
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=ChangingProvider(),
+        )
+        (result,) = await gateway.execute(
+            _plan(ToolCall("a", "firmware_analyze", {"image_id": image.image_id})), _context()
+        )
+        assert result.is_error and "digest does not match" in result.content
+        assert not (image.directory / "analysis" / "ghidra-v1.json").exists()
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_agent_analysis_interruption_does_not_publish_result(tmp_path: Path, cancel: bool) -> None:
     started, release, finished = Event(), Event(), Event()
@@ -619,6 +657,581 @@ def test_agent_analysis_interruption_does_not_publish_result(tmp_path: Path, can
             release.set()
         assert await asyncio.to_thread(finished.wait, 2)
         assert not (image.directory / "analysis" / "ghidra-v1.json").exists()
+
+    asyncio.run(exercise())
+
+
+def _static_analysis(image_id: str, digest: str) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "provider": "fixture",
+        "input": {"image_id": image_id, "sha256": digest},
+        "program": {
+            "name": "firmware",
+            "format": "raw",
+            "language_id": "ARM:LE:32:Cortex",
+            "compiler_spec_id": "default",
+            "endianness": "little",
+            "image_base": 0x8000000,
+        },
+        "functions": [
+            {
+                "start": 0x8000000,
+                "end": 0x8000004,
+                "name": "setup",
+                "instructions": [],
+                "calls": [],
+                "basic_blocks": [],
+                "memory_references": [
+                    {"source": 0x8000000, "target": 0x40000000, "kind": "WRITE"},
+                    {"source": 0x8000002, "target": 0x50000000, "kind": "READ"},
+                ],
+            }
+        ],
+    }
+
+
+def _svd_snapshot() -> dict[str, Any]:
+    device = {
+        "name": "Example",
+        "address_unit_bits": 8,
+        "peripherals": {
+            "UART": {
+                "name": "UART",
+                "base_address": 0x40000000,
+                "registers": [
+                    {
+                        "name": "CTRL",
+                        "address_offset": 0,
+                        "size": 32,
+                        "fields": [{"name": "EN", "bit_offset": 0, "bit_width": 1, "access": None}],
+                    }
+                ],
+            }
+        },
+    }
+    encoded = json.dumps(device, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return {
+        "schema_version": 1,
+        "device": device,
+        "sha256": hashlib.sha256(encoded.encode()).hexdigest(),
+    }
+
+
+def test_agent_resolves_and_pages_indirect_svd_evidence_with_approval(tmp_path: Path) -> None:
+    class EvidenceRequester(RecordingRequester):
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "svd.correlation_snapshot":
+                return _svd_snapshot()
+            return await super().request(method, params, timeout)
+
+    class IndirectProvider:
+        provider_id = "fixture"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            result = _static_analysis(image.image_id, firmware_input_digest(image))
+            result["functions"][0]["instructions"] = [
+                {"address": 0x8000000, "bytes": "00bf", "mnemonic": "nop", "operands": []},
+                {"address": 0x8000002, "bytes": "00bf", "mnemonic": "nop", "operands": []},
+            ]
+            return result
+
+        def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
+            records: list[Any] = []
+            for address in (0x8000000, 0x8000002):
+                records.append(
+                    {
+                        "function_address": 0x8000000,
+                        "function": "setup",
+                        "instruction_address": address,
+                        "address": 0x40000000,
+                        "operation": "read",
+                        "caller_address": None,
+                        "callsite_address": None,
+                        "arguments": [],
+                        "snapshot_reads": [{"address": 0x8000000, "size": 4, "value": 0x40000000}],
+                        "return_calls": [],
+                    }
+                )
+            return {
+                "references": records,
+                "functions_total": 1,
+                "functions_scanned": 1,
+                "calls_examined": 0,
+                "unresolved_expressions": 3,
+                "outside_body_operations": 0,
+                "failures": [],
+                "truncation_reason": None,
+            }
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        approvals: list[ApprovalRequest] = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            approvals.append(request)
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            EvidenceRequester(),
+            ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=IndirectProvider(),
+        )
+        args = {"image_id": image.image_id}
+        (analyzed,) = await gateway.execute(
+            _plan(ToolCall("analyze", "firmware_analyze", args)), _context()
+        )
+        assert not analyzed.is_error
+        (resolved,) = await gateway.execute(
+            _plan(ToolCall("resolve", "firmware_resolve_indirect", args)), _context()
+        )
+        assert json.loads(resolved.content)["result"]["references"] == 2
+        base = {**args, "provider": "fixture", "view": "indirect_matches", "limit": 1}
+        (first_result,) = await gateway.execute(
+            _plan(ToolCall("first", "firmware_hardware_evidence", base)), _context()
+        )
+        first = json.loads(first_result.content)["result"]
+        assert first["items"][0]["peripheral"] == "UART"
+        assert first["items"][0]["snapshot_reads"][0]["value"] == 0x40000000
+        assert first["items"][0]["mapping_confidence"] == "high"
+        assert first["unresolved_expressions"] == 3 and first["next_offset"] == 1
+        (second_result,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "second",
+                    "firmware_hardware_evidence",
+                    {**base, "offset": 1, "snapshot": first["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert (
+            json.loads(second_result.content)["result"]["items"][0]["instruction_address"]
+            == 0x8000002
+        )
+        sidecar = image.directory / "analysis" / "fixture-indirect-v1.json"
+        changed = json.loads(sidecar.read_text())
+        changed["truncation_reason"] = "test limit"
+        sidecar.write_text(json.dumps(changed))
+        (changed_page,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "changed",
+                    "firmware_hardware_evidence",
+                    {**base, "offset": 1, "snapshot": first["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert changed_page.is_error and "changed" in changed_page.content
+        assert len(approvals) == 5
+        path = image.directory / "analysis" / "fixture-v1.json"
+        path.write_text(path.read_text() + " ")
+        (stale,) = await gateway.execute(
+            _plan(ToolCall("stale", "firmware_hardware_evidence", base)), _context()
+        )
+        assert stale.is_error and "stale" in stale.content
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("failure", ["malformed", "changed-image"])
+def test_agent_does_not_publish_invalid_indirect_analysis(failure: str, tmp_path: Path) -> None:
+    class InvalidProvider:
+        provider_id = "fixture"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            return _static_analysis(image.image_id, firmware_input_digest(image))
+
+        def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
+            if failure == "changed-image":
+                artifact = image.directory / image.manifest["artifacts"][0]["path"]
+                artifact.write_bytes(b"FAIL")
+            return {
+                "references": [],
+                "functions_total": 1,
+                "functions_scanned": 1,
+                "calls_examined": 0,
+                "unresolved_expressions": 0,
+                "outside_body_operations": 0,
+                "failures": [],
+                "truncation_reason": None,
+                **({"unexpected": True} if failure == "malformed" else {}),
+            }
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=InvalidProvider(),
+        )
+        args = {"image_id": image.image_id}
+        (analyzed,) = await gateway.execute(
+            _plan(ToolCall("analyze", "firmware_analyze", args)), _context()
+        )
+        assert not analyzed.is_error
+        (result,) = await gateway.execute(
+            _plan(ToolCall("resolve", "firmware_resolve_indirect", args)), _context()
+        )
+        assert result.is_error
+        expected = "invalid indirect analysis" if failure == "malformed" else "digest"
+        assert expected in result.content
+        assert not (image.directory / "analysis" / "fixture-indirect-v1.json").exists()
+
+    asyncio.run(exercise())
+
+
+def test_indirect_evidence_respects_svd_prohibition() -> None:
+    policy = ProtectionPolicy(denied_tools=("svd_peripherals",), firmware_enabled=True)
+    args = {"image_id": "id", "provider": "fixture"}
+    matches = _plan(
+        ToolCall("m", "firmware_hardware_evidence", {**args, "view": "indirect_matches"})
+    )
+    references = _plan(
+        ToolCall("r", "firmware_hardware_evidence", {**args, "view": "indirect_references"})
+    )
+    assert policy.evaluate(matches, _context()).outcome is PolicyOutcome.DENY
+    assert policy.evaluate(references, _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+
+
+def test_agent_hardware_evidence_correlates_svd_and_paginates_without_svd(
+    tmp_path: Path,
+) -> None:
+    class EvidenceRequester(RecordingRequester):
+        def __init__(self) -> None:
+            super().__init__()
+            self.svd = _svd_snapshot()
+
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "svd.correlation_snapshot":
+                self.requests.append((method, dict(params or {}), timeout))
+                return self.svd
+            return await super().request(method, params, timeout)
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        data = _static_analysis(image.image_id, firmware_input_digest(image))
+        (directory / "fixture-v1.json").write_text(json.dumps(data))
+        requester = EvidenceRequester()
+        approvals: list[ApprovalRequest] = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            approvals.append(request)
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        base = {"image_id": image.image_id, "provider": "fixture"}
+        (result,) = await gateway.execute(
+            _plan(ToolCall("p", "firmware_hardware_evidence", base)), _context()
+        )
+        page = json.loads(result.content)["result"]
+        assert page["items"] == [{"peripheral": "UART", "functions": 1, "matches": 1}]
+        assert page["svd_device"] == "Example" and page["total"] == 1
+        assert page["matched_count"] == 1 and page["unmatched_count"] == 1
+        (result,) = await gateway.execute(
+            _plan(ToolCall("m", "firmware_hardware_evidence", {**base, "view": "matches"})),
+            _context(),
+        )
+        matched = json.loads(result.content)["result"]["items"][0]
+        assert (matched["register"], matched["operation"], matched["confidence"]) == (
+            "CTRL",
+            "write",
+            "high",
+        )
+        assert matched["field_candidates"][0]["name"] == "EN"
+        assert "evidence" in matched and matched["instruction_address"] == 0x8000000
+        (result,) = await gateway.execute(
+            _plan(ToolCall("u", "firmware_hardware_evidence", {**base, "view": "unmatched"})),
+            _context(),
+        )
+        assert json.loads(result.content)["result"]["items"][0]["address"] == 0x50000000
+        snapshot_requests = sum(
+            method == "svd.correlation_snapshot" for method, _, _ in requester.requests
+        )
+        (result,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "r", "firmware_hardware_evidence", {**base, "view": "references", "limit": 1}
+                )
+            ),
+            _context(),
+        )
+        first = json.loads(result.content)["result"]
+        assert first["next_offset"] == 1
+        (result,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "r2",
+                    "firmware_hardware_evidence",
+                    {
+                        **base,
+                        "view": "references",
+                        "offset": 1,
+                        "limit": 1,
+                        "snapshot": first["snapshot"],
+                    },
+                )
+            ),
+            _context(),
+        )
+        assert json.loads(result.content)["result"]["items"][0]["address"] == 0x50000000
+        assert (
+            sum(method == "svd.correlation_snapshot" for method, _, _ in requester.requests)
+            == snapshot_requests
+        )
+        requester.svd["device"]["name"] = "Changed"
+        encoded = json.dumps(
+            requester.svd["device"], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        )
+        requester.svd["sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
+        (result,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "p2",
+                    "firmware_hardware_evidence",
+                    {**base, "offset": 1, "snapshot": page["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert result.is_error and "changed" in result.content
+        (directory / "fixture-v1.json").write_text(json.dumps(data) + " ")
+        (result,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "r3",
+                    "firmware_hardware_evidence",
+                    {**base, "view": "references", "offset": 1, "snapshot": first["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert result.is_error and "changed" in result.content
+        assert len(approvals) == 7
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "failure", ["no-svd", "bad-digest", "wrong-image", "wrong-base", "outside"]
+)
+def test_agent_hardware_evidence_reports_invalid_or_unavailable_data(
+    tmp_path: Path, failure: str
+) -> None:
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        data = _static_analysis(
+            "other" if failure == "wrong-image" else image.image_id, firmware_input_digest(image)
+        )
+        if failure == "wrong-base":
+            data["program"]["image_base"] = 0
+        result_path = directory / "fixture-v1.json"
+        if failure == "outside":
+            outside = tmp_path / "outside.json"
+            outside.write_text(json.dumps(data))
+            result_path.symlink_to(outside)
+        else:
+            result_path.write_text(json.dumps(data))
+        snapshot = _svd_snapshot()
+        snapshot["sha256"] = "b" * 64
+        requester = RecordingRequester(
+            failure=RpcError(-32000, "no SVD device is loaded") if failure == "no-svd" else None,
+            response=snapshot,
+        )
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        (result,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "e",
+                    "firmware_hardware_evidence",
+                    {"image_id": image.image_id, "provider": "fixture"},
+                )
+            ),
+            _context(),
+        )
+        expected = {
+            "no-svd": "no SVD device is loaded",
+            "bad-digest": "digest mismatch",
+            "wrong-image": "does not match",
+            "wrong-base": "image base does not match",
+            "outside": "inside its image directory",
+        }[failure]
+        assert result.is_error and expected in result.content
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("change", ["address", "bytes"])
+def test_agent_does_not_disclose_evidence_from_changed_image(tmp_path: Path, change: str) -> None:
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        data = _static_analysis(image.image_id, firmware_input_digest(image))
+        (directory / "fixture-v1.json").write_text(json.dumps(data))
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        requester = RecordingRequester(response=_svd_snapshot())
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        base = {"image_id": image.image_id, "provider": "fixture"}
+        (first,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "first", "firmware_hardware_evidence", {**base, "view": "references", "limit": 1}
+                )
+            ),
+            _context(),
+        )
+        page = json.loads(first.content)["result"]
+        assert page["next_offset"] == 1
+
+        manifest = json.loads(image.manifest_path.read_text())
+        region = manifest["regions"][0]
+        segment = region["segments"][0]
+        if change == "address":
+            region["start"] += 4
+            region["end"] += 4
+            segment["start"] += 4
+        else:
+            (image.directory / segment["path"]).write_bytes(b"EDIT")
+            digest = hashlib.sha256(b"EDIT").hexdigest()
+            segment["sha256"] = digest
+            manifest["artifacts"][0]["sha256"] = digest
+        image.manifest_path.write_text(json.dumps(manifest))
+
+        (continued,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "next",
+                    "firmware_hardware_evidence",
+                    {**base, "view": "references", "offset": 1, "snapshot": page["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert continued.is_error and "digest does not match" in continued.content
+        (result,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "e",
+                    "firmware_hardware_evidence",
+                    base,
+                )
+            ),
+            _context(),
+        )
+        assert result.is_error and "digest does not match" in result.content
+        assert "setup" not in result.content
+        assert not any(method == "svd.correlation_snapshot" for method, _, _ in requester.requests)
+
+    asyncio.run(exercise())
+
+
+def test_firmware_evidence_page_preserves_complete_records_within_result_limit(
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        data = _static_analysis(image.image_id, firmware_input_digest(image))
+        for reference in data["functions"][0]["memory_references"]:
+            reference["kind"] = "R" * 30000
+        (directory / "fixture-v1.json").write_text(json.dumps(data))
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        args = {"image_id": image.image_id, "provider": "fixture", "view": "references"}
+        (first,) = await gateway.execute(
+            _plan(ToolCall("p1", "firmware_hardware_evidence", args)), _context()
+        )
+        page = json.loads(first.content)["result"]
+        assert len(first.content) <= MAX_RESULT_BYTES
+        assert len(page["items"]) == 1 and page["next_offset"] == 1
+        assert page["items"][0]["reference_kind"] == "R" * 30000
+        (second,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "p2",
+                    "firmware_hardware_evidence",
+                    {**args, "offset": 1, "snapshot": page["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        last = json.loads(second.content)["result"]
+        assert len(second.content) <= MAX_RESULT_BYTES
+        assert len(last["items"]) == 1 and last["next_offset"] is None
+        assert last["items"][0]["reference_kind"] == "R" * 30000
+        data["functions"][0]["memory_references"][0]["kind"] = "R" * 60000
+        (directory / "fixture-v1.json").write_text(json.dumps(data))
+        (oversized,) = await gateway.execute(
+            _plan(ToolCall("p3", "firmware_hardware_evidence", args)), _context()
+        )
+        assert oversized.is_error and "record exceeds" in oversized.content
 
     asyncio.run(exercise())
 

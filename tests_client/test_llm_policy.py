@@ -91,6 +91,15 @@ def test_firmware_acquisition_obeys_approvals_and_memory_prohibitions() -> None:
         )
 
 
+def test_firmware_evidence_obeys_svd_prohibition_without_blocking_raw_references() -> None:
+    policy = ProtectionPolicy(firmware_enabled=True, denied_tools=("svd_peripherals",))
+    args = {"image_id": "image-1", "provider": "fixture"}
+    correlated = ToolCall("m", "firmware_hardware_evidence", args)
+    raw = ToolCall("r", "firmware_hardware_evidence", {**args, "view": "references"})
+    assert policy.evaluate(_plan(correlated), _context()).outcome is PolicyOutcome.DENY
+    assert policy.evaluate(_plan(raw), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+
+
 @pytest.mark.parametrize(
     ("name", "arguments"),
     [
