@@ -366,7 +366,9 @@ class ProtectionPolicy:
                 "SVD mappings are candidates, not proof of runtime access or of a match "
                 "between the SVD and the analyzed device",
             )
-            if isinstance(view, str) and view.startswith("indirect_"):
+            if (isinstance(view, str) and view.startswith("indirect_")) or (
+                call.tool_call().arguments["include_indirect"] is True
+            ):
                 reasons += (
                     "indirect evidence may disclose values read from the firmware snapshot "
                     "and inferred call arguments",

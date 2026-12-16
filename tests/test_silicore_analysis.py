@@ -10,6 +10,9 @@ import pytest
 from silicore_analysis import (
     AnalysisImportError,
     CorrelationError,
+    IndirectArgument,
+    IndirectReference,
+    SnapshotRead,
     SvdLoadError,
     correlate_mmio,
     import_provider_result,
@@ -119,6 +122,48 @@ def test_import_and_correlate_resolved_indirect_reference() -> None:
     assert activity.register_names == ("ODR",)
     assert (activity.read_count, activity.write_count) == (1, 0)
     assert profile.unmatched_references == ()
+
+
+def test_correlate_combines_reconstructed_contexts_and_unmatched_evidence() -> None:
+    analysis = import_provider_result(_provider_result())
+    reconstructed = IndirectReference(
+        function_address=0x08000000,
+        instruction_address=0x08000000,
+        address=0x40000014,
+        operation="write",
+        caller_address=0x08000100,
+        callsite_address=0x08000104,
+        arguments=(IndirectArgument(0, 0x08000200),),
+        snapshot_reads=(SnapshotRead(0x08000200, 4, 0x40000014),),
+        return_calls=(),
+    )
+    unmatched = IndirectReference(
+        function_address=0x08000000,
+        instruction_address=0x08000000,
+        address=0x50000000,
+        operation="read",
+        caller_address=None,
+        callsite_address=None,
+        arguments=(),
+        snapshot_reads=(SnapshotRead(0x08000200, 4, 0x50000000),),
+        return_calls=(),
+    )
+
+    profile = correlate_mmio(analysis, _svd_device(), (reconstructed, unmatched))
+
+    direct, indirect = profile.functions[0].accesses
+    assert direct.reconstruction is None
+    assert indirect.reconstruction == reconstructed
+    assert indirect.operation == "write"
+    assert profile.functions[0].peripheral_activity[0].write_count == 1
+    assert profile.unmatched_references[0].reconstruction == unmatched
+
+
+def test_correlation_rejects_reconstruction_for_unknown_function() -> None:
+    analysis = import_provider_result(_provider_result())
+    reference = IndirectReference(1, 2, 3, "read", None, None, (), (), ())
+    with pytest.raises(CorrelationError, match="unknown function"):
+        correlate_mmio(analysis, _svd_device(), (reference,))
 
 
 def test_correlation_preserves_ambiguous_registers_and_unmatched_references() -> None:

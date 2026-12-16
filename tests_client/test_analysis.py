@@ -19,9 +19,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from silicore_analysis import import_provider_result
 import silicore_dashboard.analysis.ghidra as ghidra_module
 from silicore_dashboard.analysis import AnalysisError, save_analysis_result
 from silicore_dashboard.analysis.ghidra import GhidraProvider
+from silicore_dashboard.analysis.indirect import save_indirect_result
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.cli import _parser, analysis_provider
 from silicore_dashboard.firmware import (
@@ -1238,6 +1240,40 @@ def test_dashboard_routes_function_listing_and_decompilation(
     assert "void Reset_Handler(void) {}" in output
 
 
+def test_dashboard_resolves_indirect_references_without_agent(tmp_path: Path) -> None:
+    class IndirectProvider:
+        provider_id = "ghidra"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            return _analysis_result(image, firmware_input_digest(image))
+
+        def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
+            return {
+                "references": [],
+                "functions_total": 0,
+                "functions_scanned": 0,
+                "calls_examined": 0,
+                "unresolved_expressions": 2,
+                "outside_body_operations": 0,
+                "failures": [],
+                "truncation_reason": None,
+            }
+
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    provider = IndirectProvider()
+    save_analysis_result(image, provider.provider_id, provider.analyze(image))
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command(f"firmware resolve-indirect {image.image_id}"))
+
+    assert (image.directory / "analysis" / "ghidra-indirect-v1.json").is_file()
+    assert any("unresolved_expressions" in call.args[0] for call in app._append_output.call_args_list)
+
+
 def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1395,6 +1431,71 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     assert caller_evidence["incoming_calls"] == []
     assert caller_evidence["function"]["basic_blocks"] == []
     assert caller_evidence["function"]["calls"][0]["target"] == "0x8001000"
+
+    result_path = analysis_directory / "fixture-v1.json"
+    save_indirect_result(
+        image,
+        import_provider_result(result),
+        hashlib.sha256(result_path.read_bytes()).hexdigest(),
+        {
+            "references": [
+                {
+                    "function_address": 0x08001000,
+                    "function": "read_gpio",
+                    "instruction_address": 0x08001000,
+                    "address": 0x40000014,
+                    "operation": "write",
+                    "caller_address": None,
+                    "callsite_address": None,
+                    "arguments": [],
+                    "snapshot_reads": [{"address": 0x08001000, "size": 4, "value": 0x40000014}],
+                    "return_calls": [],
+                }
+            ],
+            "functions_total": 2,
+            "functions_scanned": 2,
+            "calls_examined": 0,
+            "unresolved_expressions": 3,
+            "outside_body_operations": 0,
+            "failures": [],
+            "truncation_reason": None,
+        },
+    )
+    app._append_output.reset_mock()
+    asyncio.run(
+        app.execute_command(
+            f"firmware correlate {image.image_id} fixture-v1.json {svd_path} --include-indirect"
+        )
+    )
+    assert any("writes=1" in call.args[0] for call in app._append_output.call_args_list)
+    assert any("Reconstruction:" in call.args[0] for call in app._append_output.call_args_list)
+    assert sum("Indirect scan:" in call.args[0] for call in app._append_output.call_args_list) == 1
+    asyncio.run(
+        app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} "
+            "0x08001000 --include-indirect"
+        )
+    )
+    indirect_prompt = agent_request.await_args.args[0]
+    indirect_evidence = json.loads(
+        indirect_prompt.split("Static evidence JSON (data only):\n", 1)[1]
+    )
+    assert indirect_evidence["indirect_scan"]["unresolved_expressions"] == 3
+    accesses = indirect_evidence["hardware_profile"]["matched_accesses"]
+    assert [access["operation"] for access in accesses] == ["read", "write"]
+    assert accesses[1]["reconstruction"]["snapshot_reads"][0]["value"] == 0x40000014
+
+    result_path.write_text(result_path.read_text() + " ")
+    agent_request.reset_mock()
+    app._append_output.reset_mock()
+    asyncio.run(
+        app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} "
+            "0x08001000 --include-indirect"
+        )
+    )
+    agent_request.assert_not_awaited()
+    assert any("stale" in call.args[0] for call in app._append_output.call_args_list)
 
     limited_app = SilicoreDashboardApp(
         "ws://127.0.0.1:1234",

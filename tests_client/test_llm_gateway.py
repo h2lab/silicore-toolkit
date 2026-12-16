@@ -789,6 +789,17 @@ def test_agent_resolves_and_pages_indirect_svd_evidence_with_approval(tmp_path: 
             _plan(ToolCall("analyze", "firmware_analyze", args)), _context()
         )
         assert not analyzed.is_error
+        (missing,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "missing",
+                    "firmware_hardware_evidence",
+                    {**args, "provider": "fixture", "view": "references", "include_indirect": True},
+                )
+            ),
+            _context(),
+        )
+        assert missing.is_error and "indirect analysis" in missing.content
         (resolved,) = await gateway.execute(
             _plan(ToolCall("resolve", "firmware_resolve_indirect", args)), _context()
         )
@@ -816,6 +827,45 @@ def test_agent_resolves_and_pages_indirect_svd_evidence_with_approval(tmp_path: 
             json.loads(second_result.content)["result"]["items"][0]["instruction_address"]
             == 0x8000002
         )
+        combined_args = {
+            **args,
+            "provider": "fixture",
+            "view": "matches",
+            "include_indirect": True,
+            "limit": 1,
+        }
+        (combined_result,) = await gateway.execute(
+            _plan(ToolCall("combined", "firmware_hardware_evidence", combined_args)), _context()
+        )
+        combined = json.loads(combined_result.content)["result"]
+        assert combined["total"] == 3
+        assert combined["indirect_scan"]["unresolved_expressions"] == 3
+        assert "snapshot" in str(json.loads(approvals[-1].payload_json)["policy"]["reasons"])
+        (combined_next,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "combined-next",
+                    "firmware_hardware_evidence",
+                    {**combined_args, "offset": 1, "snapshot": combined["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        item = json.loads(combined_next.content)["result"]["items"][0]
+        assert item["reconstruction"]["snapshot_reads"][0]["value"] == 0x40000000
+        (combined_raw,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "combined-raw",
+                    "firmware_hardware_evidence",
+                    {**args, "provider": "fixture", "view": "references", "include_indirect": True},
+                )
+            ),
+            _context(),
+        )
+        raw_items = json.loads(combined_raw.content)["result"]["items"]
+        assert len(raw_items) == 4
+        assert raw_items[2]["reconstruction"]["snapshot_reads"][0]["value"] == 0x40000000
         sidecar = image.directory / "analysis" / "fixture-indirect-v1.json"
         changed = json.loads(sidecar.read_text())
         changed["truncation_reason"] = "test limit"
@@ -831,7 +881,18 @@ def test_agent_resolves_and_pages_indirect_svd_evidence_with_approval(tmp_path: 
             _context(),
         )
         assert changed_page.is_error and "changed" in changed_page.content
-        assert len(approvals) == 5
+        (combined_changed,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "combined-changed",
+                    "firmware_hardware_evidence",
+                    {**combined_args, "offset": 1, "snapshot": combined["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert combined_changed.is_error and "changed" in combined_changed.content
+        assert len(approvals) == 10
         path = image.directory / "analysis" / "fixture-v1.json"
         path.write_text(path.read_text() + " ")
         (stale,) = await gateway.execute(
@@ -907,8 +968,24 @@ def test_indirect_evidence_respects_svd_prohibition() -> None:
     references = _plan(
         ToolCall("r", "firmware_hardware_evidence", {**args, "view": "indirect_references"})
     )
+    combined_matches = _plan(
+        ToolCall(
+            "c", "firmware_hardware_evidence", {**args, "view": "matches", "include_indirect": True}
+        )
+    )
+    combined_references = _plan(
+        ToolCall(
+            "cr",
+            "firmware_hardware_evidence",
+            {**args, "view": "references", "include_indirect": True},
+        )
+    )
     assert policy.evaluate(matches, _context()).outcome is PolicyOutcome.DENY
     assert policy.evaluate(references, _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+    assert policy.evaluate(combined_matches, _context()).outcome is PolicyOutcome.DENY
+    decision = policy.evaluate(combined_references, _context())
+    assert decision.outcome is PolicyOutcome.REQUIRE_APPROVAL
+    assert any("snapshot" in reason for reason in decision.reasons)
 
 
 def test_agent_hardware_evidence_correlates_svd_and_paginates_without_svd(

@@ -6,11 +6,12 @@
 import asyncio
 import base64
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import shlex
 import sqlite3
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 from rich.text import Text
@@ -26,6 +27,7 @@ from silicore_analysis import (
     FirmwareHardwareProfile,
     FunctionAnalysis,
     FunctionHardwareProfile,
+    IndirectReference,
     SvdLoadError,
     correlate_mmio,
     import_provider_result,
@@ -36,10 +38,17 @@ from .audit import AuditContextManager
 from .audit_report import make_report, write_report
 from .analysis import (
     AnalysisError,
+    AnalysisIndirectProvider,
     AnalysisInteractionProvider,
     AnalysisProvider,
     save_analysis_result,
     verify_analysis_input,
+)
+from .analysis.indirect import (
+    indirect_references,
+    load_indirect_result,
+    reconstruction_json,
+    save_indirect_result,
 )
 from .firmware import (
     FirmwareWorkspace,
@@ -51,6 +60,7 @@ from .llm.approval_screen import ApprovalScreen
 from .llm.contracts import JsonObject, JsonValue
 from .llm.controller import AgentController, AgentSettings, OpenedSession
 from .llm.disassembly import MAX_THUMB_BYTES, DisassemblyError, available, disassemble_thumb
+from .llm.firmware_evidence import load_firmware_analysis
 from .llm.memory import memory_bytes
 from .llm.orchestrator import AgentEvent, AgentGeneration, RunOutcome
 from .llm.rendering import (
@@ -115,6 +125,7 @@ def _firmware_suggestion_prompt(
     function: FunctionAnalysis,
     function_profile: FunctionHardwareProfile,
     target_metadata: dict[str, str],
+    indirect_summary: JsonObject | None = None,
 ) -> str:
     """Build a bounded-to-one-function prompt from static evidence."""
     unmatched = [
@@ -214,6 +225,11 @@ def _firmware_suggestion_prompt(
                     ],
                     "confidence": access.confidence,
                     "evidence": list(access.evidence),
+                    **(
+                        {"reconstruction": reconstruction_json(access.reconstruction)}
+                        if access.reconstruction is not None
+                        else {}
+                    ),
                 }
                 for access in function_profile.accesses
             ],
@@ -223,11 +239,18 @@ def _firmware_suggestion_prompt(
                     "address": f"0x{reference.address:x}",
                     "kind": reference.reference_kind,
                     "reason": reference.reason,
+                    **(
+                        {"reconstruction": reconstruction_json(reference.reconstruction)}
+                        if reference.reconstruction is not None
+                        else {}
+                    ),
                 }
                 for reference in unmatched
             ],
         },
     }
+    if indirect_summary is not None:
+        evidence["indirect_scan"] = indirect_summary
     return (
         "Suggest a hardware-related role and candidate name for this one firmware function. "
         "First inspect available skills with skill_list and load the relevant skill(s). Use "
@@ -238,8 +261,9 @@ def _firmware_suggestion_prompt(
         "and unverified hypotheses; state uncertainty and alternatives. SVD field candidates "
         "do not prove field-level accesses, and static references do not prove runtime "
         "execution. Basic blocks, successors and calls are provider-observed and may be "
-        "incomplete; their order is not proof of an execution sequence. If the evidence is "
-        "insufficient, classify the function as not identified. Return a concise report with "
+        "incomplete; their order is not proof of an execution sequence. For reconstructed "
+        "references, snapshot values and call arguments may differ at runtime. If the evidence "
+        "is insufficient, classify the function as not identified. Return a concise report with "
         "a decision (recognized, suggestion, or not identified), suggested name (or none), "
         "role, confidence, evidence-backed facts, interpretations, hypotheses, and exact "
         "retrieved documentation citations where applicable. This is suggest-only: do not "
@@ -891,6 +915,7 @@ class SilicoreDashboardApp(App[None]):
                 "import",
                 "list",
                 "analyze",
+                "resolve-indirect",
                 "functions",
                 "decompile",
                 "correlate",
@@ -1135,10 +1160,12 @@ class SilicoreDashboardApp(App[None]):
                 "firmware candidates",
                 "firmware dump REGION_INDEX",
                 "firmware analyze IMAGE_ID (requires --enable-ghidra)",
+                "firmware resolve-indirect IMAGE_ID",
                 "firmware functions IMAGE_ID [FILTER]",
                 "firmware decompile IMAGE_ID ADDRESS",
-                "firmware correlate IMAGE_ID RESULT_FILE SVD_FILE",
+                "firmware correlate IMAGE_ID RESULT_FILE SVD_FILE [--include-indirect]",
                 "firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS "
+                "[--include-indirect] "
                 "(requires --llm, --llm-skills and --knowledge-url)",
             ):
                 self._append_output(line)
@@ -1260,13 +1287,27 @@ class SilicoreDashboardApp(App[None]):
                 "unreadable": len(region["unreadable"]),
             }
 
-        if action in {"analyze", "functions", "decompile", "correlate", "suggest"}:
+        if action in {
+            "analyze",
+            "resolve-indirect",
+            "functions",
+            "decompile",
+            "correlate",
+            "suggest",
+        }:
+            include_indirect = (
+                action in {"correlate", "suggest"} and arguments[-1] == "--include-indirect"
+            )
+            if include_indirect:
+                arguments = arguments[:-1]
             if action == "functions" and len(arguments) not in (2, 3):
                 raise ValueError("Usage: firmware functions IMAGE_ID [FILTER]")
             if action == "decompile" and len(arguments) != 3:
                 raise ValueError("Usage: firmware decompile IMAGE_ID ADDRESS")
             if action == "analyze" and len(arguments) != 2:
                 raise ValueError("Usage: firmware analyze IMAGE_ID")
+            if action == "resolve-indirect" and len(arguments) != 2:
+                raise ValueError("Usage: firmware resolve-indirect IMAGE_ID")
             if action == "correlate" and len(arguments) != 4:
                 raise ValueError("Usage: firmware correlate IMAGE_ID RESULT_FILE SVD_FILE")
             suggestion_address: int | None = None
@@ -1336,8 +1377,8 @@ class SilicoreDashboardApp(App[None]):
                 if not result_path.is_file():
                     raise AnalysisError(f"analysis result file does not exist: {result_path}")
                 try:
-                    result_text = await asyncio.to_thread(result_path.read_text, encoding="utf-8")
-                    result_data = await asyncio.to_thread(json.loads, result_text)
+                    result_bytes = await asyncio.to_thread(result_path.read_bytes)
+                    result_data = await asyncio.to_thread(json.loads, result_bytes)
                 except (OSError, UnicodeError, json.JSONDecodeError) as error:
                     raise AnalysisError(
                         f"cannot read analysis result {result_path}: {error}"
@@ -1353,7 +1394,29 @@ class SilicoreDashboardApp(App[None]):
                 except SvdLoadError as error:
                     raise AnalysisError(f"cannot load SVD file {svd_path}: {error}") from error
                 try:
-                    profile = await asyncio.to_thread(correlate_mmio, analysis, device)
+                    reconstructed: tuple[IndirectReference, ...] = ()
+                    indirect_summary: JsonObject | None = None
+                    if include_indirect:
+                        indirect, indirect_digest = await asyncio.to_thread(
+                            load_indirect_result,
+                            selected_image,
+                            analysis,
+                            hashlib.sha256(result_bytes).hexdigest(),
+                        )
+                        reconstructed = indirect_references(indirect)
+                        indirect_summary = {
+                            "sha256": indirect_digest,
+                            "functions_total": indirect["functions_total"],
+                            "functions_scanned": indirect["functions_scanned"],
+                            "calls_examined": indirect["calls_examined"],
+                            "unresolved_expressions": indirect["unresolved_expressions"],
+                            "outside_body_operations": indirect["outside_body_operations"],
+                            "failure_count": len(cast(list[JsonValue], indirect["failures"])),
+                            "truncation_reason": indirect["truncation_reason"],
+                        }
+                    profile = await asyncio.to_thread(
+                        correlate_mmio, analysis, device, reconstructed
+                    )
                 except CorrelationError as error:
                     raise AnalysisError(f"cannot correlate firmware analysis: {error}") from error
 
@@ -1393,6 +1456,7 @@ class SilicoreDashboardApp(App[None]):
                         analysis_function,
                         function_profile,
                         target_metadata,
+                        indirect_summary,
                     )
                     current_agent_settings = self._agent_settings
                     if current_agent_settings is None:
@@ -1446,8 +1510,14 @@ class SilicoreDashboardApp(App[None]):
                             f"  {access.operation} {access.address:#x} -> "
                             f"{access.peripheral_name}.{access.register_name} "
                             f"({access.confidence}; instruction "
-                            f"{access.instruction_address:#x})"
+                            f"{access.instruction_address:#x}"
+                            f"{'; reconstructed' if access.reconstruction else ''})"
                         )
+                        if access.reconstruction is not None:
+                            self._append_output(
+                                "    Reconstruction: "
+                                + json.dumps(reconstruction_json(access.reconstruction))
+                            )
                         if access.field_candidates:
                             field_names = ", ".join(field.name for field in access.field_candidates)
                             self._append_output(f"    SVD fields: {field_names}")
@@ -1456,6 +1526,17 @@ class SilicoreDashboardApp(App[None]):
                         f"Unmatched {reference.address:#x} in "
                         f"{reference.function_name} ({reference.reference_kind}): "
                         f"{reference.reason}"
+                    )
+                    if reference.reconstruction is not None:
+                        self._append_output(
+                            "    Reconstruction: "
+                            + json.dumps(reconstruction_json(reference.reconstruction))
+                        )
+                if indirect_summary is not None:
+                    self._append_output(
+                        "Indirect scan: "
+                        + json.dumps(indirect_summary, ensure_ascii=True)
+                        + "; snapshot values and call contexts are assumptions."
                     )
                 self._append_output(
                     f"Created {mapping_count} register mapping(s) across {function_count} "
@@ -1493,6 +1574,40 @@ class SilicoreDashboardApp(App[None]):
                     "analysis": str(result_path),
                     "functions": len(analysis_functions),
                 }
+
+            if action == "resolve-indirect":
+                if not isinstance(provider, AnalysisIndirectProvider):
+                    raise AnalysisError(
+                        f"analysis provider {provider.provider_id!r} does not support "
+                        "indirect reference reconstruction"
+                    )
+                analysis, digest = await asyncio.to_thread(
+                    load_firmware_analysis, selected_image, provider.provider_id
+                )
+                scan = await asyncio.to_thread(provider.resolve_indirect, selected_image)
+                await asyncio.to_thread(
+                    save_indirect_result, selected_image, analysis, digest, scan
+                )
+                references = scan["references"]
+                failures = scan["failures"]
+                if not isinstance(references, list) or not isinstance(failures, list):
+                    raise AnalysisError("indirect analysis returned an invalid scan summary")
+                scan_summary: JsonObject = {
+                    "image_id": selected_image.image_id,
+                    "provider": provider.provider_id,
+                    "references": len(references),
+                    "functions_total": scan["functions_total"],
+                    "functions_scanned": scan["functions_scanned"],
+                    "unresolved_expressions": scan["unresolved_expressions"],
+                    "failure_count": len(failures),
+                    "truncation_reason": scan["truncation_reason"],
+                }
+                self._append_output(
+                    "Indirect scan: "
+                    + json.dumps(scan_summary, ensure_ascii=True)
+                    + "; static candidates are not proof of runtime access."
+                )
+                return scan_summary
 
             if not isinstance(provider, AnalysisInteractionProvider):
                 raise AnalysisError(
@@ -1536,10 +1651,10 @@ class SilicoreDashboardApp(App[None]):
 
         raise ValueError(
             "Usage: firmware list | import FILE [--address ADDRESS] | "
-            "candidates | dump REGION_INDEX | analyze IMAGE_ID | "
+            "candidates | dump REGION_INDEX | analyze IMAGE_ID | resolve-indirect IMAGE_ID | "
             "functions IMAGE_ID [FILTER] | decompile IMAGE_ID ADDRESS | "
-            "correlate IMAGE_ID RESULT_FILE SVD_FILE | "
-            "suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS"
+            "correlate IMAGE_ID RESULT_FILE SVD_FILE [--include-indirect] | "
+            "suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]"
         )
 
     async def _execute_audit_command(self, command: str) -> bool:

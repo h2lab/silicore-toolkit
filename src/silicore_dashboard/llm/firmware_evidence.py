@@ -12,6 +12,7 @@ from typing import Any, cast
 from silicore_analysis import correlate_mmio, import_provider_result
 from silicore_analysis.model import FirmwareAnalysis, MemoryReference
 from silicore_dashboard.analysis import verify_analysis_input
+from silicore_dashboard.analysis.indirect import indirect_references, reconstruction_json
 from silicore_dashboard.firmware import FirmwareImage
 
 from .contracts import JsonObject, JsonValue
@@ -88,8 +89,13 @@ def firmware_evidence_page(
     limit: int,
     expected_snapshot: str | None,
     svd_response: object,
+    indirect: JsonObject | None = None,
+    indirect_digest: str | None = None,
 ) -> JsonObject:
     """Return one complete page, bound to the exact analysis and SVD snapshots."""
+    if (indirect is None) != (indirect_digest is None):
+        raise ValueError("indirect evidence and its digest must be supplied together")
+    reconstructed = indirect_references(indirect) if indirect is not None else ()
     records: list[JsonObject] = []
     svd_digest: str | None = None
     device_name: str | None = None
@@ -107,9 +113,21 @@ def firmware_evidence_page(
                         "reference_kind": reference.kind,
                     }
                 )
+        function_names = {function.start: function.name for function in analysis.functions}
+        for item in reconstructed:
+            records.append(
+                {
+                    "function": function_names[item.function_address],
+                    "function_address": item.function_address,
+                    "instruction_address": item.instruction_address,
+                    "address": item.address,
+                    "reference_kind": item.operation,
+                    "reconstruction": reconstruction_json(item),
+                }
+            )
     else:
         device, svd_digest = _svd_snapshot(svd_response)
-        profile = correlate_mmio(analysis, device)
+        profile = correlate_mmio(analysis, device, reconstructed)
         device_name = profile.svd_device
         matched_count = sum(len(function.accesses) for function in profile.functions)
         unmatched_count = len(profile.unmatched_references)
@@ -145,6 +163,11 @@ def firmware_evidence_page(
                             "register_offset": access.register_offset,
                             "confidence": access.confidence,
                             "evidence": list(access.evidence),
+                            **(
+                                {"reconstruction": reconstruction_json(access.reconstruction)}
+                                if access.reconstruction is not None
+                                else {}
+                            ),
                             "field_candidates": [
                                 {
                                     "name": field.name,
@@ -165,12 +188,20 @@ def firmware_evidence_page(
                     "address": item.address,
                     "reference_kind": item.reference_kind,
                     "reason": item.reason,
+                    **(
+                        {"reconstruction": reconstruction_json(item.reconstruction)}
+                        if item.reconstruction is not None
+                        else {}
+                    ),
                 }
                 for item in profile.unmatched_references
             ]
         else:
             raise ValueError("unknown firmware evidence view")
-    snapshot = hashlib.sha256(f"{result_digest}:{svd_digest}:{view}".encode("ascii")).hexdigest()
+    snapshot_input = f"{result_digest}:{svd_digest}:{view}"
+    if indirect_digest is not None:
+        snapshot_input += f":{indirect_digest}"
+    snapshot = hashlib.sha256(snapshot_input.encode("ascii")).hexdigest()
     if offset and expected_snapshot is None:
         raise ValueError("subsequent evidence pages require the previous snapshot token")
     if expected_snapshot is not None and snapshot != expected_snapshot:
@@ -198,6 +229,24 @@ def firmware_evidence_page(
             "the current image."
         ),
     }
+    if indirect is not None:
+        page["indirect_result_sha256"] = indirect_digest
+        page["indirect_scan"] = {
+            "functions_total": indirect["functions_total"],
+            "functions_scanned": indirect["functions_scanned"],
+            "calls_examined": indirect["calls_examined"],
+            "unresolved_expressions": indirect["unresolved_expressions"],
+            "outside_body_operations": indirect["outside_body_operations"],
+            "failure_count": len(cast(list[JsonValue], indirect["failures"])),
+            "truncation_reason": indirect["truncation_reason"],
+        }
+        page["note"] = (
+            "Direct and reconstructed records are static observations, not proof of runtime "
+            "access; overlapping observations and call contexts can be counted separately. "
+            "Reconstruction assumes snapshot values and call arguments. SVD field candidates "
+            "do not prove field-level accesses; verify the SVD matches the firmware. "
+            "The bounded scan may omit unresolved expressions and indirect calls."
+        )
     return _page_records(page, records, offset, limit)
 
 

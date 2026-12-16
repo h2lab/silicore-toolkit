@@ -6,6 +6,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 import re
+from typing import Literal
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _INSTRUCTION_BYTES = re.compile(r"(?:[0-9a-f]{2})+")
@@ -44,6 +45,48 @@ class MemoryReference:
     source: int
     target: int
     kind: str
+
+
+@dataclass(frozen=True)
+class IndirectArgument:
+    """A known argument in a reconstructed call context."""
+
+    slot: int
+    value: int
+
+
+@dataclass(frozen=True)
+class SnapshotRead:
+    """A value read from the verified firmware snapshot."""
+
+    address: int
+    size: int
+    value: int
+
+
+@dataclass(frozen=True)
+class ReturnCall:
+    """A resolved call used in reconstructing an address."""
+
+    caller: int
+    instruction: int
+    callee: int
+    return_value: int
+
+
+@dataclass(frozen=True)
+class IndirectReference:
+    """One reconstructed access and the assumptions used to resolve it."""
+
+    function_address: int
+    instruction_address: int
+    address: int
+    operation: Literal["read", "write"]
+    caller_address: int | None
+    callsite_address: int | None
+    arguments: tuple[IndirectArgument, ...]
+    snapshot_reads: tuple[SnapshotRead, ...]
+    return_calls: tuple[ReturnCall, ...]
 
 
 @dataclass(frozen=True)

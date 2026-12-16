@@ -12,10 +12,11 @@ agent tools. Inspect `firmware help` for the installed version.
 firmware import FILE [--address ADDRESS]
 firmware list
 firmware analyze IMAGE_ID
+firmware resolve-indirect IMAGE_ID
 firmware functions IMAGE_ID [FILTER]
 firmware decompile IMAGE_ID ADDRESS
-firmware correlate IMAGE_ID RESULT_FILE SVD_FILE
-firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS
+firmware correlate IMAGE_ID RESULT_FILE SVD_FILE [--include-indirect]
+firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]
 ```
 
 Import accepts ELF or BIN; BIN requires `--address`. Analysis and
@@ -66,6 +67,10 @@ For BIN images and dumps, use `firmware_resolve_indirect` after
 `indirect_matches` to include reconstructed accesses in the investigation.
 Use `indirect_references` without an SVD and `indirect_failures` to inspect
 decompilation failures. Paginate every view using its own snapshot token.
+For combined function profiles, set `include_indirect` on a standard evidence
+view, or use `--include-indirect` on the manual correlate/suggest commands.
+The saved indirect result must match the selected analysis. These options
+can disclose snapshot values and inferred arguments to the model.
 Record the scan coverage, unresolved-expression count and truncation reason:
 unsupported operations, unknown arguments and indirect calls are not guessed.
 The reported caller, argument values, snapshot reads and return calls explain

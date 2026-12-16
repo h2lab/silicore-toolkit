@@ -35,8 +35,8 @@ From the dashboard's manual command input, after importing and analyzing an
 image:
 
 ```text
-firmware correlate IMAGE_ID RESULT_FILE SVD_FILE
-firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS
+firmware correlate IMAGE_ID RESULT_FILE SVD_FILE [--include-indirect]
+firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]
 ```
 
 `RESULT_FILE` is inside the selected image's `analysis/` directory, for example
@@ -45,6 +45,9 @@ local, uses provider-resolved references and requires neither Ghidra nor a
 connected target. Unmatched references and ambiguous SVD mappings remain
 evidence to investigate, not proof of actual accesses. Field candidates do
 not identify which bits a particular instruction accessed.
+The optional flag includes a previously saved indirect scan and its call and
+snapshot provenance. Missing or stale scans are errors. Reconstructed
+observations may duplicate direct references and do not prove execution.
 
 The suggestion command requires an enabled LLM, `--llm-skills`,
 `--knowledge-url`, and a connection to pyGdbServer. It sends the selected

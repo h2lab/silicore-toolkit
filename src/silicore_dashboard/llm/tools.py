@@ -673,6 +673,8 @@ _FIRMWARE_TOOLS = (
         "work without an SVD; matching views require one. Results are static "
         "evidence, not proof of runtime access. Indirect evidence can include snapshot "
         "values and inferred call arguments. Requires approval to disclose evidence. "
+        "Set include_indirect on a standard view to combine validated reconstructed and "
+        "provider references; run firmware_resolve_indirect first. "
         "For later pages pass both next_offset and the returned snapshot token.",
         "local.firmware.hardware_evidence",
         parameters=(
@@ -697,6 +699,13 @@ _FIRMWARE_TOOLS = (
             _Parameter("offset", "integer", "First record index.", False, 0, 1000000, default=0),
             _Parameter("limit", "integer", "Maximum records per page.", False, 1, 50, default=25),
             _Parameter("snapshot", "string", "Prior page snapshot token.", False, max_length=64),
+            _Parameter(
+                "include_indirect",
+                "boolean",
+                "Include reconstructed references and their snapshot/call provenance.",
+                False,
+                default=False,
+            ),
         ),
     ),
     _Tool(
