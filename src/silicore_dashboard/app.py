@@ -124,6 +124,7 @@ def _firmware_suggestion_prompt(
     evidence: dict[str, object] = {
         "image_id": analysis.image_id,
         "analysis_provider": analysis.provider,
+        "analysis_input_sha256": analysis.sha256,
         "program": {
             "name": analysis.program.name,
             "format": analysis.program.format,
@@ -160,7 +161,26 @@ def _firmware_suggestion_prompt(
                 }
                 for call in function.calls
             ],
+            "basic_blocks": [
+                {
+                    "start": f"0x{block.start:x}",
+                    "end": f"0x{block.end:x}",
+                    "successors": [f"0x{address:x}" for address in block.successors],
+                }
+                for block in function.basic_blocks
+            ],
         },
+        "incoming_calls": [
+            {
+                "caller_start": f"0x{caller.start:x}",
+                "caller_name": caller.name,
+                "source": f"0x{call.source:x}",
+                "target": f"0x{call.target:x}",
+            }
+            for caller in analysis.functions
+            for call in caller.calls
+            if call.target == function.start
+        ],
         "hardware_profile": {
             "peripheral_activity": [
                 {
@@ -216,7 +236,8 @@ def _firmware_suggestion_prompt(
         "and do not invent facts or citations. Distinguish direct facts, interpretations, "
         "and unverified hypotheses; state uncertainty and alternatives. SVD field candidates "
         "do not prove field-level accesses, and static references do not prove runtime "
-        "execution. If the evidence is "
+        "execution. Basic blocks, successors and calls are provider-observed and may be "
+        "incomplete; their order is not proof of an execution sequence. If the evidence is "
         "insufficient, classify the function as not identified. Return a concise report with "
         "a decision (recognized, suggestion, or not identified), suggested name (or none), "
         "role, confidence, evidence-backed facts, interpretations, hypotheses, and exact "

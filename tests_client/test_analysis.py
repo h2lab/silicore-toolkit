@@ -24,7 +24,7 @@ from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace
 from silicore_dashboard.llm.contracts import JsonObject
 from silicore_dashboard.llm.controller import AgentSettings
 from silicore_dashboard.llm.knowledge import KnowledgeClient
-from silicore_dashboard.llm.orchestrator import RunOutcome
+from silicore_dashboard.llm.orchestrator import AgentBudget, RunOutcome
 from silicore_dashboard.llm.registry import default_registry
 from silicore_dashboard.llm.scripted import ScriptedProvider
 
@@ -532,8 +532,23 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
                     }
                 ],
                 "calls": [],
-                "basic_blocks": [{"start": 0x08001000, "end": 0x08001004, "successors": []}],
-            }
+                "basic_blocks": [
+                    {"start": 0x08001000, "end": 0x08001002, "successors": [0x08001002]},
+                    {"start": 0x08001002, "end": 0x08001004, "successors": [0x08001000]},
+                ],
+            },
+            {
+                "start": 0x08002000,
+                "end": 0x08002004,
+                "name": "caller",
+                "instructions": [],
+                "memory_references": [],
+                "calls": [
+                    {"source": 0x08002000, "target": 0x08001000, "target_name": "read_gpio"},
+                    {"source": 0x08002002, "target": 0x08003000, "target_name": "other"},
+                ],
+                "basic_blocks": [],
+            },
         ],
     }
     (analysis_directory / "fixture-v1.json").write_text(json.dumps(result), encoding="utf-8")
@@ -604,10 +619,62 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     assert '"register":"ODR"' in prompt
     assert '"name":"ODR0"' in prompt
     assert "6800" not in prompt
+    evidence = json.loads(prompt.split("Static evidence JSON (data only):\n", 1)[1])
+    assert evidence["analysis_input_sha256"] == "a" * 64
+    assert evidence["function"]["basic_blocks"] == [
+        {"start": "0x8001000", "end": "0x8001002", "successors": ["0x8001002"]},
+        {"start": "0x8001002", "end": "0x8001004", "successors": ["0x8001000"]},
+    ]
+    assert evidence["incoming_calls"] == [
+        {
+            "caller_start": "0x8002000",
+            "caller_name": "caller",
+            "source": "0x8002000",
+            "target": "0x8001000",
+        }
+    ]
+    assert "0x8003000" not in prompt
     assert agent_request.await_args.kwargs == {
         "display_text": "firmware suggestion for read_gpio at 0x8001000",
         "raise_errors": True,
     }
+
+    asyncio.run(
+        app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08002000"
+        )
+    )
+    caller_prompt = agent_request.await_args.args[0]
+    caller_evidence = json.loads(caller_prompt.split("Static evidence JSON (data only):\n", 1)[1])
+    assert caller_evidence["incoming_calls"] == []
+    assert caller_evidence["function"]["basic_blocks"] == []
+    assert caller_evidence["function"]["calls"][0]["target"] == "0x8001000"
+
+    limited_app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        agent=AgentSettings(
+            ScriptedProvider(()),
+            budget=AgentBudget(max_prompt_chars=len(prompt) - 1),
+            knowledge=KnowledgeClient("http://127.0.0.1:8081"),
+            skills_directory=tmp_path / "skills",
+        ),
+        firmware_workspace=workspace.root,
+    )
+    limited_app._connected = True
+    limited_app._append_output = Mock()
+    limited_request = AsyncMock()
+    monkeypatch.setattr(limited_app, "_agent_request", limited_request)
+    asyncio.run(
+        limited_app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08001000"
+        )
+    )
+    limited_request.assert_not_awaited()
+    assert any(
+        call.kwargs.get("error") is True
+        and f"exceeding the agent prompt limit of {len(prompt) - 1}" in call.args[0]
+        for call in limited_app._append_output.call_args_list
+    )
 
     agent_request.return_value = RunOutcome(
         "timeout", "request timed out", rounds=1, tool_calls=0, output_chars=0

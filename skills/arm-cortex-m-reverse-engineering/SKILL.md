@@ -137,6 +137,14 @@ Never invent a toolkit command, option or feature. Optional disassembly
 support must be checked for installation and must not be mistaken for
 complete decompilation or automatic function reconstruction.
 
+The dashboard also provides manual `firmware` commands for local image import,
+optional headless Ghidra analysis, function browsing, SVD correlation and
+suggest-only LLM interpretation. See `references/15-analysis-workflows.md`
+and `references/08-peripheral-reverse-engineering.md` for current syntax and
+limitations. These are dashboard commands, not agent tool names: use them
+only through the dashboard manual command input, or ask the operator to run
+them if that input is unavailable.
+
 ## Tool selection
 
 Use only tools that are available and useful. Possible tools include GDB,

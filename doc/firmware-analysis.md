@@ -231,7 +231,12 @@ an LLM-assisted role and name suggestion for one analyzed function entry
 address. It requires `--llm`, `--llm-skills`, `--knowledge-url`, and a dashboard
 connection to pyGdbServer for the existing agent context; the command itself
 does not read target memory. The selected function's disassembly operands,
-references, calls, and SVD-correlated evidence are sent to the configured LLM.
+references, calls, basic blocks, statically known callers, and SVD-correlated
+evidence are sent to the configured LLM, together with the analysis input
+digest. Calls and control-flow edges are provider observations and may be
+incomplete; their listing order does not prove a runtime execution sequence.
+When the complete evidence exceeds the agent prompt limit, the command reports
+an error rather than sending a silently truncated profile.
 The agent is asked to inspect applicable skills and retrieve relevant RAG
 documentation, then distinguish static facts, interpretations, and hypotheses
 with confidence and citations. Device-family knowledge is not hard-coded in

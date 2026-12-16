@@ -29,6 +29,34 @@ When an SVD is available:
 An SVD may be incomplete, inaccurate or intended for a related device.
 Treat it as evidence, not infallible truth.
 
+### Dashboard firmware correlation and suggestions
+
+From the dashboard's manual command input, after importing and analyzing an
+image:
+
+```text
+firmware correlate IMAGE_ID RESULT_FILE SVD_FILE
+firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS
+```
+
+`RESULT_FILE` is inside the selected image's `analysis/` directory, for example
+`ghidra-v1.json`. The SVD path refers to the dashboard host. Correlation is
+local, uses provider-resolved references and requires neither Ghidra nor a
+connected target. Unmatched references and ambiguous SVD mappings remain
+evidence to investigate, not proof of actual accesses. Field candidates do
+not identify which bits a particular instruction accessed.
+
+The suggestion command requires an enabled LLM, `--llm-skills`,
+`--knowledge-url`, and a connection to pyGdbServer. It sends the selected
+function's static evidence, known callers and control flow to the configured
+provider. It does not rename the function or modify Ghidra. A model may use
+skills and retrieve documentation; verify which sources were actually
+retrieved, cite them accurately and report uncertainty. Static call and CFG
+edges may be incomplete, and list order is not a proven runtime sequence.
+Do not guess a device family from generic register names. If the evidence
+exceeds the agent prompt limit, the command reports an error instead of
+sending a partial profile.
+
 ## Initialization sequence
 
 Reconstruct, where present:

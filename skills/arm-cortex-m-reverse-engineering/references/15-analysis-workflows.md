@@ -3,6 +3,34 @@
 Choose a workflow based on available evidence. Adapt it rather than
 blindly executing every step. Check tool availability and target safety.
 
+## Dashboard firmware commands
+
+These are entered in the dashboard's manual command input, not called as
+agent tools. Inspect `firmware help` for the installed version.
+
+```text
+firmware import FILE [--address ADDRESS]
+firmware list
+firmware analyze IMAGE_ID
+firmware functions IMAGE_ID [FILTER]
+firmware decompile IMAGE_ID ADDRESS
+firmware correlate IMAGE_ID RESULT_FILE SVD_FILE
+firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS
+```
+
+Import accepts ELF or BIN; BIN requires `--address`. Analysis and
+decompilation require the optional `--enable-ghidra` integration and use
+PyGhidra headlessly, without opening Ghidra's graphical interface. The
+correlation and suggestion commands are described in
+`08-peripheral-reverse-engineering.md`.
+
+With a stopped target, `firmware candidates` checks server-declared Flash
+ranges and `firmware dump REGION_INDEX` explicitly acquires a selected
+qualified region; review the reported evidence first. A qualified range is
+not proof that every byte is readable, and unreadable blocks are recorded.
+Import, analysis and correlation can be done without a target connection;
+suggestions currently require a pyGdbServer connection for the agent context.
+
 ## A. Unknown raw firmware image
 
 1. Identify format, size and hash.
