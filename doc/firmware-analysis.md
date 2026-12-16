@@ -1,0 +1,117 @@
+<!--
+SPDX-FileType: DOCUMENTATION
+SPDX-FileCopyrightText: 2026 H2Lab Development Team
+SPDX-License-Identifier: Apache-2.0
+-->
+# Firmware acquisition and analysis
+
+This chapter records the milestone 1 architecture and the versioned contracts
+for firmware acquisition, import and optional static analysis. It deliberately
+reuses the existing memory-map, target-memory, file-transfer and ELF facilities.
+
+## Existing extension points
+
+- `pyGdbToolkit.memmap` combines GDB-server memory-map declarations, allocated
+  ELF sections, SVD register envelopes and architecture-owned runtime evidence.
+  These sources retain their provenance: ELF sections and architecture windows
+  are not physical-memory declarations, and SVD envelopes are not dumpable
+  regions. A GDB-server `flash` declaration is a candidate, not proof that the
+  whole range exists or is readable. The existing `memmap discover --verify`
+  samples declared endpoints; it does not prove continuity.
+- `pyGdbToolkit.target_memory.TargetMemoryReader` performs exact reads and
+  reports access failures as `TargetReadError`. It is the target-access
+  boundary to reuse for bounded dump blocks.
+- `pyGdbServer` already exposes JSON-RPC 2.0 over WebSocket and workspace file
+  transfer. Workspace downloads are chunked; uploads are single-request and
+  limited to 5 MiB. RTOS project staging has a separate manifest-constrained,
+  chunked protocol and must not be repurposed as an unrestricted firmware API.
+- The dashboard's `project` command transfers declared RTOS build artifacts.
+  `ElfInspector` analyzes those local ELF artifacts with `pyelftools`; it is
+  not a general firmware importer. Optional Capstone support only disassembles
+  explicitly supplied Thumb bytes. There is currently no Ghidra integration.
+- Dashboard skills and pyGdbKnowledge are optional LLM-facing facilities.
+  Neither is required to acquire or import an image, or to run static analysis.
+
+## Responsibilities
+
+1. **`pyGdbToolkit`** qualifies dump candidates using existing memory-map
+   evidence and performs bounded, exact reads only within accepted ranges. It
+   does not scan address space, read SVD/MMIO regions, infer physical capacity,
+   or turn failed reads into data.
+2. **`pyGdbServer`** exposes the target-side operations through bounded,
+   versioned JSON-RPC methods. It transports data and explicit read outcomes;
+   it does not depend on Ghidra, LLMs or RAG.
+3. **`silicore-dashboard`** owns the local firmware workspace, imports local
+   ELF/BIN artifacts, persists manifests and acquired data, and orchestrates
+   optional analysis providers.
+4. **Ghidra** is an optional dashboard-side provider. Its installation and
+   execution are checked only when enabled. Its output is normalized into a
+   Silicore-owned JSON contract, not exposed as a Ghidra-specific dependency
+   of the server or toolkit.
+
+## Firmware image manifest, schema version 1
+
+Every imported or acquired image has a UTF-8 JSON manifest with
+`schema_version: 1`. Addresses and sizes are non-negative JSON integers;
+address ranges are half-open. SHA-256 values are lowercase hexadecimal.
+Paths are relative to the manifest and must remain inside the firmware
+workspace. `image_id` is an opaque identifier generated once when the
+manifest is created.
+
+```json
+{
+  "schema_version": 1,
+  "image_id": "b51e8f20-0c8b-4ba7-8ef6-241e098e6166",
+  "created_at": "UTC timestamp",
+  "origin": {"kind": "import", "source": "local path"},
+  "target": {"architecture": null, "vendor": null, "soc": null},
+  "artifacts": [
+    {"path": "image.elf", "format": "elf", "size": 1234, "sha256": "..."}
+  ],
+  "regions": [
+    {
+      "start": 134217728,
+      "end": 134221824,
+      "kind": "flash",
+      "source": "gdb-server",
+      "qualification": {"status": "verified", "evidence": []},
+      "status": "partial",
+      "segments": [
+        {"start": 134217728, "size": 1024, "path": "segments/0.bin", "sha256": "..."}
+      ],
+      "unreadable": [
+        {"start": 134218752, "size": 256, "error": "target read failed"}
+      ]
+    }
+  ]
+}
+```
+
+For imports, `artifacts` records the original file and its digest. ELF
+`PT_LOAD` segments may describe load addresses, but do not claim the same
+contents are present on a connected target. A raw BIN requires an explicit
+load address before it can be placed in the address map. For target dumps,
+`segments` contains only bytes successfully read. An unreadable block is
+represented by its address, size and error in `unreadable`; it is never filled
+with zeroes or other substitute bytes. Segment files are hashed independently,
+and their address ranges must not overlap.
+
+The existing `MemoryRegion` is the canonical declared-range type; the
+manifest adds acquisition outcome and artifact references rather than
+redefining memory-map semantics. In particular, `qualification.status` is
+evidence about dump eligibility, not a claim that every address in the range
+is readable.
+
+## Static-analysis result, schema version 1
+
+Provider output is JSON with `schema_version: 1`, a provider identifier, the
+input image identity/digest and normalized program metadata. Each function
+contains its start/end address, name, instructions, memory references, calls
+and basic blocks with successor addresses. Instruction records preserve
+address, bytes, mnemonic and operands; references preserve source instruction,
+target address and reference kind. Decompilation is not part of the initial
+export and may be requested separately. Consumers must reject unsupported
+schema versions instead of guessing at fields.
+
+The export describes static analysis of the selected image only. It must not
+be presented as evidence of live target contents or actual hardware accesses.
