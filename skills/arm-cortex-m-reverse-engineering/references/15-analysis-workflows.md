@@ -50,7 +50,10 @@ its native project.
 Use `firmware_hardware_evidence` with `peripherals`, `matches` and `unmatched`
 views to correlate the saved result with the SVD loaded in GDB. Each page
 requires approval: pass its `snapshot` with `next_offset` to continue, and
-restart if the evidence changes. When no SVD is loaded, use `references` for
+restart if the evidence changes. A firmware input digest mismatch blocks
+evidence: inspect the image and regenerate the analysis before proceeding.
+Matching digests do not prove the image is running on the target. When no SVD
+is loaded, use `references` for
 raw static addresses and consult relevant skills and RAG documentation rather
 than guessing a device family. Treat mappings and field candidates as
 hypotheses about static references, not proof of runtime usage; verify that the

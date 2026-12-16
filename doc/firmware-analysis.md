@@ -128,6 +128,28 @@ target address and reference kind. Decompilation is not part of the initial
 export and may be requested separately. Consumers must reject unsupported
 schema versions instead of guessing at fields.
 
+For version 1, every provider must set `input.sha256` as follows:
+
+- ELF: the SHA-256 of the entire ELF artifact.
+- BIN or target dump: SHA-256 of the bytes
+  `silicore-firmware-segments-v1\0`, followed by each readable segment in
+  ascending start-address order. Each segment contributes its start address
+  and size as unsigned 64-bit big-endian integers, followed by the 32 raw
+  bytes of its content SHA-256. Segments must not overlap.
+
+The dashboard revalidates the current manifest and artifact/segment bytes and
+compares this digest and image ID before publishing a provider result or using
+a saved result for correlation, suggestions or agent hardware evidence.
+Existing Ghidra results use this same digest and remain compatible if their
+image is unchanged. Older or third-party results with a different digest
+convention cannot be verified and must be regenerated with a conforming
+provider. A mismatch prevents publication or evidence disclosure; an
+in-progress analysis may nevertheless already have changed its native
+provider project. These checks are not signatures and cannot prove that a
+provider actually analyzed the declared input or that the image matches a
+live target. They validate the image at the time it is read, not against
+subsequent external modifications.
+
 The export describes static analysis of the selected image only. It must not
 be presented as evidence of live target contents or actual hardware accesses.
 
@@ -278,8 +300,9 @@ register matches, operation, instruction addresses, confidence, evidence and
 candidate fields, as well as unmatched references in their own view. These are
 static observations, not proof of execution or field-level access; the loaded
 SVD must be checked against the analyzed device. The result includes the
-provider's input digest and a digest of the saved analysis result, but does not
-revalidate the provider's input digest against the current image.
+verified input digest and a digest of the saved analysis result. An image
+change that alters the analysis input invalidates saved evidence, including
+subsequent pages.
 
 The dashboard's capture selector and **Send dump to agent** button are separate
 from this firmware workspace: they handle small, temporary `capture-thumb`

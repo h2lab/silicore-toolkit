@@ -10,6 +10,7 @@ from typing import Any
 
 from silicore_analysis import correlate_mmio, import_provider_result
 from silicore_analysis.model import FirmwareAnalysis
+from silicore_dashboard.analysis import verify_analysis_input
 from silicore_dashboard.firmware import FirmwareImage
 
 from .contracts import JsonObject, JsonValue
@@ -37,8 +38,7 @@ def load_firmware_analysis(image: FirmwareImage, provider: str) -> tuple[Firmwar
             "firmware analysis result must remain inside its image directory"
         ) from error
     analysis = import_provider_result(document)
-    if analysis.image_id != image.image_id or analysis.provider != provider:
-        raise ValueError("analysis result does not match the selected image and provider")
+    verify_analysis_input(image, analysis, provider)
     return analysis, hashlib.sha256(data).hexdigest()
 
 
@@ -175,8 +175,8 @@ def firmware_evidence_page(
         "note": (
             "Static provider references and SVD mappings are not proof of runtime access; "
             "field candidates do not prove field-level accesses. Verify that the loaded SVD "
-            "matches the analyzed firmware. The provider input digest is not revalidated "
-            "against the current image."
+            "matches the analyzed firmware. The analysis input digest was verified against "
+            "the current image."
         ),
     }
     if len(json.dumps(page, ensure_ascii=True).encode("ascii")) > _MAX_PAGE_BYTES:

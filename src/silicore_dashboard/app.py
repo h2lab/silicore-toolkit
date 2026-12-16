@@ -39,6 +39,7 @@ from .analysis import (
     AnalysisInteractionProvider,
     AnalysisProvider,
     save_analysis_result,
+    verify_analysis_input,
 )
 from .firmware import (
     FirmwareWorkspace,
@@ -1345,8 +1346,7 @@ class SilicoreDashboardApp(App[None]):
                     analysis = await asyncio.to_thread(import_provider_result, result_data)
                 except AnalysisImportError as error:
                     raise AnalysisError(f"invalid provider analysis result: {error}") from error
-                if analysis.image_id != selected_image.image_id:
-                    raise AnalysisError("analysis result belongs to a different firmware image")
+                await asyncio.to_thread(verify_analysis_input, selected_image, analysis)
                 svd_path = Path(arguments[3]).expanduser()
                 try:
                     device = await asyncio.to_thread(load_svd_device, svd_path)

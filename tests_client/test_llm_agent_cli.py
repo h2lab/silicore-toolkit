@@ -18,7 +18,7 @@ import pytest
 from textual.widgets import Input, Select, Static
 
 from silicore_dashboard.audit import AuditContextManager
-from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace
+from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.approval_screen import ApprovalScreen
 from silicore_dashboard.llm.confidentiality import TEST_DATA_WARNING, Redactor
@@ -364,8 +364,28 @@ def test_agent_can_analyze_and_decompile_without_project(tmp_path: Path) -> None
 
         def analyze(self, image: FirmwareImage) -> JsonObject:
             return {
-                "functions": [{"name": "Reset_Handler"}],
-                "program": {"language_id": "ARM:LE:32:Cortex"},
+                "schema_version": 1,
+                "provider": self.provider_id,
+                "input": {"image_id": image.image_id, "sha256": firmware_input_digest(image)},
+                "program": {
+                    "name": "firmware",
+                    "format": "raw",
+                    "language_id": "ARM:LE:32:Cortex",
+                    "compiler_spec_id": "default",
+                    "endianness": "little",
+                    "image_base": 0x08000000,
+                },
+                "functions": [
+                    {
+                        "start": 0x08000000,
+                        "end": 0x08000004,
+                        "name": "Reset_Handler",
+                        "instructions": [],
+                        "memory_references": [],
+                        "calls": [],
+                        "basic_blocks": [],
+                    }
+                ],
             }
 
         def list_functions(
@@ -431,7 +451,20 @@ def test_dashboard_approves_agent_firmware_analysis(tmp_path: Path) -> None:
         provider_id = "ghidra"
 
         def analyze(self, image: FirmwareImage) -> JsonObject:
-            return {"functions": [], "program": {"language_id": "ARM:LE:32:Cortex"}}
+            return {
+                "schema_version": 1,
+                "provider": self.provider_id,
+                "input": {"image_id": image.image_id, "sha256": firmware_input_digest(image)},
+                "program": {
+                    "name": "firmware",
+                    "format": "raw",
+                    "language_id": "ARM:LE:32:Cortex",
+                    "compiler_spec_id": "default",
+                    "endianness": "little",
+                    "image_base": 0x08000000,
+                },
+                "functions": [],
+            }
 
     async def exercise() -> None:
         source = tmp_path / "firmware.bin"
@@ -473,7 +506,7 @@ def test_agent_identifies_svd_mapped_peripherals_without_project(
             return {
                 "schema_version": 1,
                 "provider": self.provider_id,
-                "input": {"image_id": image.image_id, "sha256": "a" * 64},
+                "input": {"image_id": image.image_id, "sha256": firmware_input_digest(image)},
                 "program": {
                     "name": "fw",
                     "format": "raw",

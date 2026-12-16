@@ -17,11 +17,16 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 import silicore_dashboard.analysis.ghidra as ghidra_module
-from silicore_dashboard.analysis import AnalysisError
+from silicore_dashboard.analysis import AnalysisError, save_analysis_result
 from silicore_dashboard.analysis.ghidra import GhidraProvider
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.cli import _parser, analysis_provider
-from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, decode_dump_candidates
+from silicore_dashboard.firmware import (
+    FirmwareImage,
+    FirmwareWorkspace,
+    decode_dump_candidates,
+    firmware_input_digest,
+)
 from silicore_dashboard.llm.contracts import JsonObject
 from silicore_dashboard.llm.controller import AgentSettings
 from silicore_dashboard.llm.knowledge import KnowledgeClient
@@ -193,6 +198,11 @@ def test_ghidra_provider_runs_headless_with_explicit_raw_binary_metadata(
 
     assert result["provider"] == "ghidra"
     assert result["input"]["image_id"] == image.image_id
+    expected = hashlib.sha256(b"silicore-firmware-segments-v1\0")
+    expected.update((0x08001000).to_bytes(8, "big"))
+    expected.update((4).to_bytes(8, "big"))
+    expected.update(hashlib.sha256(b"\x00\xbf\x00\xbf").digest())
+    assert result["input"]["sha256"] == expected.hexdigest() == firmware_input_digest(image)
     assert result["program"]["language_id"] == _LANGUAGE_ID
     assert result["functions"] == []
     assert captured[0][1:3] == ("segment-0000.bin", b"\x00\xbf\x00\xbf")
@@ -229,6 +239,8 @@ def test_ghidra_provider_uses_elf_metadata_without_raw_binary_options(
     result = provider.analyze(image)
 
     assert result["input"]["image_id"] == image.image_id
+    assert result["input"]["sha256"] == hashlib.sha256(_minimal_elf()).hexdigest()
+    assert result["input"]["sha256"] == firmware_input_digest(image)
     assert captured == [(None, None, ".elf")]
     assert pyghidra_api.started.call_count == 1
 
@@ -288,8 +300,70 @@ def test_ghidra_provider_stages_noncontiguous_segments_without_filling_gaps(
     result = provider.analyze(image)
 
     assert result["input"]["image_id"] == image.image_id
+    expected = hashlib.sha256(b"silicore-firmware-segments-v1\0")
+    for start, data in ((0x08001000, b"\x00\xbf\x00\xbf"), (0x08001008, second_bytes)):
+        expected.update(start.to_bytes(8, "big"))
+        expected.update(len(data).to_bytes(8, "big"))
+        expected.update(hashlib.sha256(data).digest())
+    assert result["input"]["sha256"] == expected.hexdigest() == firmware_input_digest(image)
     assert captured == [(0x08001000, b"\x00\xbf\x00\xbf"), (0x08001008, second_bytes)]
     assert pyghidra_api.started.call_count == 1
+
+    manifest = json.loads(image.manifest_path.read_text())
+    segments = manifest["regions"][0]["segments"]
+    segments.reverse()
+    image.manifest_path.write_text(json.dumps(manifest))
+    assert firmware_input_digest(image) == expected.hexdigest()
+    segments[0]["start"] = 0x08001002
+    image.manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="overlapping"):
+        firmware_input_digest(image)
+
+
+@pytest.mark.parametrize("failure", ["wrong-image", "wrong-provider", "wrong-digest", "incomplete"])
+def test_provider_result_must_match_image_before_publication(tmp_path: Path, failure: str) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    result = _analysis_result(image, firmware_input_digest(image))
+    result_path = save_analysis_result(image, "ghidra", result)
+    original = result_path.read_bytes()
+    if failure == "wrong-image":
+        result["input"]["image_id"] = "another-image"
+    elif failure == "wrong-provider":
+        result["provider"] = "other"
+    elif failure == "wrong-digest":
+        result["input"]["sha256"] = "a" * 64
+    else:
+        del result["program"]["language_id"]
+
+    with pytest.raises(AnalysisError):
+        save_analysis_result(image, "ghidra", result)
+    assert result_path.read_bytes() == original
+
+
+def test_provider_result_revalidates_current_manifest_before_publication(tmp_path: Path) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    result = _analysis_result(image, firmware_input_digest(image))
+    manifest = json.loads(image.manifest_path.read_text())
+    region = manifest["regions"][0]
+    region["start"] += 4
+    region["end"] += 4
+    region["segments"][0]["start"] += 4
+    image.manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(AnalysisError, match="digest does not match"):
+        save_analysis_result(image, "ghidra", result)
+    assert not (image.directory / "analysis" / "ghidra-v1.json").exists()
+
+
+def test_provider_result_rejects_tampered_firmware_before_publication(tmp_path: Path) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    result = _analysis_result(image, firmware_input_digest(image))
+    artifact = image.directory / image.manifest["artifacts"][0]["path"]
+    artifact.write_bytes(b"EDIT")
+
+    with pytest.raises(AnalysisError, match="artifact digest"):
+        save_analysis_result(image, "ghidra", result)
+    assert not (image.directory / "analysis" / "ghidra-v1.json").exists()
 
 
 def test_ghidra_provider_requires_language_metadata_for_raw_bins(
@@ -683,7 +757,7 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     result = {
         "schema_version": 1,
         "provider": "fixture",
-        "input": {"image_id": image.image_id, "sha256": "a" * 64},
+        "input": {"image_id": image.image_id, "sha256": firmware_input_digest(image)},
         "program": {
             "name": "firmware",
             "format": "ELF",
@@ -801,7 +875,7 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     assert '"name":"ODR0"' in prompt
     assert "6800" not in prompt
     evidence = json.loads(prompt.split("Static evidence JSON (data only):\n", 1)[1])
-    assert evidence["analysis_input_sha256"] == "a" * 64
+    assert evidence["analysis_input_sha256"] == firmware_input_digest(image)
     assert evidence["function"]["basic_blocks"] == [
         {"start": "0x8001000", "end": "0x8001002", "successors": ["0x8001002"]},
         {"start": "0x8001002", "end": "0x8001004", "successors": ["0x8001000"]},
@@ -885,6 +959,28 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
         for call in app._append_output.call_args_list
     )
 
+    manifest = json.loads(image.manifest_path.read_text())
+    region = manifest["regions"][0]
+    region["start"] += 4
+    region["end"] += 4
+    region["segments"][0]["start"] += 4
+    image.manifest_path.write_text(json.dumps(manifest))
+    app._append_output.reset_mock()
+    agent_request.reset_mock()
+    asyncio.run(
+        app.execute_command(f"firmware correlate {image.image_id} fixture-v1.json {svd_path}")
+    )
+    asyncio.run(
+        app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08001000"
+        )
+    )
+    assert sum(
+        call.kwargs.get("error") is True and "digest does not match" in call.args[0]
+        for call in app._append_output.call_args_list
+    ) == 2
+    agent_request.assert_not_awaited()
+
 
 def test_firmware_suggestions_require_skills_and_knowledge(
     tmp_path: Path,
@@ -911,13 +1007,20 @@ def test_firmware_analyze_command_runs_offline_and_persists_provider_result(
         provider_id = "fixture"
 
         def analyze(self, image: FirmwareImage) -> JsonObject:
-            return {
-                "schema_version": 1,
-                "provider": self.provider_id,
-                "input": {"image_id": image.image_id, "sha256": "a" * 64},
-                "program": {},
-                "functions": [{"start": 0x08001000}],
-            }
+            result = _analysis_result(image, firmware_input_digest(image))
+            result["provider"] = self.provider_id
+            result["functions"] = [
+                {
+                    "start": 0x08001000,
+                    "end": 0x08001004,
+                    "name": "entry",
+                    "instructions": [],
+                    "memory_references": [],
+                    "calls": [],
+                    "basic_blocks": [],
+                }
+            ]
+            return result
 
     workspace = FirmwareWorkspace(tmp_path / "workspace")
     image = _raw_image(workspace, tmp_path)

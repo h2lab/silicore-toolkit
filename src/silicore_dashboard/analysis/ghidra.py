@@ -20,7 +20,7 @@ from typing import Any, Generator
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from ..firmware import FirmwareImage
+from ..firmware import FirmwareError, FirmwareImage, firmware_segments_digest
 from ..llm.contracts import JsonObject, JsonValue
 from .provider import AnalysisError, AnalysisInteractionProvider
 
@@ -748,12 +748,12 @@ class GhidraProvider(AnalysisInteractionProvider):
 
     @staticmethod
     def _segments_digest(segments: list[_Segment]) -> str:
-        digest = sha256(b"silicore-firmware-segments-v1\0")
-        for segment in segments:
-            digest.update(segment.start.to_bytes(8, "big"))
-            digest.update(segment.size.to_bytes(8, "big"))
-            digest.update(bytes.fromhex(segment.digest))
-        return digest.hexdigest()
+        try:
+            return firmware_segments_digest(
+                (segment.start, segment.size, segment.digest) for segment in segments
+            )
+        except FirmwareError as error:
+            raise AnalysisError(str(error)) from error
 
     @staticmethod
     def _validate_result(value: object, image_id: str, input_digest: str) -> JsonObject:
