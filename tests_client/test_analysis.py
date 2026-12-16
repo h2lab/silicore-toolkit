@@ -4,15 +4,18 @@
 """Optional static-analysis provider and Ghidra CLI tests."""
 
 import asyncio
+from contextlib import nullcontext
 import hashlib
+import importlib
 import json
 from pathlib import Path
 import struct
-import sys
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+import silicore_dashboard.analysis.ghidra as ghidra_module
 from silicore_dashboard.analysis import AnalysisError
 from silicore_dashboard.analysis.ghidra import GhidraProvider
 from silicore_dashboard.app import SilicoreDashboardApp
@@ -24,68 +27,94 @@ from silicore_dashboard.llm.registry import default_registry
 _LANGUAGE_ID = "ARM:LE:32:v7"
 
 
-def _ghidra_result_script() -> str:
-    return f"""#!{sys.executable}
-import json
-from pathlib import Path
-import sys
+@pytest.fixture
+def pyghidra_api(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    class FakeJavaException(Exception):
+        pass
 
-arguments = sys.argv[1:]
-if "-import" not in arguments:
-    raise SystemExit("missing -import")
-if "-loader-baseAddr" in arguments:
-    index = arguments.index("-loader-baseAddr")
-    if arguments[index + 1] != "0x8001000":
-        raise SystemExit("incorrect BIN load address")
-if "-processor" in arguments:
-    index = arguments.index("-processor")
-    if arguments[index + 1] != "{_LANGUAGE_ID}":
-        raise SystemExit("incorrect Ghidra language ID")
-if arguments[arguments.index("-import") + 1].endswith(".elf"):
-    if "-processor" in arguments or "-loader-baseAddr" in arguments:
-        raise SystemExit("ELF metadata should select its loader and language")
-post_script = arguments.index("-postScript")
-script_arguments = arguments[post_script + 2:]
-if len(script_arguments) < 4:
-    raise SystemExit("missing exporter arguments")
-output = Path(script_arguments[0])
-image_id = script_arguments[1]
-input_digest = script_arguments[2]
-extra_count = int(script_arguments[3])
-if len(script_arguments) != 4 + extra_count * 5:
-    raise SystemExit("invalid extra-segment arguments")
-if extra_count:
-    if script_arguments[5] != "0x8001008":
-        raise SystemExit("incorrect extra-segment address")
-result = {{
-    "schema_version": 1,
-    "provider": "ghidra",
-    "input": {{"image_id": image_id, "sha256": input_digest}},
-    "program": {{
-        "name": "fixture",
-        "format": "Raw Binary",
-        "language_id": "{_LANGUAGE_ID}",
-        "compiler_spec_id": "default",
-        "endianness": "little",
-        "image_base": 0x8001000
-    }},
-    "functions": []
-}}
-output.write_text(json.dumps(result), encoding="utf-8")
-"""
+    api = SimpleNamespace(
+        started=Mock(return_value=True),
+        start=Mock(),
+        modules={},
+    )
+    real_import_module = importlib.import_module
+
+    def fake_import_module(name: str) -> object:
+        if name == "pyghidra":
+            return api
+        if name == "jpype":
+            return SimpleNamespace(JException=FakeJavaException)
+        if name in api.modules:
+            return api.modules[name]
+        return real_import_module(name)
+
+    monkeypatch.setattr(ghidra_module, "version", lambda _: "3.2.0")
+    monkeypatch.setattr(
+        ghidra_module, "importlib", SimpleNamespace(import_module=fake_import_module)
+    )
+    return api
 
 
-def _ghidra_home(root: Path, version: str = "11.0") -> Path:
+def _ghidra_home(root: Path, version: str = "12.0") -> Path:
     root.mkdir()
     (root / "Ghidra").mkdir()
-    (root / "support").mkdir()
     (root / "Ghidra" / "application.properties").write_text(
         f"application.version={version}\n", encoding="utf-8"
     )
-    launcher = root / "support" / "analyzeHeadless"
-    launcher.write_text(_ghidra_result_script(), encoding="utf-8")
-    launcher.chmod(0o755)
     return root
+
+
+def _analysis_result(image: FirmwareImage, input_digest: str) -> JsonObject:
+    return {
+        "schema_version": 1,
+        "provider": "ghidra",
+        "input": {"image_id": image.image_id, "sha256": input_digest},
+        "program": {
+            "name": "firmware",
+            "format": "Raw Binary",
+            "language_id": _LANGUAGE_ID,
+            "compiler_spec_id": "default",
+            "endianness": "little",
+            "image_base": 0x08001000,
+        },
+        "functions": [],
+    }
+
+
+class _Iterator:
+    def __init__(self, values: list[object]) -> None:
+        self._values = iter(values)
+        self._next: object | None = None
+        self._advance()
+
+    def _advance(self) -> None:
+        self._next = next(self._values, None)
+
+    def hasNext(self) -> bool:
+        return self._next is not None
+
+    def next(self) -> object:
+        value = self._next
+        if value is None:
+            raise StopIteration
+        self._advance()
+        return value
+
+
+def _function(name: str, address: int) -> Mock:
+    function = Mock()
+    entry_point = Mock()
+    entry_point.getOffset.return_value = address
+    function.getEntryPoint.return_value = entry_point
+    function.getName.return_value = name
+    return function
+
+
+def _set_program_context(api: SimpleNamespace, program: Mock) -> Mock:
+    project = Mock()
+    api.open_project = Mock(return_value=project)
+    api.program_context = Mock(side_effect=lambda *_: nullcontext(program))
+    return project
 
 
 def _raw_image(workspace: FirmwareWorkspace, tmp_path: Path) -> FirmwareImage:
@@ -122,12 +151,38 @@ def _minimal_elf() -> bytes:
 
 
 def test_ghidra_provider_runs_headless_with_explicit_raw_binary_metadata(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pyghidra_api: SimpleNamespace
 ) -> None:
     home = _ghidra_home(tmp_path / "ghidra")
     workspace = FirmwareWorkspace(tmp_path / "workspace")
     image = _raw_image(workspace, tmp_path)
     provider = GhidraProvider(home, _LANGUAGE_ID)
+    captured: list[tuple[object, ...]] = []
+
+    def analyze(
+        project_path: Path,
+        import_path: Path,
+        image_id: str,
+        input_digest: str,
+        language_id: str | None,
+        load_address: int | None,
+        extra_segments: tuple[object, ...],
+    ) -> JsonObject:
+        captured.append(
+            (
+                project_path,
+                import_path.name,
+                import_path.read_bytes(),
+                image_id,
+                input_digest,
+                language_id,
+                load_address,
+                extra_segments,
+            )
+        )
+        return _analysis_result(image, input_digest)
+
+    monkeypatch.setattr(provider, "_analyze_program", analyze)
 
     result = provider.analyze(image)
 
@@ -135,24 +190,46 @@ def test_ghidra_provider_runs_headless_with_explicit_raw_binary_metadata(
     assert result["input"]["image_id"] == image.image_id
     assert result["program"]["language_id"] == _LANGUAGE_ID
     assert result["functions"] == []
+    assert captured[0][1:3] == ("segment-0000.bin", b"\x00\xbf\x00\xbf")
+    assert captured[0][5:] == (_LANGUAGE_ID, 0x08001000, ())
+    assert captured[0][0] == image.directory / "analysis" / "ghidra" / captured[0][4]
+    assert pyghidra_api.started.call_count == 1
 
 
 def test_ghidra_provider_uses_elf_metadata_without_raw_binary_options(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pyghidra_api: SimpleNamespace
 ) -> None:
     home = _ghidra_home(tmp_path / "ghidra")
     workspace = FirmwareWorkspace(tmp_path / "workspace")
     source = tmp_path / "firmware.elf"
     source.write_bytes(_minimal_elf())
     image = workspace.import_image(source)
+    provider = GhidraProvider(home)
+    captured: list[tuple[str | None, int | None, str]] = []
 
-    result = GhidraProvider(home).analyze(image)
+    def analyze(
+        project_path: Path,
+        import_path: Path,
+        image_id: str,
+        input_digest: str,
+        language_id: str | None,
+        load_address: int | None,
+        extra_segments: tuple[object, ...],
+    ) -> JsonObject:
+        captured.append((language_id, load_address, import_path.suffix))
+        return _analysis_result(image, input_digest)
+
+    monkeypatch.setattr(provider, "_analyze_program", analyze)
+
+    result = provider.analyze(image)
 
     assert result["input"]["image_id"] == image.image_id
+    assert captured == [(None, None, ".elf")]
+    assert pyghidra_api.started.call_count == 1
 
 
 def test_ghidra_provider_stages_noncontiguous_segments_without_filling_gaps(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pyghidra_api: SimpleNamespace
 ) -> None:
     home = _ghidra_home(tmp_path / "ghidra")
     workspace = FirmwareWorkspace(tmp_path / "workspace")
@@ -182,13 +259,37 @@ def test_ghidra_provider_stages_noncontiguous_segments_without_filling_gaps(
     )
     image.manifest_path.write_text(json.dumps(image.manifest), encoding="utf-8")
     image = workspace.list_images()[0]
+    provider = GhidraProvider(home, _LANGUAGE_ID)
+    captured: list[tuple[int, bytes]] = []
 
-    result = GhidraProvider(home, _LANGUAGE_ID).analyze(image)
+    def analyze(
+        project_path: Path,
+        import_path: Path,
+        image_id: str,
+        input_digest: str,
+        language_id: str | None,
+        load_address: int | None,
+        extra_segments: tuple[object, ...],
+    ) -> JsonObject:
+        captured.append((load_address or 0, import_path.read_bytes()))
+        captured.extend(
+            (getattr(segment, "start"), getattr(segment, "path").read_bytes())
+            for segment in extra_segments
+        )
+        return _analysis_result(image, input_digest)
+
+    monkeypatch.setattr(provider, "_analyze_program", analyze)
+
+    result = provider.analyze(image)
 
     assert result["input"]["image_id"] == image.image_id
+    assert captured == [(0x08001000, b"\x00\xbf\x00\xbf"), (0x08001008, second_bytes)]
+    assert pyghidra_api.started.call_count == 1
 
 
-def test_ghidra_provider_requires_language_metadata_for_raw_bins(tmp_path: Path) -> None:
+def test_ghidra_provider_requires_language_metadata_for_raw_bins(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
     home = _ghidra_home(tmp_path / "ghidra")
     image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
 
@@ -196,15 +297,64 @@ def test_ghidra_provider_requires_language_metadata_for_raw_bins(tmp_path: Path)
         GhidraProvider(home).analyze(image)
 
 
-def test_ghidra_provider_rejects_incompatible_installation(tmp_path: Path) -> None:
-    home = _ghidra_home(tmp_path / "ghidra", "9.2")
+def test_ghidra_provider_persists_project_and_uses_raw_binary_base_address(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pyghidra_api: SimpleNamespace,
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    provider = GhidraProvider(home, _LANGUAGE_ID)
+    project = Mock()
+    project.getProjectData.return_value.getFile.return_value = None
+    pyghidra_api.open_project = Mock(return_value=project)
+    builder = Mock()
+    for method in ("project", "source", "name", "loaders", "language", "addLoaderArg"):
+        getattr(builder, method).return_value = builder
+    load_results = Mock()
+    builder.load.return_value = load_results
+    pyghidra_api.program_loader = Mock(return_value=builder)
+    program = Mock()
+    pyghidra_api.program_context = Mock(side_effect=lambda *_: nullcontext(program))
+    pyghidra_api.task_monitor = Mock(return_value=object())
+    pyghidra_api.modules["ghidra.program.util"] = SimpleNamespace(
+        GhidraProgramUtilities=SimpleNamespace(shouldAskToAnalyze=Mock(return_value=False))
+    )
+    monkeypatch.setattr(
+        provider, "_export_program", lambda _api, _program, _image_id, digest: _analysis_result(image, digest)
+    )
+    import_path = tmp_path / "firmware.bin"
+    import_path.write_bytes(b"\x00\xbf\x00\xbf")
 
-    with pytest.raises(AnalysisError, match="10.0 or newer"):
+    provider._analyze_program(
+        tmp_path / "project",
+        import_path,
+        image.image_id,
+        "a" * 64,
+        _LANGUAGE_ID,
+        0x08001000,
+        (),
+    )
+
+    builder.addLoaderArg.assert_called_once_with("baseAddr", "0x8001000")
+    load_results.save.assert_called_once_with(pyghidra_api.task_monitor.return_value)
+    load_results.close.assert_called_once()
+    program.save.assert_called_once()
+    project.save.assert_called_once()
+    project.close.assert_called_once()
+
+
+def test_ghidra_provider_rejects_incompatible_installation(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra", "11.0")
+
+    with pytest.raises(AnalysisError, match="12.0 or newer"):
         GhidraProvider(home)
 
 
 def test_ghidra_cli_is_opt_in_and_accepts_ghidra_home_environment(
-    tmp_path: Path,
+    tmp_path: Path, pyghidra_api: SimpleNamespace
 ) -> None:
     parser = _parser(default_registry())
     arguments = parser.parse_args([])
@@ -230,6 +380,112 @@ def test_ghidra_cli_rejects_path_without_explicit_enable(
         analysis_provider(parser, arguments, {})
 
     assert "--ghidra-home and --ghidra-language require --enable-ghidra" in capsys.readouterr().err
+
+
+def test_ghidra_provider_lists_filtered_functions_with_result_cap(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    provider = GhidraProvider(home, _LANGUAGE_ID)
+    program = Mock()
+    manager = program.getFunctionManager.return_value
+    functions = [_function(f"Reset_{index}", 0x08001000 + index * 4) for index in range(101)]
+    functions.append(_function("Other", 0x08002000))
+    manager.getFunctions.side_effect = lambda _: _Iterator(functions)
+    project = _set_program_context(pyghidra_api, program)
+
+    results, truncated = provider.list_functions(image, "rEsEt")
+
+    assert len(results) == 100
+    assert results[0] == {"address": 0x08001000, "name": "Reset_0"}
+    assert truncated
+    assert project.close.call_count == 1
+
+    results, truncated = provider.list_functions(image, "other")
+    assert results == [{"address": 0x08002000, "name": "Other"}]
+    assert not truncated
+    assert project.close.call_count == 2
+
+
+def test_ghidra_provider_decompiles_function_by_entry_address(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    provider = GhidraProvider(home, _LANGUAGE_ID)
+    program = Mock()
+    function = _function("main", 0x08001000)
+    program.getFunctionManager.return_value.getFunctionAt.return_value = function
+    _set_program_context(pyghidra_api, program)
+    decompiled_function = Mock()
+    decompiled_function.getC.return_value = "int main(void) { return 0; }"
+    results = Mock()
+    results.decompileCompleted.return_value = True
+    results.getDecompiledFunction.return_value = decompiled_function
+    decompiler = Mock()
+    decompiler.openProgram.return_value = True
+    decompiler.decompileFunction.return_value = results
+    pyghidra_api.modules["ghidra.app.decompiler"] = SimpleNamespace(
+        DecompInterface=Mock(return_value=decompiler)
+    )
+    pyghidra_api.task_monitor = Mock(return_value=object())
+
+    output = provider.decompile(image, "0x08001000")
+
+    assert output == "int main(void) { return 0; }"
+    decompiler.decompileFunction.assert_called_once_with(
+        function, 60, pyghidra_api.task_monitor.return_value
+    )
+    decompiler.dispose.assert_called_once()
+
+
+def test_ghidra_provider_rejects_invalid_decompile_address(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+
+    with pytest.raises(AnalysisError, match="invalid function address"):
+        provider.decompile(image, "not-an-address")
+
+
+def test_dashboard_routes_function_listing_and_decompilation(
+    tmp_path: Path,
+) -> None:
+    class InteractiveProvider:
+        provider_id = "fixture"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            return {}
+
+        def list_functions(
+            self, image: FirmwareImage, filter_text: str = ""
+        ) -> tuple[list[JsonObject], bool]:
+            assert filter_text == "Reset"
+            return [{"address": 0x08001000, "name": "Reset_Handler"}], False
+
+        def decompile(self, image: FirmwareImage, address: str) -> str:
+            assert address == "0x08001000"
+            return "void Reset_Handler(void) {}"
+
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        firmware_workspace=workspace.root,
+        analysis_provider=InteractiveProvider(),
+    )
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command(f"firmware functions {image.image_id} Reset"))
+    asyncio.run(app.execute_command(f"firmware decompile {image.image_id} 0x08001000"))
+
+    output = [call.args[0] for call in app._append_output.call_args_list]
+    assert "0x8001000  Reset_Handler" in output
+    assert "void Reset_Handler(void) {}" in output
 
 
 def test_firmware_analyze_command_runs_offline_and_persists_provider_result(

@@ -3,6 +3,16 @@
 
 """Optional static-analysis providers for local firmware images."""
 
-from .provider import AnalysisError, AnalysisProvider, save_analysis_result
+from .provider import (
+    AnalysisError,
+    AnalysisInteractionProvider,
+    AnalysisProvider,
+    save_analysis_result,
+)
 
-__all__ = ["AnalysisError", "AnalysisProvider", "save_analysis_result"]
+__all__ = [
+    "AnalysisError",
+    "AnalysisInteractionProvider",
+    "AnalysisProvider",
+    "save_analysis_result",
+]

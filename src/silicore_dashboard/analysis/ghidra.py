@@ -3,30 +3,35 @@
 
 """Ghidra Headless implementation of the dashboard analysis-provider contract."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+import importlib
+from importlib.metadata import PackageNotFoundError, version
 import json
 import math
-import os
 from pathlib import Path, PurePosixPath
 import re
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import RLock
+from typing import Any, Generator
 
 from jsonschema import Draft202012Validator, ValidationError
 
 from ..firmware import FirmwareImage
 from ..llm.contracts import JsonObject, JsonValue
-from .provider import AnalysisError
+from .provider import AnalysisError, AnalysisInteractionProvider
 
-_MINIMUM_GHIDRA_VERSION = (10, 0)
+_MINIMUM_GHIDRA_VERSION = (12, 0)
+_MINIMUM_PYGHIDRA_VERSION = (3, 2)
 _GHIDRA_VERSION = re.compile(r"^\s*application\.version\s*=\s*(\d+)\.(\d+)")
 _LANGUAGE_ID = re.compile(r"[A-Za-z0-9_.-]+:(?:LE|BE):[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+")
-_MAX_HEADLESS_SECONDS = 900
-_LOG_TAIL_SIZE = 8192
+_MAX_ANALYSIS_SECONDS = 900
+_DECOMPILER_TIMEOUT_SECONDS = 60
+_MAX_FUNCTION_RESULTS = 100
 _SCHEMA_NAME = "firmware-analysis-v1.schema.json"
-_SCRIPT_NAME = "ExportSilicoreAnalysis.java"
 
 
 @dataclass(frozen=True)
@@ -47,8 +52,15 @@ class _Segment:
     digest: str
 
 
-class GhidraProvider:
-    """Run Ghidra Headless locally and export a Silicore-owned JSON result."""
+@dataclass(frozen=True)
+class _StagedSegment:
+    path: Path
+    start: int
+    size: int
+
+
+class GhidraProvider(AnalysisInteractionProvider):
+    """Control headless Ghidra through PyGhidra and the dashboard."""
 
     provider_id = "ghidra"
 
@@ -69,20 +81,31 @@ class GhidraProvider:
             If the installation is missing, incompatible, or the language ID is malformed.
         """
         self.ghidra_home = ghidra_home.expanduser().resolve()
-        self.headless = self._validate_installation()
+        self._validate_installation()
+        try:
+            pyghidra_version = version("pyghidra")
+            self._pyghidra = importlib.import_module("pyghidra")
+            self._jpype = importlib.import_module("jpype")
+        except (ImportError, PackageNotFoundError) as error:
+            raise AnalysisError(
+                "PyGhidra is not installed; install the silicore-toolkit[ghidra] extra"
+            ) from error
+        pyghidra_version_match = re.match(r"^(\d+)\.(\d+)", pyghidra_version)
+        if (
+            pyghidra_version_match is None
+            or tuple(int(part) for part in pyghidra_version_match.groups())
+            < _MINIMUM_PYGHIDRA_VERSION
+        ):
+            raise AnalysisError(f"PyGhidra 3.2 or newer is required; found {pyghidra_version}")
         if language_id is not None and _LANGUAGE_ID.fullmatch(language_id) is None:
             raise AnalysisError(f"invalid Ghidra language ID: {language_id!r}")
         self.language_id = language_id
+        self._lock = RLock()
 
-    def _validate_installation(self) -> Path:
-        launcher = self.ghidra_home / "support" / "analyzeHeadless"
-        if os.name == "nt":
-            launcher = launcher.with_suffix(".bat")
+    def _validate_installation(self) -> None:
         properties = self.ghidra_home / "Ghidra" / "application.properties"
-        if not launcher.is_file():
-            raise AnalysisError(f"Ghidra Headless launcher not found: {launcher}")
-        if os.name != "nt" and not os.access(launcher, os.X_OK):
-            raise AnalysisError(f"Ghidra Headless launcher is not executable: {launcher}")
+        if not properties.is_file():
+            raise AnalysisError(f"Ghidra installation metadata not found: {properties}")
         try:
             properties_text = properties.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as error:
@@ -94,13 +117,9 @@ class GhidraProvider:
         if version < _MINIMUM_GHIDRA_VERSION:
             minimum = ".".join(str(part) for part in _MINIMUM_GHIDRA_VERSION)
             raise AnalysisError(f"Ghidra {minimum} or newer is required; found {version_match[0]}")
-        script = Path(__file__).with_name("ghidra_scripts") / _SCRIPT_NAME
-        if not script.is_file():
-            raise AnalysisError(f"Silicore's Ghidra exporter script is missing: {script}")
-        return launcher
 
     def analyze(self, image: FirmwareImage) -> JsonObject:
-        """Analyze a validated ELF/BIN firmware image using Ghidra Headless.
+        """Analyze a validated ELF/BIN firmware image through PyGhidra.
 
         Parameters
         ----------
@@ -121,7 +140,6 @@ class GhidraProvider:
         elf_artifacts = [artifact for artifact in artifacts.values() if artifact.format == "elf"]
         with TemporaryDirectory(prefix="silicore-ghidra-") as directory:
             temporary = Path(directory)
-            load_address: int | None = None
             if elf_artifacts:
                 if len(elf_artifacts) != 1 or len(artifacts) != 1:
                     raise AnalysisError("Ghidra analysis requires one unambiguous ELF artifact")
@@ -130,97 +148,410 @@ class GhidraProvider:
                 self._copy_verified_range(
                     artifact.path, import_path, 0, artifact.size, artifact.digest
                 )
-                processor = None
-                extra_segments: tuple[_Segment, ...] = ()
                 input_digest = artifact.digest
+                language_id = None
+                load_address = None
+                staged_segments: tuple[_StagedSegment, ...] = ()
             else:
                 segments = self._load_segments(image, artifacts)
                 if not segments:
                     raise AnalysisError("firmware image contains no readable binary segments")
-                processor = self._language_for_image(image)
-                primary, *remaining = segments
+                language_id = self._language_for_image(image)
+                staged: list[_StagedSegment] = []
+                for index, segment in enumerate(segments):
+                    staged_path = temporary / f"segment-{index:04d}.bin"
+                    self._copy_verified_range(
+                        segment.artifact.path,
+                        staged_path,
+                        segment.file_offset,
+                        segment.size,
+                        segment.digest,
+                    )
+                    staged.append(_StagedSegment(staged_path, segment.start, segment.size))
+                primary, *remaining = staged
+                import_path = primary.path
                 load_address = primary.start
-                import_path = temporary / "firmware.bin"
-                self._copy_verified_range(
-                    primary.artifact.path,
-                    import_path,
-                    primary.file_offset,
-                    primary.size,
-                    primary.digest,
-                )
-                extra_segments = tuple(remaining)
+                staged_segments = tuple(remaining)
                 input_digest = self._segments_digest(segments)
 
-            output_path = temporary / "analysis.json"
-            command = [
-                str(self.headless),
-                str(temporary),
-                "silicore-firmware-analysis",
-                "-import",
-                str(import_path),
-            ]
-            if processor is not None:
-                assert load_address is not None
-                command.extend(
-                    [
-                        "-loader",
-                        "Binary",
-                        "-loader-baseAddr",
-                        f"0x{load_address:x}",
-                        "-processor",
-                        processor,
-                    ]
-                )
-            command.extend(
-                [
-                    "-analysisTimeoutPerFile",
-                    str(_MAX_HEADLESS_SECONDS),
-                    "-scriptPath",
-                    str(Path(__file__).with_name("ghidra_scripts")),
-                    "-postScript",
-                    _SCRIPT_NAME,
-                    str(output_path),
-                    image.image_id,
-                    input_digest,
-                    str(len(extra_segments)),
-                ]
-            )
-            for segment in extra_segments:
-                command.extend(
-                    [
-                        str(segment.artifact.path),
-                        f"0x{segment.start:x}",
-                        str(segment.size),
-                        str(segment.file_offset),
-                        segment.digest,
-                    ]
-                )
-            log_path = temporary / "ghidra.log"
-            with log_path.open("w", encoding="utf-8") as log:
+            project_path = self._project_path(image, input_digest)
+            try:
+                project_path.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                raise AnalysisError(f"cannot create Ghidra project directory: {error}") from error
+            with self._lock:
+                self._start_runtime()
                 try:
-                    completed = subprocess.run(
-                        command,
-                        check=False,
-                        stdin=subprocess.DEVNULL,
-                        stdout=log,
-                        stderr=subprocess.STDOUT,
-                        timeout=_MAX_HEADLESS_SECONDS,
-                        cwd=temporary,
+                    result = self._analyze_program(
+                        project_path,
+                        import_path,
+                        image.image_id,
+                        input_digest,
+                        language_id,
+                        load_address,
+                        staged_segments,
                     )
-                except subprocess.TimeoutExpired as error:
-                    detail = self._log_tail(log_path)
-                    raise AnalysisError(
-                        f"Ghidra analysis exceeded {_MAX_HEADLESS_SECONDS} seconds. {detail}"
-                    ) from error
-                except OSError as error:
-                    raise AnalysisError(f"could not start Ghidra Headless: {error}") from error
-            if completed.returncode != 0:
-                detail = self._log_tail(log_path)
-                raise AnalysisError(
-                    f"Ghidra Headless exited with status {completed.returncode}. {detail}"
-                )
-            result = self._read_result(output_path)
+                except AnalysisError:
+                    raise
+                except self._external_errors as error:
+                    raise AnalysisError(f"PyGhidra analysis failed: {error}") from error
             return self._validate_result(result, image.image_id, input_digest)
+
+    def _start_runtime(self) -> None:
+        if self._pyghidra.started():
+            return
+        try:
+            self._pyghidra.start(install_dir=self.ghidra_home)
+        except self._external_errors as error:
+            raise AnalysisError(f"could not start PyGhidra in headless mode: {error}") from error
+
+    @property
+    def _external_errors(self) -> tuple[type[BaseException], ...]:
+        return (
+            ImportError,
+            OSError,
+            RuntimeError,
+            ValueError,
+            subprocess.SubprocessError,
+            self._jpype.JException,
+        )
+
+    def _analyze_program(
+        self,
+        project_path: Path,
+        import_path: Path,
+        image_id: str,
+        input_digest: str,
+        language_id: str | None,
+        load_address: int | None,
+        extra_segments: tuple[_StagedSegment, ...],
+    ) -> JsonObject:
+        api = self._pyghidra
+        program_name = "firmware"
+        program_path = f"/{program_name}"
+        project = api.open_project(project_path, "silicore", create=True)
+        try:
+            new_program = project.getProjectData().getFile(program_path) is None
+            if new_program:
+                loader = api.program_loader().project(project).source(str(import_path))
+                loader = loader.name(program_name)
+                if language_id is not None:
+                    if load_address is None:
+                        raise AnalysisError("raw binary load address is missing")
+                    loader = (
+                        loader.loaders("ghidra.app.util.opinion.BinaryLoader")
+                        .language(language_id)
+                        .addLoaderArg("baseAddr", f"0x{load_address:x}")
+                    )
+                load_results = loader.load()
+                try:
+                    load_results.save(api.task_monitor())
+                finally:
+                    load_results.close()
+
+            with api.program_context(project, program_path) as program:
+                if extra_segments:
+                    self._add_extra_segments(api, program, extra_segments)
+                program_utilities = importlib.import_module("ghidra.program.util")
+                program_utilities_class = getattr(program_utilities, "GhidraProgramUtilities")
+
+                if program_utilities_class.shouldAskToAnalyze(program):
+                    api.analyze(program, api.task_monitor(_MAX_ANALYSIS_SECONDS))
+                program.save("Silicore firmware analysis", api.task_monitor())
+                project.save()
+                return self._export_program(api, program, image_id, input_digest)
+        finally:
+            project.close()
+
+    @staticmethod
+    def _add_extra_segments(api: Any, program: Any, segments: tuple[_StagedSegment, ...]) -> None:
+        java_io = importlib.import_module("java.io")
+        file_input_stream = getattr(java_io, "FileInputStream")
+
+        memory = program.getMemory()
+        address_space = program.getAddressFactory().getDefaultAddressSpace()
+        with api.transaction(program, "Load discontiguous firmware segments"):
+            for index, segment in enumerate(segments, start=1):
+                address = address_space.getAddress(f"0x{segment.start:x}")
+                block_name = f"silicore_segment_{index:04d}"
+                existing = memory.getBlock(address)
+                if existing is not None:
+                    if (
+                        existing.getName() == block_name
+                        and existing.getStart().equals(address)
+                        and existing.getSize() == segment.size
+                    ):
+                        continue
+                    raise AnalysisError(
+                        f"firmware segment overlaps existing Ghidra memory at {address}"
+                    )
+                stream = file_input_stream(str(segment.path))
+                try:
+                    memory.createInitializedBlock(
+                        block_name,
+                        address,
+                        stream,
+                        segment.size,
+                        api.task_monitor(),
+                        False,
+                    )
+                finally:
+                    stream.close()
+
+    @staticmethod
+    def _export_program(api: Any, program: Any, image_id: str, input_digest: str) -> JsonObject:
+        language = program.getLanguage()
+        result: JsonObject = {
+            "schema_version": 1,
+            "provider": GhidraProvider.provider_id,
+            "input": {"image_id": image_id, "sha256": input_digest},
+            "program": {
+                "name": str(program.getName()),
+                "format": str(program.getExecutableFormat()),
+                "language_id": str(language.getLanguageID()),
+                "compiler_spec_id": str(program.getCompilerSpec().getCompilerSpecID()),
+                "endianness": "big" if language.isBigEndian() else "little",
+                "image_base": GhidraProvider._address(program.getImageBase()),
+            },
+        }
+        functions: list[JsonValue] = []
+        iterator = program.getFunctionManager().getFunctions(True)
+        while iterator.hasNext():
+            functions.append(GhidraProvider._export_function(api, program, iterator.next()))
+        result["functions"] = functions
+        return result
+
+    @staticmethod
+    def _export_function(api: Any, program: Any, function: Any) -> JsonObject:
+        body = function.getBody()
+        instructions: list[JsonValue] = []
+        memory_references: list[JsonValue] = []
+        calls: list[JsonValue] = []
+        iterator = program.getListing().getInstructions(body, True)
+        while iterator.hasNext():
+            instruction = iterator.next()
+            instruction_address = GhidraProvider._address(instruction.getAddress())
+            parsed_bytes = bytes(int(value) & 0xFF for value in instruction.getParsedBytes())
+            operands: list[JsonValue] = [
+                str(instruction.getDefaultOperandRepresentation(index))
+                for index in range(instruction.getNumOperands())
+            ]
+            instructions.append(
+                {
+                    "address": instruction_address,
+                    "bytes": parsed_bytes.hex(),
+                    "mnemonic": str(instruction.getMnemonicString()),
+                    "operands": operands,
+                }
+            )
+            for reference in instruction.getReferencesFrom():
+                reference_type = reference.getReferenceType()
+                target_address = reference.getToAddress()
+                if reference.isMemoryReference():
+                    memory_references.append(
+                        {
+                            "source": instruction_address,
+                            "target": GhidraProvider._address(target_address),
+                            "kind": str(reference_type.getName()),
+                        }
+                    )
+                if reference_type.isCall():
+                    target = program.getFunctionManager().getFunctionAt(target_address)
+                    calls.append(
+                        {
+                            "source": instruction_address,
+                            "target": GhidraProvider._address(target_address),
+                            "target_name": str(target.getName()) if target is not None else None,
+                        }
+                    )
+        result: JsonObject = {
+            "start": GhidraProvider._address(function.getEntryPoint()),
+            "end": GhidraProvider._address(body.getMaxAddress()) + 1,
+            "name": str(function.getName()),
+        }
+        result["instructions"] = instructions
+        result["memory_references"] = memory_references
+        result["calls"] = calls
+        result["basic_blocks"] = GhidraProvider._export_basic_blocks(api, program, body)
+        return result
+
+    @staticmethod
+    def _export_basic_blocks(api: Any, program: Any, body: Any) -> list[JsonValue]:
+        block_module = importlib.import_module("ghidra.program.model.block")
+        basic_block_model = getattr(block_module, "BasicBlockModel")
+
+        model = basic_block_model(program)
+        blocks = model.getCodeBlocksContaining(body, api.task_monitor())
+        result: list[JsonValue] = []
+        while blocks.hasNext():
+            block = blocks.next()
+            successors = block.getDestinations(api.task_monitor())
+            destinations: list[JsonValue] = []
+            while successors.hasNext():
+                destinations.append(
+                    GhidraProvider._address(successors.next().getDestinationAddress())
+                )
+            result_item: JsonObject = {
+                "start": GhidraProvider._address(block.getMinAddress()),
+                "end": GhidraProvider._address(block.getMaxAddress()) + 1,
+            }
+            result_item["successors"] = destinations
+            result.append(result_item)
+        return result
+
+    @staticmethod
+    def _address(address: Any) -> int:
+        value = int(address.getOffset())
+        return value if value >= 0 else value + (1 << 64)
+
+    def list_functions(
+        self, image: FirmwareImage, filter_text: str = ""
+    ) -> tuple[list[JsonObject], bool]:
+        """List analyzed functions, optionally filtering by a case-insensitive name.
+
+        Parameters
+        ----------
+        image : FirmwareImage
+            Image previously analyzed by this provider.
+        filter_text : str, default ""
+            Case-insensitive substring matched against function names.
+
+        Returns
+        -------
+        tuple[list[JsonObject], bool]
+            Function addresses and names, plus a flag indicating that results were truncated.
+
+        Raises
+        ------
+        AnalysisError
+            If no persistent Ghidra project exists or querying it fails.
+        """
+        with self._lock:
+            self._start_runtime()
+            try:
+                with self._program_context(image) as program:
+                    functions: list[JsonObject] = []
+                    needle = filter_text.casefold()
+                    iterator = program.getFunctionManager().getFunctions(True)
+                    truncated = False
+                    while iterator.hasNext():
+                        function = iterator.next()
+                        name = str(function.getName())
+                        if needle and needle not in name.casefold():
+                            continue
+                        if len(functions) == _MAX_FUNCTION_RESULTS:
+                            truncated = True
+                            break
+                        functions.append(
+                            {
+                                "address": self._address(function.getEntryPoint()),
+                                "name": name,
+                            }
+                        )
+                    return functions, truncated
+            except AnalysisError:
+                raise
+            except self._external_errors as error:
+                raise AnalysisError(f"could not list Ghidra functions: {error}") from error
+
+    def decompile(self, image: FirmwareImage, address: str) -> str:
+        """Return Ghidra's decompilation for the function at an entry address.
+
+        Parameters
+        ----------
+        image : FirmwareImage
+            Image previously analyzed by this provider.
+        address : str
+            Function entry address in hexadecimal (``0x...``) or decimal.
+
+        Returns
+        -------
+        str
+            C-like decompilation text produced by Ghidra.
+
+        Raises
+        ------
+        AnalysisError
+            If the address is invalid, no function starts there, or decompilation fails.
+        """
+        try:
+            numeric_address = int(address, 0) if address.lower().startswith("0x") else int(address)
+        except ValueError as error:
+            raise AnalysisError(f"invalid function address: {address!r}") from error
+        if not 0 <= numeric_address < 1 << 64:
+            raise AnalysisError(f"function address is outside the 64-bit address domain: {address}")
+
+        with self._lock:
+            self._start_runtime()
+            decompiler: Any | None = None
+            try:
+                with self._program_context(image) as program:
+                    address_space = program.getAddressFactory().getDefaultAddressSpace()
+                    function_address = address_space.getAddress(f"0x{numeric_address:x}")
+                    function = program.getFunctionManager().getFunctionAt(function_address)
+                    if function is None:
+                        raise AnalysisError(f"no function starts at address 0x{numeric_address:x}")
+                    decompiler_module = importlib.import_module("ghidra.app.decompiler")
+                    decompiler_class = getattr(decompiler_module, "DecompInterface")
+                    decompiler = decompiler_class()
+                    if not decompiler.openProgram(program):
+                        raise AnalysisError(
+                            "Ghidra's decompiler could not open the firmware program"
+                        )
+                    results = decompiler.decompileFunction(
+                        function,
+                        _DECOMPILER_TIMEOUT_SECONDS,
+                        self._pyghidra.task_monitor(_DECOMPILER_TIMEOUT_SECONDS),
+                    )
+                    if not results.decompileCompleted():
+                        raise AnalysisError(
+                            f"Ghidra decompilation failed: {results.getErrorMessage()}"
+                        )
+                    decompiled_function = results.getDecompiledFunction()
+                    if decompiled_function is None:
+                        raise AnalysisError("Ghidra returned no decompilation for the function")
+                    return str(decompiled_function.getC())
+            except AnalysisError:
+                raise
+            except self._external_errors as error:
+                raise AnalysisError(f"Ghidra decompilation failed: {error}") from error
+            finally:
+                if decompiler is not None:
+                    decompiler.dispose()
+
+    @contextmanager
+    def _program_context(self, image: FirmwareImage) -> Generator[Any, None, None]:
+        input_digest = self._image_digest(image)
+        project_path = self._project_path(image, input_digest)
+        project = None
+        try:
+            project = self._pyghidra.open_project(project_path, "silicore")
+            with self._pyghidra.program_context(project, "/firmware") as program:
+                yield program
+        except FileNotFoundError as error:
+            raise AnalysisError(
+                f"firmware image {image.image_id} has no Ghidra project; run "
+                f"`firmware analyze {image.image_id}` first"
+            ) from error
+        finally:
+            if project is not None:
+                project.close()
+
+    def _image_digest(self, image: FirmwareImage) -> str:
+        artifacts = self._load_artifacts(image)
+        elf_artifacts = [artifact for artifact in artifacts.values() if artifact.format == "elf"]
+        if elf_artifacts:
+            if len(elf_artifacts) != 1 or len(artifacts) != 1:
+                raise AnalysisError("Ghidra analysis requires one unambiguous ELF artifact")
+            return elf_artifacts[0].digest
+        segments = self._load_segments(image, artifacts)
+        if not segments:
+            raise AnalysisError("firmware image contains no readable binary segments")
+        return self._segments_digest(segments)
+
+    @staticmethod
+    def _project_path(image: FirmwareImage, input_digest: str) -> Path:
+        return image.directory / "analysis" / "ghidra" / input_digest
 
     def _load_artifacts(self, image: FirmwareImage) -> dict[str, _Artifact]:
         values = image.manifest.get("artifacts")
@@ -366,22 +697,6 @@ class GhidraProvider:
             digest.update(segment.size.to_bytes(8, "big"))
             digest.update(bytes.fromhex(segment.digest))
         return digest.hexdigest()
-
-    @staticmethod
-    def _log_tail(path: Path) -> str:
-        with path.open("rb") as source:
-            source.seek(0, os.SEEK_END)
-            length = source.tell()
-            source.seek(max(0, length - _LOG_TAIL_SIZE))
-            return source.read().decode("utf-8", errors="replace").strip()
-
-    @staticmethod
-    def _read_result(path: Path) -> object:
-        try:
-            with path.open("r", encoding="utf-8") as source:
-                return json.load(source)
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            raise AnalysisError(f"Ghidra did not produce valid JSON output: {error}") from error
 
     @staticmethod
     def _validate_result(value: object, image_id: str, input_digest: str) -> JsonObject:

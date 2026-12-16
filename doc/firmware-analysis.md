@@ -141,6 +141,8 @@ firmware import FILE [--address ADDRESS]
 firmware candidates
 firmware dump REGION_INDEX
 firmware analyze IMAGE_ID
+firmware functions IMAGE_ID [FILTER]
+firmware decompile IMAGE_ID ADDRESS
 ```
 
 `firmware list` and `firmware import` work without a target connection. ELF
@@ -159,22 +161,33 @@ Each block is checked against the candidate snapshot and current GDB context.
 Read errors are recorded and the remaining blocks are attempted; a transport
 or context failure aborts publication of the image.
 
-## Optional Ghidra analysis
+## Optional Ghidra analysis and reverse engineering
 
-Static analysis is opt-in and runs locally through Ghidra Headless; the
-dashboard and `pyGdbServer` do not require Ghidra for their normal operation.
-Enable it with `--enable-ghidra`, and provide either `--ghidra-home DIR` or the
-`GHIDRA_HOME` environment variable. Ghidra 10.0 or newer is required. ELF
-imports use Ghidra's ELF loader to determine the language and image base. Raw
-BIN images need a processor and byte-order language ID supplied using
-`--ghidra-language LANGUAGE_ID`, or recorded as
-`target.ghidra_language_id` in the image manifest.
+Ghidra is controlled locally through the PyGhidra Python API in headless mode;
+the dashboard does not launch Ghidra's graphical interface. The feature is
+opt-in, and neither the dashboard's normal operation nor `pyGdbServer`
+requires Ghidra. Install the optional Python dependency with
+`pip install silicore-toolkit[ghidra]`, then enable it with
+`--enable-ghidra` and provide `--ghidra-home DIR` or the `GHIDRA_HOME`
+environment variable. PyGhidra 3.2 requires Ghidra 12.0 or newer. Ghidra
+requires a compatible JDK; for example, the supplied Ghidra 12.2 distribution
+declares Java 25 as its minimum. `JAVA_HOME_OVERRIDE` can select that JDK.
+Raw BIN images additionally require a processor and byte-order language ID,
+provided by `--ghidra-language LANGUAGE_ID` or
+`target.ghidra_language_id` in the image manifest. ELF imports use Ghidra's
+ELF loader to determine the language and image base.
 
-When enabled, `firmware analyze IMAGE_ID` analyzes the selected local image
-without requiring a connected target. The versioned Silicore result is written
-to `analysis/ghidra-v1.json` in that image's workspace directory; repeating
-the command replaces the prior result atomically. Fragmented dumps are loaded
-as separate memory blocks, preserving unreadable gaps rather than filling
-them. Analysis has a 15-minute timeout. The export contains static
-disassembly, references, calls and control-flow blocks; it does not include
-decompilation or claim to describe live hardware state.
+`firmware analyze IMAGE_ID` analyzes the selected local image without a
+connected target. Its versioned Silicore result is written to
+`analysis/ghidra-v1.json`; the corresponding native Ghidra project is retained
+under `analysis/ghidra/` so subsequent reverse-engineering commands can reuse
+the analysis. Fragmented dumps are loaded as separate memory blocks, preserving
+unreadable gaps rather than filling them. Analysis has a 15-minute timeout.
+
+Use `firmware functions IMAGE_ID [FILTER]` to browse analyzed functions from
+the dashboard; results are capped at 100 and can be narrowed by a case-
+insensitive name filter. Use `firmware decompile IMAGE_ID ADDRESS` to display
+Ghidra's decompilation for a function entry address. These commands do not
+open a separate Ghidra window. The static export contains functions,
+instructions, references, calls and control-flow blocks; it does not claim to
+describe live hardware state.

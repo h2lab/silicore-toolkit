@@ -67,6 +67,9 @@ opencode = [
 disassembly = [
     "capstone>=5,<6",
 ]
+ghidra = [
+    "pyghidra>=3.2,<4",
+]
 dev = [
     "black",
     "flake8",
@@ -86,7 +89,6 @@ dev = [
 
 [tool.setuptools.package-data]
 silicore_dashboard = [
-    "analysis/ghidra_scripts/*.java",
     "schemas/audit-report-v1.schema.json",
     "schemas/firmware-analysis-v1.schema.json",
 ]

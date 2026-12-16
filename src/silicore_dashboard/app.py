@@ -21,7 +21,12 @@ from textual.widgets import Button, Footer, Header, Input, RichLog, Select, Stat
 
 from .audit import AuditContextManager
 from .audit_report import make_report, write_report
-from .analysis import AnalysisError, AnalysisProvider, save_analysis_result
+from .analysis import (
+    AnalysisError,
+    AnalysisInteractionProvider,
+    AnalysisProvider,
+    save_analysis_result,
+)
 from .firmware import (
     FirmwareWorkspace,
     decode_dump_candidates,
@@ -699,7 +704,7 @@ class SilicoreDashboardApp(App[None]):
         local_firmware = (
             len(words) > 1
             and words[0].lower() == "firmware"
-            and words[1].lower() in {"help", "import", "list", "analyze"}
+            and words[1].lower() in {"help", "import", "list", "analyze", "functions", "decompile"}
         )
         local = local or local_firmware
         if not self._connected and not local:
@@ -939,6 +944,8 @@ class SilicoreDashboardApp(App[None]):
                 "firmware candidates",
                 "firmware dump REGION_INDEX",
                 "firmware analyze IMAGE_ID (requires --enable-ghidra)",
+                "firmware functions IMAGE_ID [FILTER]",
+                "firmware decompile IMAGE_ID ADDRESS",
             ):
                 self._append_output(line)
             self._append_output(
@@ -1059,8 +1066,12 @@ class SilicoreDashboardApp(App[None]):
                 "unreadable": len(region["unreadable"]),
             }
 
-        if action == "analyze":
-            if len(arguments) != 2:
+        if action in {"analyze", "functions", "decompile"}:
+            if action == "functions" and len(arguments) not in (2, 3):
+                raise ValueError("Usage: firmware functions IMAGE_ID [FILTER]")
+            if action == "decompile" and len(arguments) != 3:
+                raise ValueError("Usage: firmware decompile IMAGE_ID ADDRESS")
+            if action == "analyze" and len(arguments) != 2:
                 raise ValueError("Usage: firmware analyze IMAGE_ID")
             provider = self._analysis_provider
             if provider is None:
@@ -1071,28 +1082,70 @@ class SilicoreDashboardApp(App[None]):
             )
             if selected_image is None:
                 raise ValueError(f"firmware image not found: {arguments[1]}")
-            result = await asyncio.to_thread(provider.analyze, selected_image)
-            functions = result.get("functions")
-            if not isinstance(functions, list):
-                raise AnalysisError("analysis provider returned a result without functions")
-            result_path = await asyncio.to_thread(
-                save_analysis_result, selected_image, provider.provider_id, result
+            if action == "analyze":
+                result = await asyncio.to_thread(provider.analyze, selected_image)
+                analysis_functions = result.get("functions")
+                if not isinstance(analysis_functions, list):
+                    raise AnalysisError("analysis provider returned a result without functions")
+                result_path = await asyncio.to_thread(
+                    save_analysis_result, selected_image, provider.provider_id, result
+                )
+                self._append_output(
+                    f"Analyzed {selected_image.image_id} with {provider.provider_id}: "
+                    f"{len(analysis_functions)} function(s)"
+                )
+                self._append_output(f"Analysis result: {result_path}")
+                return {
+                    "image_id": selected_image.image_id,
+                    "provider": provider.provider_id,
+                    "analysis": str(result_path),
+                    "functions": len(analysis_functions),
+                }
+
+            if not isinstance(provider, AnalysisInteractionProvider):
+                raise AnalysisError(
+                    f"analysis provider {provider.provider_id!r} does not support "
+                    "interactive reverse engineering"
+                )
+            if action == "functions":
+                filter_text = arguments[2] if len(arguments) == 3 else ""
+                functions, truncated = await asyncio.to_thread(
+                    provider.list_functions, selected_image, filter_text
+                )
+                function_results: list[JsonValue] = []
+                if not functions:
+                    self._append_output("No matching functions.")
+                for function in functions:
+                    function_address = function.get("address")
+                    function_name = function.get("name")
+                    if not isinstance(function_address, int) or not isinstance(function_name, str):
+                        raise AnalysisError("analysis provider returned an invalid function entry")
+                    self._append_output(f"{function_address:#x}  {function_name}")
+                    function_results.append(function)
+                if truncated:
+                    self._append_output(
+                        "Showing the first 100 matches; refine FILTER to narrow results."
+                    )
+                return {
+                    "image_id": selected_image.image_id,
+                    "functions": function_results,
+                    "truncated": truncated,
+                }
+
+            decompilation = await asyncio.to_thread(
+                provider.decompile, selected_image, arguments[2]
             )
-            self._append_output(
-                f"Analyzed {selected_image.image_id} with {provider.provider_id}: "
-                f"{len(functions)} function(s)"
-            )
-            self._append_output(f"Analysis result: {result_path}")
+            self._append_output(decompilation)
             return {
                 "image_id": selected_image.image_id,
-                "provider": provider.provider_id,
-                "analysis": str(result_path),
-                "functions": len(functions),
+                "address": arguments[2],
+                "decompilation": decompilation,
             }
 
         raise ValueError(
             "Usage: firmware list | import FILE [--address ADDRESS] | "
-            "candidates | dump REGION_INDEX | analyze IMAGE_ID"
+            "candidates | dump REGION_INDEX | analyze IMAGE_ID | "
+            "functions IMAGE_ID [FILTER] | decompile IMAGE_ID ADDRESS"
         )
 
     async def _execute_audit_command(self, command: str) -> bool:

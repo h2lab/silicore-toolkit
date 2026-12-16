@@ -4,9 +4,10 @@
 """Provider-neutral contracts and persistence for firmware analysis results."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 import re
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
 from ..firmware import FirmwareImage
@@ -42,6 +43,21 @@ class AnalysisProvider(Protocol):
         AnalysisError
             If analysis fails or the provider cannot produce a valid result.
         """
+        ...
+
+
+@runtime_checkable
+class AnalysisInteractionProvider(Protocol):
+    """Optional provider operations for reverse-engineering from the dashboard."""
+
+    def list_functions(
+        self, image: FirmwareImage, filter_text: str = ""
+    ) -> tuple[Sequence[JsonObject], bool]:
+        """Return matching functions and whether the result was truncated."""
+        ...
+
+    def decompile(self, image: FirmwareImage, address: str) -> str:
+        """Decompile the function starting at an address."""
         ...
 
 
