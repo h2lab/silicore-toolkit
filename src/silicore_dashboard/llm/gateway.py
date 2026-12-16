@@ -1441,12 +1441,14 @@ class ToolGateway:
         image_id, provider = arguments["image_id"], arguments["provider"]
         view, offset, limit = arguments["view"], arguments["offset"], arguments["limit"]
         snapshot = arguments.get("snapshot")
+        include_indirect = arguments["include_indirect"]
         if (
             not isinstance(image_id, str)
             or not isinstance(provider, str)
             or not isinstance(view, str)
             or not isinstance(offset, int)
             or not isinstance(limit, int)
+            or not isinstance(include_indirect, bool)
             or snapshot is not None
             and not isinstance(snapshot, str)
         ):
@@ -1466,23 +1468,40 @@ class ToolGateway:
                     "target context changed during SVD capture; request evidence again"
                 )
         if view.startswith("indirect_"):
-            indirect, indirect_digest = await asyncio.to_thread(
+            if include_indirect:
+                raise ValueError("include_indirect applies only to the standard evidence views")
+            indirect_result, result_digest = await asyncio.to_thread(
                 load_indirect_result, image, analysis, digest
             )
             return await asyncio.to_thread(
                 firmware_indirect_page,
                 analysis,
                 digest,
-                indirect,
-                indirect_digest,
+                indirect_result,
+                result_digest,
                 view,
                 offset,
                 limit,
                 snapshot,
                 svd,
             )
+        indirect: JsonObject | None = None
+        indirect_digest: str | None = None
+        if include_indirect:
+            indirect, indirect_digest = await asyncio.to_thread(
+                load_indirect_result, image, analysis, digest
+            )
         return await asyncio.to_thread(
-            firmware_evidence_page, analysis, digest, view, offset, limit, snapshot, svd
+            firmware_evidence_page,
+            analysis,
+            digest,
+            view,
+            offset,
+            limit,
+            snapshot,
+            svd,
+            indirect,
+            indirect_digest,
         )
 
     async def _firmware_analysis(

@@ -7,18 +7,95 @@ import hashlib
 import json
 from pathlib import Path
 import re
-from typing import cast
+from typing import Literal, cast
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from silicore_analysis import FirmwareAnalysis
+from silicore_analysis import (
+    FirmwareAnalysis,
+    IndirectArgument,
+    IndirectReference,
+    ReturnCall,
+    SnapshotRead,
+)
 
 from ..firmware import FirmwareImage
 from ..llm.contracts import JsonObject
 from .provider import AnalysisError, verify_analysis_input
 
 _MAX_RESULT_BYTES = 16 * 1024 * 1024
+
+
+def indirect_references(result: JsonObject) -> tuple[IndirectReference, ...]:
+    """Convert an already validated indirect result to provider-neutral evidence."""
+    references: list[IndirectReference] = []
+    for item in cast(list[JsonObject], result["references"]):
+        operation: Literal["read", "write"]
+        if item["operation"] == "read":
+            operation = "read"
+        elif item["operation"] == "write":
+            operation = "write"
+        else:
+            raise AnalysisError("indirect analysis contains an invalid operation")
+        references.append(
+            IndirectReference(
+                function_address=cast(int, item["function_address"]),
+                instruction_address=cast(int, item["instruction_address"]),
+                address=cast(int, item["address"]),
+                operation=operation,
+                caller_address=cast(int | None, item["caller_address"]),
+                callsite_address=cast(int | None, item["callsite_address"]),
+                arguments=tuple(
+                    IndirectArgument(cast(int, argument["slot"]), cast(int, argument["value"]))
+                    for argument in cast(list[JsonObject], item["arguments"])
+                ),
+                snapshot_reads=tuple(
+                    SnapshotRead(
+                        cast(int, read["address"]),
+                        cast(int, read["size"]),
+                        cast(int, read["value"]),
+                    )
+                    for read in cast(list[JsonObject], item["snapshot_reads"])
+                ),
+                return_calls=tuple(
+                    ReturnCall(
+                        cast(int, call["caller"]),
+                        cast(int, call["instruction"]),
+                        cast(int, call["callee"]),
+                        cast(int, call["return_value"]),
+                    )
+                    for call in cast(list[JsonObject], item["return_calls"])
+                ),
+            )
+        )
+    return tuple(references)
+
+
+def reconstruction_json(reference: IndirectReference | None) -> JsonObject | None:
+    """Serialize a reconstructed reference's evidence without losing context."""
+    if reference is None:
+        return None
+    return {
+        "caller_address": reference.caller_address,
+        "callsite_address": reference.callsite_address,
+        "arguments": [
+            {"slot": argument.slot, "value": argument.value} for argument in reference.arguments
+        ],
+        "snapshot_reads": [
+            {"address": read.address, "size": read.size, "value": read.value}
+            for read in reference.snapshot_reads
+        ],
+        "return_calls": [
+            {
+                "caller": call.caller,
+                "instruction": call.instruction,
+                "callee": call.callee,
+                "return_value": call.return_value,
+            }
+            for call in reference.return_calls
+        ],
+    }
 
 
 def _validate(value: object, analysis: FirmwareAnalysis, analysis_digest: str) -> JsonObject:

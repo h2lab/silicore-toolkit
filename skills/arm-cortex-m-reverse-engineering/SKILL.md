@@ -152,6 +152,8 @@ lists local images. When an analysis provider is enabled, `firmware_analyze`,
 peripheral candidates. For a BIN image or dump, `firmware_resolve_indirect`
 adds a bounded scan; inspect its `indirect_matches`, `indirect_references`
 and `indirect_failures` evidence views and their coverage/limit information.
+Set `include_indirect` on standard evidence views to combine these candidates
+with provider references in per-function profiles.
 Analysis and disclosure of firmware evidence require approval. Reconstructed
 addresses assume snapshot values and call arguments; correlation is not proof
 of execution or of SVD/device compatibility.

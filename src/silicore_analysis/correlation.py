@@ -8,7 +8,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from .model import FirmwareAnalysis
+from .model import FirmwareAnalysis, IndirectReference, MemoryReference
 
 _Operation = Literal["read", "write", "read_write", "unknown"]
 _Confidence = Literal["high", "medium", "low"]
@@ -43,6 +43,7 @@ class MmioAccess:
     field_candidates: tuple[SvdField, ...]
     confidence: _Confidence
     evidence: tuple[str, ...]
+    reconstruction: IndirectReference | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class UnmatchedMemoryReference:
     address: int
     reference_kind: str
     reason: str
+    reconstruction: IndirectReference | None = None
 
 
 @dataclass(frozen=True)
@@ -217,7 +219,9 @@ def _peripheral_activity(
 
 
 def correlate_mmio(
-    analysis: FirmwareAnalysis, svd_device: Mapping[str, object]
+    analysis: FirmwareAnalysis,
+    svd_device: Mapping[str, object],
+    indirect_references: tuple[IndirectReference, ...] = (),
 ) -> FirmwareHardwareProfile:
     """Associate provider-resolved memory references with SVD registers.
 
@@ -228,6 +232,8 @@ def correlate_mmio(
         reconstructed by the provider from indirect instruction operands.
     svd_device : Mapping[str, object]
         SVD device dictionary, normally returned by ``SvdDevice.to_dict()``.
+    indirect_references : tuple[IndirectReference, ...], optional
+        Validated reconstructed accesses and their snapshot/call provenance.
 
     Returns
     -------
@@ -238,7 +244,8 @@ def correlate_mmio(
     Raises
     ------
     CorrelationError
-        If SVD metadata is malformed or uses unsupported address units.
+        If SVD metadata is malformed, uses unsupported address units, or a
+        reconstructed access does not belong to an analyzed function.
     """
     svd_name, spans = _register_spans(svd_device)
     starts = [span.start for span in spans]
@@ -246,11 +253,27 @@ def correlate_mmio(
     for span in spans:
         max_ends.append(max(span.end, max_ends[-1] if max_ends else span.end))
 
+    indirect_by_function: dict[int, list[IndirectReference]] = {}
+    function_starts = {function.start for function in analysis.functions}
+    for indirect_reference in indirect_references:
+        if indirect_reference.function_address not in function_starts:
+            raise CorrelationError("indirect reference belongs to an unknown function")
+        indirect_by_function.setdefault(indirect_reference.function_address, []).append(
+            indirect_reference
+        )
+
     profiles: list[FunctionHardwareProfile] = []
     unmatched: list[UnmatchedMemoryReference] = []
     for function in analysis.functions:
         accesses: list[MmioAccess] = []
-        for reference in function.memory_references:
+        references: list[tuple[MemoryReference, IndirectReference | None]] = [
+            (reference, None) for reference in function.memory_references
+        ]
+        references.extend(
+            (MemoryReference(item.instruction_address, item.address, item.operation), item)
+            for item in indirect_by_function.get(function.start, ())
+        )
+        for reference, reconstruction in references:
             index = bisect_right(starts, reference.target) - 1
             candidates: list[_RegisterSpan] = []
             while index >= 0 and max_ends[index] > reference.target:
@@ -267,6 +290,7 @@ def correlate_mmio(
                         reference.target,
                         reference.kind,
                         "no SVD register covers the referenced address",
+                        reconstruction,
                     )
                 )
                 continue
@@ -279,8 +303,9 @@ def correlate_mmio(
                     confidence = "high"
                 else:
                     confidence = "medium"
+                source = "reconstructed" if reconstruction is not None else "provider"
                 evidence = (
-                    f"provider memory reference {reference.kind!r} from "
+                    f"{source} memory reference {reference.kind!r} from "
                     f"0x{reference.source:x} to 0x{reference.target:x}",
                     f"SVD register {candidate.peripheral_name}.{candidate.register_name} "
                     f"spans 0x{candidate.start:x}-0x{candidate.end - 1:x}",
@@ -298,6 +323,7 @@ def correlate_mmio(
                         field_candidates=candidate.fields,
                         confidence=confidence,
                         evidence=evidence,
+                        reconstruction=reconstruction,
                     )
                 )
         function_accesses = tuple(accesses)

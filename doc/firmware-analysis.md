@@ -174,7 +174,9 @@ Field candidates describe the matched register; they do not claim that a
 specific field was read or written. References are static provider evidence,
 not proof that an access executes on a live target. Indirect addresses are
 correlated when the provider supplies their resolved target; the engine does
-not perform architecture-specific data-flow reconstruction.
+not perform architecture-specific data-flow reconstruction. Validated
+reconstructed references can also be supplied separately, retaining their
+call context and snapshot provenance in matched and unmatched profiles.
 
 ## Dashboard acquisition and import
 
@@ -186,10 +188,11 @@ firmware import FILE [--address ADDRESS]
 firmware candidates
 firmware dump REGION_INDEX
 firmware analyze IMAGE_ID
+firmware resolve-indirect IMAGE_ID
 firmware functions IMAGE_ID [FILTER]
 firmware decompile IMAGE_ID ADDRESS
-firmware correlate IMAGE_ID RESULT_FILE SVD_FILE
-firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS
+firmware correlate IMAGE_ID RESULT_FILE SVD_FILE [--include-indirect]
+firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]
 ```
 
 `firmware list` and `firmware import` work without a target connection. ELF
@@ -323,6 +326,9 @@ contract. The sidecar is bound to the firmware digest and the exact saved
 analysis result; if either changes, rerun the analysis and scan. Other
 providers may implement the same optional operation. ELF inputs are not yet
 supported by this scan.
+The equivalent manual command is `firmware resolve-indirect IMAGE_ID`; it
+requires an enabled provider supporting indirect reconstruction, but not an
+agent or target connection.
 
 The scanner resolves a limited set of P-code constant operations, snapshot
 loads and direct-call arguments and return values. It examines local accesses
@@ -374,6 +380,17 @@ describes the address-to-register mapping, not confidence that an access
 occurs at runtime. A single instruction may produce multiple records for
 different call contexts or overlapping SVD register declarations.
 
+For an integrated per-function profile, set `include_indirect` to `true` on
+the standard `peripherals`, `matches`, `unmatched` or `references` view.
+The indirect result must already exist and match the exact firmware and saved
+analysis; missing, invalid or stale results are errors, not silently omitted.
+The snapshot token also binds the indirect result. Matched and unmatched
+reconstructed records retain their call and snapshot provenance, and scan
+coverage and failure counts are included in each page. The approval explicitly
+warns that snapshot values and inferred arguments may be disclosed. Direct and
+reconstructed observations, multiple call contexts and overlapping SVD
+registers can describe the same instruction; counts are not execution counts.
+
 The dashboard's capture selector and **Send dump to agent** button are separate
 from this firmware workspace: they handle small, temporary `capture-thumb`
 snapshots, disassembled locally and disclosed only after explicit selection.
@@ -390,6 +407,14 @@ provider-independent and does not require Ghidra to be enabled. It only uses
 memory-reference targets already present in the provider result; unmatched
 references remain reported, and a match is static evidence rather than proof
 of a runtime hardware access.
+
+Add `--include-indirect` to `firmware correlate` or `firmware suggest` to
+include a previously saved indirect scan in the per-function profile. This
+also works without Ghidra enabled. The scan must be valid and bound to the
+exact selected result; errors are reported rather than silently reverting to
+direct-only evidence. The command displays scan coverage and provenance, and
+suggestions disclose reconstructed snapshot values and call arguments to the
+configured model. The flag is opt-in; existing commands remain direct-only.
 
 Use `firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS` to request
 an LLM-assisted role and name suggestion for one analyzed function entry
