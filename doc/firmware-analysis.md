@@ -259,6 +259,13 @@ connected target. Its versioned Silicore result is written to
 under `analysis/ghidra/` so subsequent reverse-engineering commands can reuse
 the analysis. Fragmented dumps are loaded as separate memory blocks, preserving
 unreadable gaps rather than filling them. Analysis has a 15-minute timeout.
+For a little-endian Cortex-M target dump whose readable Flash begins at the
+declared region start, a plausible vector table supplies the reset-handler
+entry point before analysis. The initial stack pointer must be aligned, and
+the Thumb reset address must lie within a captured segment. This is a static
+candidate, not proof that the table is active; a partial dump, relocated table,
+bootloader or unsupported metadata may prevent discovery. Reanalyzing an
+existing project adds a missing reset entry and runs Ghidra analysis again.
 Ghidra rejects project paths containing hidden directory components. For such
 workspaces the dashboard uses a temporary local symlink to open the project,
 which remains stored in the workspace; the temporary directory must itself

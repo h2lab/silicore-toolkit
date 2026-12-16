@@ -45,8 +45,10 @@ its ID, status and unreadable-block details. With Ghidra enabled, use
 `firmware_functions` or `firmware_decompile` to inspect it. Analysis and each
 disclosure of function information require separate approval. Ghidra uses the
 captured architecture metadata when sufficient; do not invent a language ID
-when inference fails. A timed-out or cancelled analysis can continue modifying
-its native project.
+when inference fails. A plausible initial Cortex-M vector table can seed the
+reset handler, but a relocated table, partial dump or bootloader may leave it
+undetected. A timed-out or cancelled analysis can continue modifying its native
+project.
 Use `firmware_hardware_evidence` with `peripherals`, `matches` and `unmatched`
 views to correlate the saved result with the SVD loaded in GDB. Each page
 requires approval: pass its `snapshot` with `next_offset` to continue, and

@@ -187,6 +187,7 @@ def test_ghidra_provider_runs_headless_with_explicit_raw_binary_metadata(
         language_id: str | None,
         load_address: int | None,
         extra_segments: tuple[object, ...],
+        reset_entry: int | None,
     ) -> JsonObject:
         captured.append(
             (
@@ -240,6 +241,7 @@ def test_ghidra_provider_uses_elf_metadata_without_raw_binary_options(
         language_id: str | None,
         load_address: int | None,
         extra_segments: tuple[object, ...],
+        reset_entry: int | None,
     ) -> JsonObject:
         captured.append((language_id, load_address, import_path.suffix))
         return _analysis_result(image, input_digest)
@@ -297,6 +299,7 @@ def test_ghidra_provider_stages_noncontiguous_segments_without_filling_gaps(
         language_id: str | None,
         load_address: int | None,
         extra_segments: tuple[object, ...],
+        reset_entry: int | None,
     ) -> JsonObject:
         captured.append((load_address or 0, import_path.read_bytes()))
         captured.extend(
@@ -556,6 +559,7 @@ def test_dump_metadata_drives_offline_ghidra_analysis(
         language_id: str | None,
         load_address: int | None,
         extra_segments: tuple[object, ...],
+        reset_entry: int | None,
     ) -> JsonObject:
         captured.append((language_id, load_address))
         result = _analysis_result(image, input_digest)
@@ -659,6 +663,84 @@ def test_ghidra_opens_hidden_workspace_through_temporary_alias(
     assert len(opened) == 1 and not opened[0].exists()
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "import",
+        "non-cortex",
+        "big-endian",
+        "wrong-language",
+        "partial",
+        "short",
+        "bad-vector",
+        "bad-stack",
+        "outside",
+        "conflicting-variant",
+    ],
+)
+def test_ghidra_recognizes_only_plausible_cortex_m_dump_vectors(
+    tmp_path: Path, case: str
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    image.manifest["origin"] = {"kind": "target-dump"}
+    image.manifest["target"] = {
+        "architecture": "armv8-m.main",
+        "gdb_byte_order": {"value": "little"},
+    }
+    image.manifest["regions"][0]["kind"] = "flash"
+    address = 0x08001000
+    header = struct.pack("<II", 0x20001000, address + 0x11)
+    language = "ARM:LE:32:v8-m"
+    if case == "import":
+        image.manifest["origin"] = {"kind": "import"}
+    elif case == "non-cortex":
+        image.manifest["target"]["architecture"] = "aarch64"
+    elif case == "big-endian":
+        image.manifest["target"]["gdb_byte_order"]["value"] = "big"
+    elif case == "wrong-language":
+        language = "ARM:LE:32:v7"
+    elif case == "partial":
+        image.manifest["regions"][0]["start"] = address - 4
+    elif case == "conflicting-variant":
+        image.manifest["target"]["architecture_variant"] = {"value": "Armv7-M"}
+    elif case == "bad-vector":
+        header = struct.pack("<II", 0x20001000, address + 0x10)
+    elif case == "bad-stack":
+        header = struct.pack("<II", 0x20001001, address + 0x11)
+    elif case == "outside":
+        header = struct.pack("<II", 0x20001000, address + 0x101)
+    staged = tmp_path / "staged.bin"
+    staged.write_bytes(header + bytes(24))
+
+    segment = ghidra_module._StagedSegment(staged, address, 4 if case == "short" else 32)
+    entry = GhidraProvider._cortex_m_reset_entry(image, language, (segment,))
+
+    assert entry == (address + 0x10 if case == "valid" else None)
+
+
+@pytest.mark.parametrize("failure", ["overlap", "disassemble", "create"])
+def test_ghidra_reset_seed_reports_failures(
+    pyghidra_api: SimpleNamespace, failure: str
+) -> None:
+    program = Mock()
+    manager = program.getFunctionManager.return_value
+    manager.getFunctionAt.return_value = None
+    manager.getFunctionContaining.return_value = Mock() if failure == "overlap" else None
+    program.getListing.return_value.getInstructionAt.return_value = None
+    flat = Mock()
+    flat.disassemble.return_value = failure != "disassemble"
+    flat.createFunction.return_value = None if failure == "create" else Mock()
+    pyghidra_api.transaction = Mock(return_value=nullcontext())
+    pyghidra_api.modules["ghidra.program.flatapi"] = SimpleNamespace(
+        FlatProgramAPI=Mock(return_value=flat)
+    )
+
+    with pytest.raises(AnalysisError, match=failure if failure == "overlap" else "cannot"):
+        GhidraProvider._seed_reset_entry(pyghidra_api, program, 0x08001040)
+    flat.addEntryPoint.assert_not_called()
+
+
 @pytest.mark.parametrize("background", [False, True])
 def test_ghidra_detaches_jvm_starting_worker(
     tmp_path: Path, pyghidra_api: SimpleNamespace, background: bool
@@ -706,6 +788,40 @@ def test_real_ghidra_imports_and_reopens_raw_image(tmp_path: Path) -> None:
         )(4)
         assert program.getMemory().getBytes(address, java_bytes) == 4
         assert bytes(value & 0xFF for value in java_bytes) == b"\x00\xbf\x00\xbf"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("SILICORE_TEST_GHIDRA_HOME"),
+    reason="requires an explicitly configured real Ghidra installation",
+)
+def test_real_ghidra_discovers_reset_handler_on_existing_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    address = 0x08001000
+    entry = address + 0x40
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(struct.pack("<II", 0x20001000, entry | 1) + bytes(56) + b"\x70\x47")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = workspace.import_image(source, address)
+    image.manifest["origin"] = {"kind": "target-dump"}
+    image.manifest["target"] = {
+        "architecture": "armv8-m.main",
+        "gdb_byte_order": {"value": "little"},
+    }
+    image.manifest["regions"][0]["kind"] = "flash"
+    image.manifest_path.write_text(json.dumps(image.manifest), encoding="utf-8")
+    image = workspace.list_images()[0]
+    provider = GhidraProvider(Path(os.environ["SILICORE_TEST_GHIDRA_HOME"]))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "_cortex_m_reset_entry", lambda *_: None)
+        previous = provider.analyze(image)
+    assert entry not in {function["start"] for function in previous["functions"]}
+
+    result = provider.analyze(image)
+    assert entry in {function["start"] for function in result["functions"]}
+    reopened = provider.analyze(image)
+    assert entry in {function["start"] for function in reopened["functions"]}
 
 
 @pytest.mark.skipif(

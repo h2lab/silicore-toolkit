@@ -174,6 +174,7 @@ class GhidraProvider(AnalysisInteractionProvider):
                 language_id = None
                 load_address = None
                 staged_segments: tuple[_StagedSegment, ...] = ()
+                reset_entry = None
             else:
                 segments = self._load_segments(image, artifacts)
                 if not segments:
@@ -195,6 +196,9 @@ class GhidraProvider(AnalysisInteractionProvider):
                 load_address = primary.start
                 staged_segments = tuple(remaining)
                 input_digest = self._segments_digest(segments)
+                reset_entry = self._cortex_m_reset_entry(
+                    image, language_id, (primary, *staged_segments)
+                )
 
             project_path = self._project_path(image, input_digest)
             try:
@@ -212,6 +216,7 @@ class GhidraProvider(AnalysisInteractionProvider):
                         language_id,
                         load_address,
                         staged_segments,
+                        reset_entry,
                     )
                 except AnalysisError:
                     raise
@@ -250,6 +255,7 @@ class GhidraProvider(AnalysisInteractionProvider):
         language_id: str | None,
         load_address: int | None,
         extra_segments: tuple[_StagedSegment, ...],
+        reset_entry: int | None = None,
     ) -> JsonObject:
         api = self._pyghidra
         program_name = "firmware"
@@ -286,14 +292,108 @@ class GhidraProvider(AnalysisInteractionProvider):
                     self._validate_loaded_segment(program, load_address, import_path.stat().st_size)
                 if extra_segments:
                     self._add_extra_segments(api, program, extra_segments)
+                added_entry = (
+                    self._seed_reset_entry(api, program, reset_entry)
+                    if reset_entry is not None
+                    else False
+                )
                 program_utilities = importlib.import_module("ghidra.program.util")
                 program_utilities_class = getattr(program_utilities, "GhidraProgramUtilities")
 
-                if program_utilities_class.shouldAskToAnalyze(program):
+                if added_entry or program_utilities_class.shouldAskToAnalyze(program):
                     api.analyze(program, api.task_monitor(_MAX_ANALYSIS_SECONDS))
                 program.save("Silicore firmware analysis", api.task_monitor())
                 project.save()
                 return self._export_program(api, program, image_id, input_digest, load_address)
+
+    @staticmethod
+    def _cortex_m_reset_entry(
+        image: FirmwareImage, language_id: str, segments: tuple[_StagedSegment, ...]
+    ) -> int | None:
+        origin = image.manifest.get("origin")
+        target = image.manifest.get("target")
+        regions = image.manifest.get("regions")
+        if (
+            not isinstance(origin, dict)
+            or origin.get("kind") != "target-dump"
+            or not isinstance(target, dict)
+            or not isinstance(regions, list)
+            or not segments
+        ):
+            return None
+        architecture = target.get("architecture")
+        variant_fact = target.get("architecture_variant")
+        order = target.get("gdb_byte_order")
+        variant = variant_fact.get("value") if isinstance(variant_fact, dict) else None
+        if (
+            not isinstance(architecture, str)
+            or not isinstance(order, dict)
+            or order.get("value") != "little"
+        ):
+            return None
+        name = architecture.strip().casefold()
+        gdb_variant = _CORTEX_M_GDB_VARIANTS.get(name)
+        probe_variant = variant.strip().casefold() if isinstance(variant, str) else None
+        if probe_variant is not None and (
+            probe_variant not in _CORTEX_M_PROBE_VARIANTS
+            or (name != "arm" and gdb_variant != probe_variant)
+        ):
+            return None
+        cortex_variant = probe_variant or gdb_variant
+        if (
+            cortex_variant is None
+            or language_id != f"ARM:LE:32:{_CORTEX_M_PROBE_VARIANTS[cortex_variant]}"
+        ):
+            return None
+        first = segments[0]
+        if first.size < 8 or not any(
+            isinstance(region, dict)
+            and region.get("kind") == "flash"
+            and region.get("start") == first.start
+            for region in regions
+        ):
+            return None
+        try:
+            with first.path.open("rb") as source:
+                header = source.read(8)
+        except OSError as error:
+            raise AnalysisError(f"cannot read staged Cortex-M vector table: {error}") from error
+        if len(header) != 8:
+            raise AnalysisError("staged Cortex-M vector table is incomplete")
+        stack = int.from_bytes(header[:4], "little")
+        reset = int.from_bytes(header[4:], "little")
+        entry = reset & ~1
+        if (
+            stack == 0
+            or stack & 3
+            or not reset & 1
+            or entry < first.start + 8
+            or not any(
+                segment.start <= entry and entry + 2 <= segment.start + segment.size
+                for segment in segments
+            )
+        ):
+            return None
+        return entry
+
+    @staticmethod
+    def _seed_reset_entry(api: Any, program: Any, entry: int) -> bool:
+        address = program.getAddressFactory().getDefaultAddressSpace().getAddress(f"0x{entry:x}")
+        manager = program.getFunctionManager()
+        if manager.getFunctionAt(address) is not None:
+            return False
+        if manager.getFunctionContaining(address) is not None:
+            raise AnalysisError(f"reset entry {address} overlaps an existing Ghidra function")
+        flat_api = getattr(importlib.import_module("ghidra.program.flatapi"), "FlatProgramAPI")
+        flat = flat_api(program)
+        with api.transaction(program, "Seed Cortex-M reset handler"):
+            if program.getListing().getInstructionAt(address) is None:
+                if not flat.disassemble(address):
+                    raise AnalysisError(f"cannot disassemble Cortex-M reset entry {address}")
+            if flat.createFunction(address, None) is None:
+                raise AnalysisError(f"cannot create Cortex-M reset function at {address}")
+            flat.addEntryPoint(address)
+        return True
 
     @contextmanager
     def _project_context(
