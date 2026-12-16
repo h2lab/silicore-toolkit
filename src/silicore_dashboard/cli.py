@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 
 from .app import SilicoreDashboardApp
+from .firmware import default_firmware_workspace
 from .llm.controller import AgentSettings
 from .llm.confidentiality import Redactor
 from .llm.knowledge import KnowledgeClient, KnowledgeError, read_knowledge_token
@@ -29,6 +30,13 @@ def _parser(registry: ProviderRegistry) -> argparse.ArgumentParser:
         nargs="?",
         default="ws://127.0.0.1:1234",
         help="JSON-RPC WebSocket URL (default: ws://127.0.0.1:1234)",
+    )
+    parser.add_argument(
+        "--firmware-workspace",
+        type=Path,
+        default=default_firmware_workspace(),
+        metavar="DIR",
+        help="Local workspace for imported and acquired firmware images",
     )
     agent = parser.add_argument_group("Agent CLI")
     agent.add_argument(
@@ -198,7 +206,11 @@ def main() -> None:
     arguments = parser.parse_args()
     agent = agent_settings(parser, arguments, registry, os.environ)
     try:
-        asyncio.run(SilicoreDashboardApp(arguments.url, agent).run_async())
+        asyncio.run(
+            SilicoreDashboardApp(
+                arguments.url, agent, firmware_workspace=arguments.firmware_workspace
+            ).run_async()
+        )
     finally:
         metrics_failed = agent is not None and not close_metrics(agent.metrics)
     if metrics_failed:

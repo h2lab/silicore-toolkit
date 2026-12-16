@@ -32,6 +32,11 @@ _RTOS_RPC_PARAMETERS = {
     "rtos.project.abort": {"name"},
     "rtos.status": {"timeout"},
 }
+_FIRMWARE_RPC_PARAMETERS = {
+    "firmware.dump.candidates": {"timeout"},
+    "firmware.dump.read": {"context_token", "region_index", "offset", "size", "timeout"},
+}
+_FIRMWARE_DUMP_BLOCK_SIZE = 1024 * 1024
 
 
 def _workspace_filename(filename: object) -> str:
@@ -313,6 +318,8 @@ class PyGdbServer:
     ) -> tuple[dict[str, Any] | list[dict[str, int | str]], bool]:
         if method in _RTOS_RPC_PARAMETERS and set(params) - _RTOS_RPC_PARAMETERS[method]:
             raise ValueError(f"Unexpected parameters for {method}")
+        if method in _FIRMWARE_RPC_PARAMETERS and set(params) - _FIRMWARE_RPC_PARAMETERS[method]:
+            raise ValueError(f"Unexpected parameters for {method}")
         if method == "server.status":
             return self.status(), False
         if method == "workspace.upload":
@@ -323,6 +330,14 @@ class PyGdbServer:
             return await asyncio.to_thread(self._list_directory, params), False
         if method == "workspace.erase":
             return await asyncio.to_thread(self._erase_file, params), False
+        if method == "firmware.dump.candidates":
+            return await self.firmware_dump_candidates(_timeout(params)), False
+        if method == "firmware.dump.read":
+            arguments = _firmware_dump_read_arguments(params)
+            return (
+                await self.firmware_dump_read(arguments, _timeout(params)),
+                False,
+            )
         if method == "rtos.project.begin":
             return (
                 await asyncio.to_thread(self.rtos_projects.begin, params["name"], params["rtos"]),
@@ -578,6 +593,7 @@ class PyGdbServer:
             data = await self._python_json(marker, command, timeout)
             if (
                 not isinstance(data, dict)
+                or isinstance(data.get("schema_version"), bool)
                 or data.get("schema_version") != 1
                 or data.get("loaded") is not True
                 or data.get("selected_rtos") != rtos
@@ -662,6 +678,43 @@ class PyGdbServer:
         data = await self._python_json(marker, command, timeout)
         if not isinstance(data, dict):
             raise RuntimeError("GDB did not return structured firmware identity data")
+        return data
+
+    async def firmware_dump_candidates(self, timeout: float) -> dict[str, Any]:
+        """Return endpoint-qualified Flash candidates from the selected GDB target."""
+        marker = "PYGDBSERVER_FIRMWARE_DUMP_JSON:"
+        command = (
+            "python import json; "
+            "from pyGdbToolkit.firmware_dump import firmware_dump_candidates_request; "
+            f"print('{marker}' + json.dumps(firmware_dump_candidates_request()))"
+        )
+        data = await self._python_json(marker, command, timeout)
+        if (
+            not isinstance(data, dict)
+            or data.get("schema_version") != 1
+            or not isinstance(data.get("context_token"), str)
+            or not isinstance(data.get("regions"), list)
+        ):
+            raise RuntimeError("GDB did not return structured firmware dump candidates")
+        return data
+
+    async def firmware_dump_read(self, arguments: dict[str, Any], timeout: float) -> dict[str, Any]:
+        """Read one bounded, validated Flash block through the GDB-side toolkit."""
+        marker = "PYGDBSERVER_FIRMWARE_DUMP_JSON:"
+        command = (
+            "python import json; "
+            "from pyGdbToolkit.firmware_dump import firmware_dump_read_request; "
+            f"print('{marker}' + json.dumps(firmware_dump_read_request("
+            f"{arguments['context_token']!r}, {arguments['region_index']!r}, "
+            f"{arguments['offset']!r}, {arguments['size']!r})))"
+        )
+        data = await self._python_json(marker, command, timeout)
+        if (
+            not isinstance(data, dict)
+            or isinstance(data.get("schema_version"), bool)
+            or data.get("schema_version") != 1
+        ):
+            raise RuntimeError("GDB did not return a structured firmware dump block")
         return data
 
     async def toolkit_commands(self) -> dict[str, Any]:
@@ -830,6 +883,30 @@ def _analyze_address_argument(params: dict[str, Any]) -> int:
     if isinstance(address, bool) or not isinstance(address, int) or not 0 <= address < 2**64:
         raise ValueError("address must be an integer within the 64-bit address domain")
     return address
+
+
+def _firmware_dump_read_arguments(params: dict[str, Any]) -> dict[str, Any]:
+    arguments = {key: value for key, value in params.items() if key != "timeout"}
+    if set(arguments) != {"context_token", "region_index", "offset", "size"}:
+        raise ValueError("invalid parameters for firmware.dump.read")
+    token = arguments.get("context_token")
+    index = arguments.get("region_index")
+    offset = arguments.get("offset")
+    size = arguments.get("size")
+    if not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{64}", token) is None:
+        raise ValueError("context_token must be a lowercase SHA-256 token")
+    if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index <= 65535:
+        raise ValueError("region_index must be an integer between 0 and 65535")
+    if isinstance(offset, bool) or not isinstance(offset, int) or not 0 <= offset < 2**64:
+        raise ValueError("offset must be a non-negative 64-bit integer")
+    if (
+        isinstance(size, bool)
+        or not isinstance(size, int)
+        or not 1 <= size <= _FIRMWARE_DUMP_BLOCK_SIZE
+        or offset + size > 2**64
+    ):
+        raise ValueError(f"size must be between 1 and {_FIRMWARE_DUMP_BLOCK_SIZE}")
+    return arguments
 
 
 def _svd_agent_arguments(method: str, params: dict[str, Any]) -> dict[str, Any]:

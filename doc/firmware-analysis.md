@@ -65,8 +65,9 @@ manifest is created.
   "created_at": "UTC timestamp",
   "origin": {"kind": "import", "source": "local path"},
   "target": {"architecture": null, "vendor": null, "soc": null},
+  "entrypoint": 134217729,
   "artifacts": [
-    {"path": "image.elf", "format": "elf", "size": 1234, "sha256": "..."}
+    {"path": "artifacts/firmware.elf", "format": "elf", "size": 1234, "sha256": "..."}
   ],
   "regions": [
     {
@@ -77,7 +78,13 @@ manifest is created.
       "qualification": {"status": "verified", "evidence": []},
       "status": "partial",
       "segments": [
-        {"start": 134217728, "size": 1024, "path": "segments/0.bin", "sha256": "..."}
+        {
+          "start": 134217728,
+          "size": 1024,
+          "path": "segments/0.bin",
+          "file_offset": 0,
+          "sha256": "..."
+        }
       ],
       "unreadable": [
         {"start": 134218752, "size": 256, "error": "target read failed"}
@@ -87,14 +94,21 @@ manifest is created.
 }
 ```
 
-For imports, `artifacts` records the original file and its digest. ELF
-`PT_LOAD` segments may describe load addresses, but do not claim the same
-contents are present on a connected target. A raw BIN requires an explicit
-load address before it can be placed in the address map. For target dumps,
-`segments` contains only bytes successfully read. An unreadable block is
-represented by its address, size and error in `unreadable`; it is never filled
-with zeroes or other substitute bytes. Segment files are hashed independently,
-and their address ranges must not overlap.
+For imports, `artifacts` records the original file and its digest. The initial
+importer supports ELF and raw BIN. ELF `PT_LOAD` entries describe file-backed
+bytes at `p_vaddr`; zero-fill bytes (`p_memsz - p_filesz`) are not synthesized.
+The ELF entry point, architecture, virtual and physical segment addresses are
+retained as metadata. These fields do not claim the same contents are present
+on a connected target. A raw BIN requires an explicit load address before it
+can be placed in the address map.
+
+For target dumps, `segments` contains only bytes successfully read. An
+unreadable block is represented by its address, size and error in `unreadable`;
+it is never filled with zeroes or other substitute bytes. Segment files are
+hashed independently, and their address ranges must not overlap. Imports and
+dumps are each limited to 512 MiB per artifact/region. Image directories are
+created atomically under `--firmware-workspace` (default
+`~/.silicore-toolkit/firmware`) and retained with their manifests.
 
 The existing `MemoryRegion` is the canonical declared-range type; the
 manifest adds acquisition outcome and artifact references rather than
@@ -115,3 +129,30 @@ schema versions instead of guessing at fields.
 
 The export describes static analysis of the selected image only. It must not
 be presented as evidence of live target contents or actual hardware accesses.
+
+## Dashboard acquisition and import
+
+The local dashboard commands are:
+
+```text
+firmware list
+firmware import FILE [--address ADDRESS]
+firmware candidates
+firmware dump REGION_INDEX
+```
+
+`firmware list` and `firmware import` work without a target connection. ELF
+imports use `PT_LOAD` metadata. BIN imports require `--address`; other formats
+are rejected explicitly until an importer is added. `--firmware-workspace DIR`
+selects the persistent local image directory.
+
+Target acquisition requires a stopped GDB target and is deliberately
+operator-driven. `firmware candidates` reads the server-declared memory map,
+then samples the first and last byte of each `flash` range. A candidate is
+eligible only when both samples are readable and it does not overlap another
+declared range or a loaded SVD register envelope. This evidence does not prove
+the whole region is present or readable. `firmware dump REGION_INDEX` reads
+only the selected candidate, in 1 MiB blocks, with a 512 MiB region limit.
+Each block is checked against the candidate snapshot and current GDB context.
+Read errors are recorded and the remaining blocks are attempted; a transport
+or context failure aborts publication of the image.
