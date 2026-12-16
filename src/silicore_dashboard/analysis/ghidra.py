@@ -20,7 +20,12 @@ from typing import Any, Generator
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from ..firmware import FirmwareError, FirmwareImage, firmware_segments_digest
+from ..firmware import (
+    FirmwareError,
+    FirmwareImage,
+    firmware_input_identity,
+    firmware_segments_digest,
+)
 from ..llm.contracts import JsonObject, JsonValue
 from .provider import AnalysisError, AnalysisInteractionProvider
 
@@ -290,8 +295,16 @@ class GhidraProvider(AnalysisInteractionProvider):
                         )
                 if load_address is not None:
                     self._validate_loaded_segment(program, load_address, import_path.stat().st_size)
+                    self._validate_loaded_bytes(
+                        program, import_path, load_address, import_path.stat().st_size
+                    )
                 if extra_segments:
                     self._add_extra_segments(api, program, extra_segments)
+                    for segment in extra_segments:
+                        self._validate_loaded_segment(program, segment.start, segment.size)
+                        self._validate_loaded_bytes(
+                            program, segment.path, segment.start, segment.size
+                        )
                 added_entry = (
                     self._seed_reset_entry(api, program, reset_entry)
                     if reset_entry is not None
@@ -302,6 +315,14 @@ class GhidraProvider(AnalysisInteractionProvider):
 
                 if added_entry or program_utilities_class.shouldAskToAnalyze(program):
                     api.analyze(program, api.task_monitor(_MAX_ANALYSIS_SECONDS))
+                if load_address is not None:
+                    self._validate_loaded_bytes(
+                        program, import_path, load_address, import_path.stat().st_size
+                    )
+                    for segment in extra_segments:
+                        self._validate_loaded_bytes(
+                            program, segment.path, segment.start, segment.size
+                        )
                 program.save("Silicore firmware analysis", api.task_monitor())
                 project.save()
                 return self._export_program(api, program, image_id, input_digest, load_address)
@@ -432,6 +453,40 @@ class GhidraProvider(AnalysisInteractionProvider):
                 "load address; reimport the image or remove the native project "
                 "after backing it up"
             )
+
+    def _validate_loaded_bytes(
+        self,
+        program: Any,
+        path: Path,
+        start: int,
+        size: int,
+        offset: int = 0,
+        expected_digest: str | None = None,
+    ) -> None:
+        memory = program.getMemory()
+        space = program.getAddressFactory().getDefaultAddressSpace()
+        digest = sha256()
+        processed = 0
+        try:
+            with path.open("rb") as source:
+                source.seek(offset)
+                while processed < size:
+                    chunk = source.read(min(64 * 1024, size - processed))
+                    if not chunk:
+                        raise AnalysisError("firmware segment ended before its declared file range")
+                    digest.update(chunk)
+                    address = space.getAddress(f"0x{start + processed:x}")
+                    data = self._jpype.JArray(self._jpype.JByte)(len(chunk))
+                    if int(memory.getBytes(address, data)) != len(chunk) or bytes(data) != chunk:
+                        raise AnalysisError(
+                            "Ghidra project bytes differ from the firmware image; "
+                            "back up and remove the native project or reimport the image"
+                        )
+                    processed += len(chunk)
+        except OSError as error:
+            raise AnalysisError(f"cannot verify Ghidra project bytes: {error}") from error
+        if expected_digest is not None and digest.hexdigest() != expected_digest:
+            raise AnalysisError("firmware segment digest does not match its manifest")
 
     @staticmethod
     def _add_extra_segments(api: Any, program: Any, segments: tuple[_StagedSegment, ...]) -> None:
@@ -698,6 +753,12 @@ class GhidraProvider(AnalysisInteractionProvider):
     @contextmanager
     def _program_context(self, image: FirmwareImage) -> Generator[Any, None, None]:
         input_digest = self._image_digest(image)
+        try:
+            current_digest, _ = firmware_input_identity(image)
+        except FirmwareError as error:
+            raise AnalysisError(f"cannot verify firmware analysis input: {error}") from error
+        if current_digest != input_digest:
+            raise AnalysisError("firmware manifest changed; reload the image before continuing")
         project_path = self._project_path(image, input_digest)
         try:
             with self._project_context(project_path) as project:
@@ -705,7 +766,16 @@ class GhidraProvider(AnalysisInteractionProvider):
                     artifacts = self._load_artifacts(image)
                     if not any(artifact.format == "elf" for artifact in artifacts.values()):
                         segments = self._load_segments(image, artifacts)
-                        self._validate_loaded_segment(program, segments[0].start, segments[0].size)
+                        for segment in segments:
+                            self._validate_loaded_segment(program, segment.start, segment.size)
+                            self._validate_loaded_bytes(
+                                program,
+                                segment.artifact.path,
+                                segment.start,
+                                segment.size,
+                                segment.file_offset,
+                                segment.digest,
+                            )
                     yield program
         except FileNotFoundError as error:
             raise AnalysisError(

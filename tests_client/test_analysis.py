@@ -56,7 +56,9 @@ def pyghidra_api(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         if name == "pyghidra":
             return api
         if name == "jpype":
-            return SimpleNamespace(JException=FakeJavaException)
+            return SimpleNamespace(
+                JException=FakeJavaException, JArray=lambda _: bytearray, JByte=int
+            )
         if name in api.modules:
             return api.modules[name]
         return real_import_module(name)
@@ -135,6 +137,12 @@ def _set_loaded_block(program: Mock, start: int, size: int) -> None:
     block = program.getMemory.return_value.getBlock.return_value
     block.getStart.return_value.getOffset.return_value = start
     block.getSize.return_value = size
+
+    def read_memory(address: object, data: bytearray) -> int:
+        data[:] = b"\x00\xbf\x00\xbf"[: len(data)]
+        return len(data)
+
+    program.getMemory.return_value.getBytes.side_effect = read_memory
 
 
 def _raw_image(workspace: FirmwareWorkspace, tmp_path: Path) -> FirmwareImage:
@@ -640,6 +648,130 @@ def test_ghidra_rejects_project_loaded_at_wrong_address(
     project.close.assert_called_once()
 
 
+def test_ghidra_rejects_project_with_modified_binary_contents(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    program = Mock()
+    project = _set_program_context(pyghidra_api, program)
+
+    def read_modified(address: object, data: bytearray) -> int:
+        data[:] = b"\x00\xbf\x01\xbf"
+        return len(data)
+
+    program.getMemory.return_value.getBytes.side_effect = read_modified
+    with pytest.raises(AnalysisError, match="project bytes differ"):
+        provider.list_functions(image)
+    project.close.assert_called_once()
+
+
+def test_ghidra_rejects_changed_firmware_before_project_interaction(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    artifact = image.directory / image.manifest["artifacts"][0]["path"]
+    artifact.write_bytes(b"\x00\xbf\x01\xbf")
+    pyghidra_api.open_project = Mock()
+
+    with pytest.raises(AnalysisError, match="cannot verify firmware analysis input"):
+        provider.list_functions(image)
+    pyghidra_api.open_project.assert_not_called()
+
+
+def test_ghidra_rejects_modified_extra_segment(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    artifact = image.manifest["artifacts"][0]
+    path = image.directory / artifact["path"]
+    path.write_bytes(b"\x00\xbf\x00\xbf" * 2)
+    artifact["size"] = 8
+    artifact["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    region = image.manifest["regions"][0]
+    region["end"] = 0x08001104
+    second_segment = dict(region["segments"][0], start=0x08001100, file_offset=4)
+    region["segments"].append(second_segment)
+    image.manifest_path.write_text(json.dumps(image.manifest), encoding="utf-8")
+    image = workspace.list_images()[0]
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    program = Mock()
+    _set_program_context(pyghidra_api, program)
+    blocks = {}
+    for start in (0x08001000, 0x08001100):
+        block = Mock()
+        block.getStart.return_value.getOffset.return_value = start
+        block.getSize.return_value = 4
+        blocks[start] = block
+    space = program.getAddressFactory.return_value.getDefaultAddressSpace.return_value
+    space.getAddress.side_effect = lambda value: int(value, 16)
+    memory = program.getMemory.return_value
+    memory.getBlock.side_effect = blocks.get
+
+    def read_memory(address: int, data: bytearray) -> int:
+        data[:] = b"\x00\xbf\x00\xbf" if address == 0x08001000 else b"\x00\xbf\x01\xbf"
+        return len(data)
+
+    memory.getBytes.side_effect = read_memory
+    with pytest.raises(AnalysisError, match="project bytes differ"):
+        provider.list_functions(image)
+
+
+def test_ghidra_rejects_bytes_modified_during_analysis(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    program = Mock()
+    _set_program_context(pyghidra_api, program)
+    program.getLanguage.return_value.getLanguageID.return_value = _LANGUAGE_ID
+    pyghidra_api.task_monitor = Mock(return_value=object())
+    pyghidra_api.modules["ghidra.program.util"] = SimpleNamespace(
+        GhidraProgramUtilities=SimpleNamespace(shouldAskToAnalyze=Mock(return_value=True))
+    )
+
+    def modify_program(*args: object) -> None:
+        def read_modified(address: object, data: bytearray) -> int:
+            data[:] = b"\x00\xbf\x01\xbf"
+            return len(data)
+
+        program.getMemory.return_value.getBytes.side_effect = read_modified
+
+    pyghidra_api.analyze = Mock(side_effect=modify_program)
+    with pytest.raises(AnalysisError, match="project bytes differ"):
+        provider._analyze_program(
+            tmp_path / "project",
+            image.directory / image.manifest["artifacts"][0]["path"],
+            image.image_id,
+            firmware_input_digest(image),
+            _LANGUAGE_ID,
+            0x08001000,
+            (),
+        )
+    program.save.assert_not_called()
+
+
+def test_ghidra_verifies_exact_segment_range_and_digest(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    segment = tmp_path / "segment.bin"
+    segment.write_bytes(b"prefix\x00\xbf\x00\xbfsuffix")
+    program = Mock()
+    _set_loaded_block(program, 0x08001000, 4)
+    provider._validate_loaded_bytes(
+        program, segment, 0x08001000, 4, 6, hashlib.sha256(b"\x00\xbf\x00\xbf").hexdigest()
+    )
+    with pytest.raises(AnalysisError, match="segment digest"):
+        provider._validate_loaded_bytes(program, segment, 0x08001000, 4, 6, "0" * 64)
+    program.getMemory.return_value.getBytes.return_value = 3
+    program.getMemory.return_value.getBytes.side_effect = None
+    with pytest.raises(AnalysisError, match="project bytes differ"):
+        provider._validate_loaded_bytes(program, segment, 0x08001000, 4, 6)
+
+
 def test_ghidra_opens_hidden_workspace_through_temporary_alias(
     tmp_path: Path, pyghidra_api: SimpleNamespace
 ) -> None:
@@ -788,6 +920,14 @@ def test_real_ghidra_imports_and_reopens_raw_image(tmp_path: Path) -> None:
         )(4)
         assert program.getMemory().getBytes(address, java_bytes) == 4
         assert bytes(value & 0xFF for value in java_bytes) == b"\x00\xbf\x00\xbf"
+        with provider._pyghidra.transaction(program, "Modify firmware for test"):
+            program.getMemory().setByte(address, 1)
+        program.save("Test changed bytes", provider._pyghidra.task_monitor())
+
+    with pytest.raises(AnalysisError, match="project bytes differ"):
+        provider.list_functions(image)
+    with pytest.raises(AnalysisError, match="project bytes differ"):
+        provider.analyze(image)
 
 
 @pytest.mark.skipif(

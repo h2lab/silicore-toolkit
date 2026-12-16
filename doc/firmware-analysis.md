@@ -273,7 +273,13 @@ have a Ghidra-compatible path and the host must permit directory symlinks.
 Existing projects whose first binary segment was loaded at the wrong address
 are rejected: back up and remove that native project before reanalyzing, or
 import the firmware as a new image. A previously exported result with an
-incorrect binary base is also rejected.
+incorrect binary base is also rejected. For BIN images and dumps, analysis,
+function listing and decompilation compare each image segment with its
+corresponding Ghidra memory block. A project with different bytes is rejected,
+even if its load addresses are correct; back up and remove the native project
+or import the image again. This does not check additional Ghidra memory blocks
+or analysis metadata, does not yet apply to ELF projects and does not
+establish that the image matches a live target.
 
 An optional local integration check exercises the real Ghidra loader, project
 reopening and worker-thread shutdown without a target, source code or ELF.
