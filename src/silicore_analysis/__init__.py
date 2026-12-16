@@ -8,6 +8,7 @@ from .correlation import (
     FirmwareHardwareProfile,
     FunctionHardwareProfile,
     MmioAccess,
+    PeripheralActivityProfile,
     correlate_mmio,
     UnmatchedMemoryReference,
 )
@@ -36,6 +37,7 @@ __all__ = [
     "Instruction",
     "MemoryReference",
     "MmioAccess",
+    "PeripheralActivityProfile",
     "ProgramInfo",
     "SvdLoadError",
     "UnmatchedMemoryReference",

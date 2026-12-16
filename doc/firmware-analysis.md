@@ -144,6 +144,9 @@ Each match retains the source instruction, referenced address, operation
 when the provider identifies one, peripheral/register names, candidate SVD
 fields, mapping confidence and evidence. Exact register-base matches are
 distinguished from in-register offsets and overlapping SVD declarations.
+Per-function profiles also group matched activity by peripheral, preserving
+the referenced registers and counts of read, write, read/write and unknown
+operations.
 Unmatched references are preserved with a reason instead of being discarded.
 Field candidates describe the matched register; they do not claim that a
 specific field was read or written. References are static provider evidence,

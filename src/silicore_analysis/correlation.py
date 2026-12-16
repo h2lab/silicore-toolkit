@@ -46,12 +46,25 @@ class MmioAccess:
 
 
 @dataclass(frozen=True)
+class PeripheralActivityProfile:
+    """Matched register activity grouped by peripheral within one function."""
+
+    peripheral_name: str
+    register_names: tuple[str, ...]
+    read_count: int
+    write_count: int
+    read_write_count: int
+    unknown_count: int
+
+
+@dataclass(frozen=True)
 class FunctionHardwareProfile:
     """SVD-correlated accesses observed in one function."""
 
     function_start: int
     function_name: str
     accesses: tuple[MmioAccess, ...]
+    peripheral_activity: tuple[PeripheralActivityProfile, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -183,6 +196,26 @@ def _operation(kind: str) -> _Operation:
     return "unknown"
 
 
+def _peripheral_activity(
+    accesses: tuple[MmioAccess, ...],
+) -> tuple[PeripheralActivityProfile, ...]:
+    grouped: dict[str, list[MmioAccess]] = {}
+    for access in accesses:
+        grouped.setdefault(access.peripheral_name, []).append(access)
+
+    return tuple(
+        PeripheralActivityProfile(
+            peripheral_name=name,
+            register_names=tuple(dict.fromkeys(access.register_name for access in items)),
+            read_count=sum(access.operation == "read" for access in items),
+            write_count=sum(access.operation == "write" for access in items),
+            read_write_count=sum(access.operation == "read_write" for access in items),
+            unknown_count=sum(access.operation == "unknown" for access in items),
+        )
+        for name, items in grouped.items()
+    )
+
+
 def correlate_mmio(
     analysis: FirmwareAnalysis, svd_device: Mapping[str, object]
 ) -> FirmwareHardwareProfile:
@@ -267,7 +300,15 @@ def correlate_mmio(
                         evidence=evidence,
                     )
                 )
-        profiles.append(FunctionHardwareProfile(function.start, function.name, tuple(accesses)))
+        function_accesses = tuple(accesses)
+        profiles.append(
+            FunctionHardwareProfile(
+                function.start,
+                function.name,
+                function_accesses,
+                _peripheral_activity(function_accesses),
+            )
+        )
     return FirmwareHardwareProfile(
         schema_version=1,
         image_id=analysis.image_id,

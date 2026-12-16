@@ -1157,6 +1157,14 @@ class SilicoreDashboardApp(App[None]):
                     self._append_output(
                         f"{profile_function.function_start:#x}  {profile_function.function_name}"
                     )
+                    for activity in profile_function.peripheral_activity:
+                        self._append_output(
+                            f"  {activity.peripheral_name}: reads={activity.read_count}, "
+                            f"writes={activity.write_count}, "
+                            f"read/write={activity.read_write_count}, "
+                            f"unknown={activity.unknown_count}; "
+                            f"registers={', '.join(activity.register_names)}"
+                        )
                     for access in profile_function.accesses:
                         mapping_count += 1
                         self._append_output(

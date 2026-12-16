@@ -574,6 +574,7 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
 
     output = [call.args[0] for call in app._append_output.call_args_list]
     assert any("GPIOA.ODR" in line and "0x40000014" in line for line in output), output
+    assert any("GPIOA: reads=1, writes=0" in line for line in output)
     assert any("SVD fields: ODR0" in line for line in output)
     assert any("1 register mapping(s) across 1 function(s)" in line for line in output)
 

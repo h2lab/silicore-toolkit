@@ -114,6 +114,10 @@ def test_import_and_correlate_resolved_indirect_reference() -> None:
     assert access.field_candidates[0].name == "ODR0"
     assert access.confidence == "high"
     assert "0x40000014" in access.evidence[0]
+    activity = profile.functions[0].peripheral_activity[0]
+    assert activity.peripheral_name == "GPIOA"
+    assert activity.register_names == ("ODR",)
+    assert (activity.read_count, activity.write_count) == (1, 0)
     assert profile.unmatched_references == ()
 
 
@@ -160,6 +164,33 @@ def test_correlation_preserves_ambiguous_registers_and_unmatched_references() ->
     assert {access.operation for access in profile.functions[0].accesses} == {"write"}
     assert len(profile.unmatched_references) == 1
     assert profile.unmatched_references[0].address == 0x50000000
+
+
+@pytest.mark.parametrize(
+    ("kind", "counts"),
+    [
+        ("READ", (1, 0, 0, 0)),
+        ("WRITE", (0, 1, 0, 0)),
+        ("READ/WRITE", (0, 0, 1, 0)),
+        ("DATA", (0, 0, 0, 1)),
+    ],
+)
+def test_peripheral_activity_counts_reference_operations(
+    kind: str, counts: tuple[int, int, int, int]
+) -> None:
+    analysis = import_provider_result(
+        _provider_result([{"source": 0x08000000, "target": 0x40000014, "kind": kind}])
+    )
+
+    profile = correlate_mmio(analysis, _svd_device())
+
+    activity = profile.functions[0].peripheral_activity[0]
+    assert (
+        activity.read_count,
+        activity.write_count,
+        activity.read_write_count,
+        activity.unknown_count,
+    ) == counts
 
 
 @pytest.mark.parametrize(
