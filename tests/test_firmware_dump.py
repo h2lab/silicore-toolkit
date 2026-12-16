@@ -9,6 +9,8 @@ import pytest
 
 import pyGdbToolkit.firmware_dump as firmware_dump
 from pyGdbToolkit.arch.memmap import MemoryRegion
+from pyGdbToolkit.arch.base import ProbeResult
+from pyGdbToolkit.arch.arm.cortex_m import decode_cpuid
 from pyGdbToolkit.target_memory import TargetReadError
 
 
@@ -39,6 +41,8 @@ def _install_snapshot(
     monkeypatch.setattr(
         firmware_dump, "gdb_memory_context", lambda: {"architecture": "armv7-m", "thread": 1}
     )
+    monkeypatch.setattr(firmware_dump, "gdb_byte_order", lambda: "little")
+    monkeypatch.setattr(firmware_dump.SESSION, "context_bound_probe", lambda: (None, "no probe"))
     monkeypatch.setattr(firmware_dump, "remote_memory_map", lambda execute: regions)
     monkeypatch.setattr(firmware_dump, "TargetMemoryReader", lambda: memory)
 
@@ -54,6 +58,12 @@ def test_candidates_are_limited_to_readable_server_flash_and_exclude_mmio(
     result = firmware_dump.firmware_dump_candidates_request()
 
     assert result["schema_version"] == 1
+    assert result["target"]["gdb_byte_order"] == {
+        "value": "little",
+        "source": "gdb",
+        "unavailable_reason": None,
+    }
+    assert result["target"]["architecture_variant"]["unavailable_reason"] == "no probe"
     assert result["regions"] == [
         {
             "index": 0,
@@ -95,6 +105,42 @@ def test_qualified_flash_can_be_read_only_in_bounded_exact_blocks(
         "size": 4,
         "content": base64.b64encode(b"rmwa").decode("ascii"),
     }
+
+
+def test_snapshot_retains_bound_probe_variant_without_a_new_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flash = MemoryRegion(0x1000, 0x1008, "flash", "gdb-server", probe_allowed=True)
+    _install_snapshot(monkeypatch, [flash], FakeMemory(0x1000, b"firmware"))
+    probe = ProbeResult.detected(decode_cpuid(0x410FC240))
+    monkeypatch.setattr(firmware_dump.SESSION, "context_bound_probe", lambda: (probe, None))
+
+    result = firmware_dump.firmware_dump_candidates_request()
+
+    assert result["target"]["architecture_variant"] == {
+        "value": "Armv7E-M",
+        "source": "architecture-probe",
+        "unavailable_reason": None,
+    }
+
+
+def test_byte_order_failure_is_recorded_and_changes_invalidate_capture(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    flash = MemoryRegion(0x1000, 0x1008, "flash", "gdb-server", probe_allowed=True)
+    _install_snapshot(monkeypatch, [flash], FakeMemory(0x1000, b"firmware"))
+
+    def unavailable() -> str:
+        raise ValueError("unrecognized endian")
+
+    monkeypatch.setattr(firmware_dump, "gdb_byte_order", unavailable)
+    candidates = firmware_dump.firmware_dump_candidates_request()
+    assert candidates["target"]["gdb_byte_order"]["value"] is None
+    assert "unrecognized endian" in candidates["target"]["gdb_byte_order"]["unavailable_reason"]
+
+    monkeypatch.setattr(firmware_dump, "gdb_byte_order", lambda: "little")
+    with pytest.raises(ValueError, match="context or memory map changed"):
+        firmware_dump.firmware_dump_read_request(candidates["context_token"], 0, 0, 1)
 
 
 def test_failed_block_is_explicit_and_never_encoded_as_success(

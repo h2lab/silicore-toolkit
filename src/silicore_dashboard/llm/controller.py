@@ -16,6 +16,8 @@ from typing import Self
 from uuid import uuid4
 
 from ..audit import AuditContext, AuditContextManager
+from ..analysis import AnalysisProvider
+from ..firmware import FirmwareWorkspace
 from ..metrics import MetricsRecorder, estimated_tokens
 from .approval import AuditorApprover
 from .confidentiality import TEST_DATA_WARNING, Redactor
@@ -237,11 +239,15 @@ class AgentController:
         sink: AgentSink,
         session_ids: Callable[[], str] = lambda: str(uuid4()),
         audit: AuditContextManager | None = None,
+        firmware_workspace: FirmwareWorkspace | None = None,
+        analysis_provider: AnalysisProvider | None = None,
     ) -> None:
         """Bind the provider to the server transport and the auditor interface."""
         self._settings = settings
         self._client = client
         self._audit = audit
+        self._firmware_workspace = firmware_workspace
+        self._analysis_provider = analysis_provider
         self._approver = approver
         self._sink = sink
         self._session_ids = session_ids
@@ -563,7 +569,13 @@ class AgentController:
             except ElfError:
                 elf = None
         with metrics.span("session.tool_schemas", session=session_id) as span:
-            tools = ToolCatalogue(include_skills=skills is not None).definitions(
+            tools = ToolCatalogue(
+                include_skills=skills is not None,
+                include_firmware=self._firmware_workspace is not None,
+                include_firmware_analysis=(
+                    self._firmware_workspace is not None and self._analysis_provider is not None
+                ),
+            ).definitions(
                 include_sources=sources is not None,
                 include_knowledge=self._settings.knowledge is not None,
                 include_project=project is not None,
@@ -586,6 +598,10 @@ class AgentController:
                 ProtectionPolicy(
                     knowledge_enabled=self._settings.knowledge is not None,
                     skills_enabled=skills is not None,
+                    firmware_enabled=self._firmware_workspace is not None,
+                    firmware_analysis_enabled=(
+                        self._firmware_workspace is not None and self._analysis_provider is not None
+                    ),
                 ),
                 approver=self._approver,
                 approval_timeout=self._settings.approval_timeout,
@@ -598,6 +614,8 @@ class AgentController:
                 knowledge=self._settings.knowledge,
                 skills=skills,
                 metrics=metrics,
+                firmware_workspace=self._firmware_workspace,
+                analysis_provider=self._analysis_provider,
             )
             self._orchestrator = AgentOrchestrator(
                 session,
@@ -610,6 +628,10 @@ class AgentController:
                 redactor=redactor,
                 knowledge_enabled=self._settings.knowledge is not None,
                 skills_enabled=skills is not None,
+                firmware_enabled=self._firmware_workspace is not None,
+                firmware_analysis_enabled=(
+                    self._firmware_workspace is not None and self._analysis_provider is not None
+                ),
                 metrics=metrics,
             )
             self._tools = tools

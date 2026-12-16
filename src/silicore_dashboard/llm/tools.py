@@ -12,6 +12,7 @@ from typing import Literal
 
 from pyGdbToolkit.shared.address_analysis import MAX_ADDRESS_ANALYSIS_BYTES
 from pyGdbToolkit.shared.firmware_identity import MAX_FIRMWARE_COMPARE_BYTES
+from silicore_dashboard.firmware import MAX_FIRMWARE_FILE_SIZE
 from silicore_dashboard.workspace import (
     AGENT_DOWNLOAD_MAX_BYTES,
     WORKSPACE_DOWNLOAD_CHUNK_SIZE,
@@ -180,6 +181,9 @@ class _Parameter:
 _TIMEOUT = _Parameter(
     "timeout", "number", "Tool operation timeout in seconds.", False, 0.001, 300, default=30
 )
+_ANALYSIS_TIMEOUT = _Parameter(
+    "timeout", "number", "Analysis timeout in seconds.", False, 0.001, 1800, default=1000
+)
 _COMMAND = _Parameter("command", "string", "One command line; never considered safe by its name.")
 _WORKSPACE_FILENAME = _Parameter(
     "filename",
@@ -197,9 +201,10 @@ class _Tool:
     effects: tuple[ActionEffect, ...] = (ActionEffect.OBSERVE,)
     parameters: tuple[_Parameter, ...] = ()
     prefix: str = ""
+    timeout: _Parameter = _TIMEOUT
 
     def definition(self) -> ToolDefinition:
-        parameters = (*self.parameters, _TIMEOUT)
+        parameters = (*self.parameters, self.timeout)
         return ToolDefinition(
             self.name,
             self.description,
@@ -214,7 +219,7 @@ class _Tool:
     def arguments(self, arguments: JsonObject) -> JsonObject:
         if not isinstance(arguments, dict) or not all(isinstance(key, str) for key in arguments):
             raise ToolValidationError("tool arguments must be an object with string keys")
-        parameters = (*self.parameters, _TIMEOUT)
+        parameters = (*self.parameters, self.timeout)
         unknown = set(arguments) - {parameter.name for parameter in parameters}
         if unknown:
             raise ToolValidationError(
@@ -649,6 +654,81 @@ _TOOLS = (
     ),
 )
 
+_FIRMWARE_TOOLS = (
+    _Tool(
+        "firmware_list",
+        "List up to 100 local firmware image IDs and address ranges. Use next_offset to "
+        "fetch subsequent pages; does not return firmware bytes.",
+        "local.firmware.list",
+        parameters=(
+            _Parameter("offset", "integer", "First image index.", False, 0, 1000000, default=0),
+        ),
+    ),
+    _Tool(
+        "firmware_dump_candidates",
+        "Qualify server-declared Flash regions by reading their endpoints on the stopped "
+        "target. Requires auditor approval. Returns a snapshot token and candidate bounds; "
+        "qualification does not prove that the entire region is readable or side-effect free.",
+        "firmware.dump.candidates",
+        (ActionEffect.READ_MEMORY,),
+    ),
+    _Tool(
+        "firmware_dump_region",
+        "Acquire one qualified candidate into the local firmware workspace. Requires auditor "
+        "approval of the exact range; use the token, region index, address and length from "
+        "a prior firmware_dump_candidates result. Returns image metadata and unreadable "
+        "block errors, never firmware bytes. Set timeout up to 300 seconds for larger regions.",
+        "local.firmware.dump",
+        (ActionEffect.READ_MEMORY, ActionEffect.PERSISTENT_CHANGE),
+        (
+            _Parameter("context_token", "string", "Candidate snapshot token.", max_length=64),
+            _Parameter("region_index", "integer", "Qualified candidate index.", maximum=65535),
+            _Parameter("address", "address", "Exact candidate start address.", maximum=2**64 - 1),
+            _Parameter(
+                "length",
+                "integer",
+                "Exact candidate size in bytes.",
+                minimum=1,
+                maximum=MAX_FIRMWARE_FILE_SIZE,
+            ),
+        ),
+    ),
+)
+
+_FIRMWARE_ANALYSIS_TOOLS = (
+    _Tool(
+        "firmware_analyze",
+        "Analyze a local firmware image with the configured headless analysis provider. "
+        "Requires approval and persists a native project and analysis result. "
+        "For raw dumps, architecture is inferred from recorded session metadata when possible. "
+        "A timed-out or cancelled analysis may continue modifying the native project.",
+        "local.firmware.analyze",
+        (ActionEffect.PERSISTENT_CHANGE,),
+        (_Parameter("image_id", "string", "Local firmware image ID.", max_length=36),),
+        timeout=_ANALYSIS_TIMEOUT,
+    ),
+    _Tool(
+        "firmware_functions",
+        "List up to 100 functions in an analyzed image, optionally filtered by name. "
+        "Requires approval to disclose function names and addresses to the model.",
+        "local.firmware.functions",
+        parameters=(
+            _Parameter("image_id", "string", "Local firmware image ID.", max_length=36),
+            _Parameter("filter", "text", "Case-insensitive name filter.", False, max_length=128),
+        ),
+    ),
+    _Tool(
+        "firmware_decompile",
+        "Decompile a function entry in an analyzed image. Requires approval to disclose "
+        "firmware-derived code to the model.",
+        "local.firmware.decompile",
+        parameters=(
+            _Parameter("image_id", "string", "Local firmware image ID.", max_length=36),
+            _Parameter("address", "address", "Function entry address.", maximum=2**64 - 1),
+        ),
+    ),
+)
+
 _SOURCE_TOOLS = (
     _Tool(
         "read",
@@ -1050,9 +1130,18 @@ class PreparedCall:
 class ToolCatalogue:
     """Advertise schemas and map validated calls to fixed RPC routes."""
 
-    def __init__(self, *, include_knowledge: bool = False, include_skills: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        include_knowledge: bool = False,
+        include_skills: bool = False,
+        include_firmware: bool = False,
+        include_firmware_analysis: bool = False,
+    ) -> None:
         self._include_knowledge = include_knowledge
         self._include_skills = include_skills
+        self._include_firmware = include_firmware
+        self._include_firmware_analysis = include_firmware_analysis
         self._include_disassembly = available()
 
     def _base_tools(self) -> tuple[_Tool, ...]:
@@ -1092,6 +1181,10 @@ class ToolCatalogue:
             tools += _PROJECT_TOOLS
         if include_elf:
             tools += _ELF_TOOLS
+        if self._include_firmware:
+            tools += _FIRMWARE_TOOLS
+        if self._include_firmware_analysis:
+            tools += _FIRMWARE_ANALYSIS_TOOLS
         knowledge_enabled = (
             self._include_knowledge if include_knowledge is None else include_knowledge
         )
@@ -1117,6 +1210,10 @@ class ToolCatalogue:
             tools += _KNOWLEDGE_TOOLS
         if self._include_skills:
             tools += _SKILL_TOOLS
+        if self._include_firmware:
+            tools += _FIRMWARE_TOOLS
+        if self._include_firmware_analysis:
+            tools += _FIRMWARE_ANALYSIS_TOOLS
         tool = next((tool for tool in tools if tool.name == call.name), None)
         if tool is None:
             raise ToolValidationError(f"unknown tool: {call.name}")
@@ -1126,6 +1223,8 @@ class ToolCatalogue:
             "svd_read_register",
             "elf_address_lookup",
             "analyze_address",
+            "firmware_dump_region",
+            "firmware_decompile",
         ) and isinstance(arguments["address"], str):
             arguments["address"] = int(arguments["address"], 16)
         params = dict(arguments)
@@ -1221,6 +1320,20 @@ class ToolCatalogue:
                 raise ToolValidationError("stack decoding needs explicit CPU register names")
             arguments["ranges"] = normalized_ranges
             params["ranges"] = normalized_ranges
+        elif tool.name == "firmware_dump_region":
+            address, length, token = (
+                arguments["address"],
+                arguments["length"],
+                arguments["context_token"],
+            )
+            if (
+                not isinstance(address, int)
+                or not isinstance(length, int)
+                or address + length > 2**64
+                or not isinstance(token, str)
+                or re.fullmatch(r"[0-9a-f]{64}", token) is None
+            ):
+                raise ToolValidationError("invalid firmware candidate token or address range")
         elif tool.name == "memory_read":
             address, length = arguments["address"], arguments["length"]
             if not isinstance(address, int) or not isinstance(length, int):

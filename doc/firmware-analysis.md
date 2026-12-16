@@ -28,7 +28,8 @@ reuses the existing memory-map, target-memory, file-transfer and ELF facilities.
 - The dashboard's `project` command transfers declared RTOS build artifacts.
   `ElfInspector` analyzes those local ELF artifacts with `pyelftools`; it is
   not a general firmware importer. Optional Capstone support only disassembles
-  explicitly supplied Thumb bytes. There is currently no Ghidra integration.
+  explicitly supplied Thumb bytes. Optional Ghidra support is provided as a
+  separate dashboard-side analysis provider below.
 - Dashboard skills and pyGdbKnowledge are optional LLM-facing facilities.
   Neither is required to acquire or import an image, or to run static analysis.
 
@@ -130,6 +131,29 @@ schema versions instead of guessing at fields.
 The export describes static analysis of the selected image only. It must not
 be presented as evidence of live target contents or actual hardware accesses.
 
+## Provider-independent analysis engine
+
+The `silicore_analysis` package imports the version-1 provider result into
+immutable models without importing Ghidra, the dashboard or an LLM. Its SVD
+correlator consumes the existing `SvdDevice.to_dict()` representation and
+builds per-function profiles from provider-resolved memory references. Its
+local CMSIS-SVD loader produces the same register metadata shape without
+depending on target-side toolkit modules.
+
+Each match retains the source instruction, referenced address, operation
+when the provider identifies one, peripheral/register names, candidate SVD
+fields, mapping confidence and evidence. Exact register-base matches are
+distinguished from in-register offsets and overlapping SVD declarations.
+Per-function profiles also group matched activity by peripheral, preserving
+the referenced registers and counts of read, write, read/write and unknown
+operations.
+Unmatched references are preserved with a reason instead of being discarded.
+Field candidates describe the matched register; they do not claim that a
+specific field was read or written. References are static provider evidence,
+not proof that an access executes on a live target. Indirect addresses are
+correlated when the provider supplies their resolved target; the engine does
+not yet perform architecture-specific data-flow reconstruction.
+
 ## Dashboard acquisition and import
 
 The local dashboard commands are:
@@ -139,6 +163,11 @@ firmware list
 firmware import FILE [--address ADDRESS]
 firmware candidates
 firmware dump REGION_INDEX
+firmware analyze IMAGE_ID
+firmware functions IMAGE_ID [FILTER]
+firmware decompile IMAGE_ID ADDRESS
+firmware correlate IMAGE_ID RESULT_FILE SVD_FILE
+firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS
 ```
 
 `firmware list` and `firmware import` work without a target connection. ELF
@@ -147,7 +176,7 @@ are rejected explicitly until an importer is added. `--firmware-workspace DIR`
 selects the persistent local image directory.
 
 Target acquisition requires a stopped GDB target and is deliberately
-operator-driven. `firmware candidates` reads the server-declared memory map,
+operator-authorized. `firmware candidates` reads the server-declared memory map,
 then samples the first and last byte of each `flash` range. A candidate is
 eligible only when both samples are readable and it does not overlap another
 declared range or a loaded SVD register envelope. This evidence does not prove
@@ -156,3 +185,114 @@ only the selected candidate, in 1 MiB blocks, with a 512 MiB region limit.
 Each block is checked against the candidate snapshot and current GDB context.
 Read errors are recorded and the remaining blocks are attempted; a transport
 or context failure aborts publication of the image.
+The image also retains GDB's effective byte order and any instruction-set
+variant from a context-bound, previously cached architecture probe. These are
+session observations, not proof of the target's actual configuration; no
+additional target probe is performed to obtain them. The byte-order snapshot is
+checked again before each block read. If unavailable, its reason is recorded.
+
+The dashboard agent can also request acquisition without a project. Its
+`firmware_dump_candidates` tool requires approval before sampling endpoints.
+After reviewing the returned candidates, the agent can propose
+`firmware_dump_region` using the exact token, index, address and length.
+The auditor must separately approve that range; the gateway verifies it
+against the qualified snapshot and the live target context before reading.
+Configured memory prohibitions remain effective: discovery is denied when
+endpoint addresses cannot be checked against a prohibition, and a dump is
+denied if its range overlaps one. The workspace stores the bytes locally;
+only the image ID, status, segment count and unreadable-block details are sent
+to the model.
+Timeout or cancellation does not publish an incomplete image, although an
+in-flight target read may still complete.
+
+## Optional Ghidra analysis and reverse engineering
+
+Ghidra is controlled locally through the PyGhidra Python API in headless mode;
+the dashboard does not launch Ghidra's graphical interface. The feature is
+opt-in, and neither the dashboard's normal operation nor `pyGdbServer`
+requires Ghidra. Install the optional Python dependency with
+`pip install silicore-toolkit[ghidra]`, then enable it with
+`--enable-ghidra` and provide `--ghidra-home DIR` or the `GHIDRA_HOME`
+environment variable. PyGhidra 3.2 requires Ghidra 12.0 or newer. Ghidra
+requires a compatible JDK; for example, the supplied Ghidra 12.2 distribution
+declares Java 25 as its minimum. `JAVA_HOME_OVERRIDE` can select that JDK.
+For raw target dumps, the provider selects a Ghidra language from the recorded
+GDB architecture, byte order and, when available, the context-bound
+architecture-probe variant. Automatic selection currently supports
+little-endian Cortex-M, AArch64, and explicitly sized RISC-V GDB architectures.
+For Cortex-M it selects a Thumb-default language. The dashboard normally runs
+`lscpu` on connection, which can populate the probe variant even when GDB
+reports only `arm`. Automatic selection rejects conflicting or insufficient
+metadata rather than guessing. Older dumps and imported BINs may lack these
+facts; big-endian and other ambiguous cases also require an explicit language.
+Use `--ghidra-language LANGUAGE_ID` or set `target.ghidra_language_id` in the
+image manifest; the command-line option takes precedence. If an existing
+Ghidra project uses a different language, use that existing language or
+acquire/import another image instead of silently reusing the wrong project.
+ELF imports use Ghidra's ELF loader to determine the language and image base.
+
+`firmware analyze IMAGE_ID` analyzes the selected local image without a
+connected target. Its versioned Silicore result is written to
+`analysis/ghidra-v1.json`; the corresponding native Ghidra project is retained
+under `analysis/ghidra/` so subsequent reverse-engineering commands can reuse
+the analysis. Fragmented dumps are loaded as separate memory blocks, preserving
+unreadable gaps rather than filling them. Analysis has a 15-minute timeout.
+
+Use `firmware functions IMAGE_ID [FILTER]` to browse analyzed functions from
+the dashboard; results are capped at 100 and can be narrowed by a case-
+insensitive name filter. Use `firmware decompile IMAGE_ID ADDRESS` to display
+Ghidra's decompilation for a function entry address. These commands do not
+open a separate Ghidra window. The static export contains functions,
+instructions, references, calls and control-flow blocks; it does not claim to
+describe live hardware state.
+
+With Ghidra enabled, the dashboard agent can use `firmware_list` to select a
+local image, `firmware_analyze` to analyze it, and `firmware_functions` and
+`firmware_decompile` to inspect the result. Analysis requires approval because
+it changes the local Ghidra project and writes the result. Function listing and
+decompilation each require approval before firmware-derived information is
+disclosed to the model provider. Analysis returns only a summary; no firmware
+bytes are sent to the model. The same language inference and error handling
+apply as for the manual command.
+
+The agent analysis timeout defaults to 1,000 seconds and can be set up to
+1,800 seconds. Ghidra's analysis monitor itself has a 15-minute limit.
+Cancelling or timing out the agent operation cannot stop a running worker:
+it may continue modifying the native Ghidra project. A timeout before analysis
+completes does not publish the JSON result. Check the workspace before retrying;
+cancellation during result persistence can still complete that write.
+SVD correlation is not yet available as an agent tool.
+
+The dashboard's capture selector and **Send dump to agent** button are separate
+from this firmware workspace: they handle small, temporary `capture-thumb`
+snapshots, disassembled locally and disclosed only after explicit selection.
+They do not list persistent firmware images or send Ghidra analysis to the
+agent. Use `firmware list` or the agent's `firmware_list` for persistent images;
+`firmware suggest` remains a manual command for selected function evidence
+correlated with an SVD.
+
+Use `firmware correlate IMAGE_ID RESULT_FILE SVD_FILE` to correlate a saved
+provider result with a local CMSIS-SVD file. `RESULT_FILE` is relative to the
+image's `analysis/` directory (for example, `ghidra-v1.json`); the SVD path may
+be absolute or relative to the dashboard's current directory. Correlation is
+provider-independent and does not require Ghidra to be enabled. It only uses
+memory-reference targets already present in the provider result; unmatched
+references remain reported, and a match is static evidence rather than proof
+of a runtime hardware access.
+
+Use `firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS` to request
+an LLM-assisted role and name suggestion for one analyzed function entry
+address. It requires `--llm`, `--llm-skills`, `--knowledge-url`, and a dashboard
+connection to pyGdbServer for the existing agent context; the command itself
+does not read target memory. The selected function's disassembly operands,
+references, calls, basic blocks, statically known callers, and SVD-correlated
+evidence are sent to the configured LLM, together with the analysis input
+digest. Calls and control-flow edges are provider observations and may be
+incomplete; their listing order does not prove a runtime execution sequence.
+When the complete evidence exceeds the agent prompt limit, the command reports
+an error rather than sending a silently truncated profile.
+The agent is asked to inspect applicable skills and retrieve relevant RAG
+documentation, then distinguish static facts, interpretations, and hypotheses
+with confidence and citations. Device-family knowledge is not hard-coded in
+the correlation engine. Suggestions are display-only: this command does not
+rename functions or modify Ghidra.

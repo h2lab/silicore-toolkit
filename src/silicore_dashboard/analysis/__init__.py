@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""Optional static-analysis providers for local firmware images."""
+
+from .provider import (
+    AnalysisError,
+    AnalysisInteractionProvider,
+    AnalysisProvider,
+    save_analysis_result,
+)
+
+__all__ = [
+    "AnalysisError",
+    "AnalysisInteractionProvider",
+    "AnalysisProvider",
+    "save_analysis_result",
+]

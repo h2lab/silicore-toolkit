@@ -3,6 +3,51 @@
 Choose a workflow based on available evidence. Adapt it rather than
 blindly executing every step. Check tool availability and target safety.
 
+## Dashboard firmware commands
+
+These are entered in the dashboard's manual command input, not called as
+agent tools. Inspect `firmware help` for the installed version.
+
+```text
+firmware import FILE [--address ADDRESS]
+firmware list
+firmware analyze IMAGE_ID
+firmware functions IMAGE_ID [FILTER]
+firmware decompile IMAGE_ID ADDRESS
+firmware correlate IMAGE_ID RESULT_FILE SVD_FILE
+firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS
+```
+
+Import accepts ELF or BIN; BIN requires `--address`. Analysis and
+decompilation require the optional `--enable-ghidra` integration and use
+PyGhidra headlessly, without opening Ghidra's graphical interface. The
+correlation and suggestion commands are described in
+`08-peripheral-reverse-engineering.md`.
+
+With a stopped target, `firmware candidates` checks server-declared Flash
+ranges and `firmware dump REGION_INDEX` explicitly acquires a selected
+qualified region; review the reported evidence first. A qualified range is
+not proof that every byte is readable, and unreadable blocks are recorded.
+For supported little-endian Cortex-M dumps, Ghidra selects a Thumb-default
+language from the recorded GDB and context-bound probe metadata; unavailable
+or conflicting metadata must not be guessed. The dashboard's **Send dump to
+agent** selector contains separate temporary `capture-thumb` snapshots, not
+the persistent images listed by `firmware list`.
+Import, analysis and correlation can be done without a target connection;
+suggestions currently require a pyGdbServer connection for the agent context.
+
+The agent tools `firmware_dump_candidates` and `firmware_dump_region` offer
+the same acquisition path without a project. Each requires auditor approval;
+use the exact token, index, address and length from the qualified candidate.
+The image stays in the local firmware workspace, and the model receives only
+its ID, status and unreadable-block details. With Ghidra enabled, use
+`firmware_list` to select an image, `firmware_analyze` to analyze it, and
+`firmware_functions` or `firmware_decompile` to inspect it. Analysis and each
+disclosure of function information require separate approval. Ghidra uses the
+captured architecture metadata when sufficient; do not invent a language ID
+when inference fails. A timed-out or cancelled analysis can continue modifying
+its native project. Peripheral correlation remains a manual operation.
+
 ## A. Unknown raw firmware image
 
 1. Identify format, size and hash.

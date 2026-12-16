@@ -66,6 +66,52 @@ def _prohibited(start: int = 0x1000, end: int = 0x1010) -> MemoryRegion:
     return MemoryRegion(start, end, "protected", "auditor", "Device control")
 
 
+def test_firmware_acquisition_obeys_approvals_and_memory_prohibitions() -> None:
+    candidates = ToolCall("c", "firmware_dump_candidates", {})
+    dump = ToolCall(
+        "d",
+        "firmware_dump_region",
+        {"context_token": "a" * 64, "region_index": 0, "address": 0x1000, "length": 16},
+    )
+    policy = ProtectionPolicy(firmware_enabled=True)
+    for call in (candidates, dump):
+        assert policy.evaluate(_plan(call), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+        assert ProtectionPolicy().evaluate(_plan(call), _context()).outcome is PolicyOutcome.DENY
+        assert (
+            ProtectionPolicy(firmware_enabled=True, denied_tools=("memory_read",))
+            .evaluate(_plan(call), _context())
+            .outcome
+            is PolicyOutcome.DENY
+        )
+        assert (
+            ProtectionPolicy(firmware_enabled=True, denied_memory=(_prohibited(),))
+            .evaluate(_plan(call), _context())
+            .outcome
+            is PolicyOutcome.DENY
+        )
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("firmware_analyze", {"image_id": "image-1"}),
+        ("firmware_functions", {"image_id": "image-1"}),
+        ("firmware_decompile", {"image_id": "image-1", "address": "0x1000"}),
+    ],
+)
+def test_firmware_analysis_requires_approval(name: str, arguments: dict[str, Any]) -> None:
+    call = ToolCall("analysis", name, arguments)
+    enabled = ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True)
+    assert enabled.evaluate(_plan(call), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+    assert ProtectionPolicy(firmware_enabled=True).evaluate(_plan(call), _context()).outcome is (
+        PolicyOutcome.DENY
+    )
+    denied = ProtectionPolicy(
+        firmware_enabled=True, firmware_analysis_enabled=True, denied_tools=(name,)
+    )
+    assert denied.evaluate(_plan(call), _context()).outcome is PolicyOutcome.DENY
+
+
 @pytest.mark.parametrize(
     "name,arguments",
     [

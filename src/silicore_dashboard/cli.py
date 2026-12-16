@@ -11,6 +11,8 @@ from pathlib import Path
 import sys
 
 from .app import SilicoreDashboardApp
+from .analysis.ghidra import GhidraProvider
+from .analysis.provider import AnalysisError, AnalysisProvider
 from .firmware import default_firmware_workspace
 from .llm.controller import AgentSettings
 from .llm.confidentiality import Redactor
@@ -37,6 +39,23 @@ def _parser(registry: ProviderRegistry) -> argparse.ArgumentParser:
         default=default_firmware_workspace(),
         metavar="DIR",
         help="Local workspace for imported and acquired firmware images",
+    )
+    ghidra = parser.add_argument_group("Optional Ghidra analysis")
+    ghidra.add_argument(
+        "--enable-ghidra",
+        action="store_true",
+        help="Enable local Ghidra Headless analysis of firmware images",
+    )
+    ghidra.add_argument(
+        "--ghidra-home",
+        type=Path,
+        metavar="DIR",
+        help="Ghidra installation directory (or use GHIDRA_HOME)",
+    )
+    ghidra.add_argument(
+        "--ghidra-language",
+        metavar="LANGUAGE_ID",
+        help="Ghidra language ID for raw BIN images, including processor and byte order",
     )
     agent = parser.add_argument_group("Agent CLI")
     agent.add_argument(
@@ -183,6 +202,31 @@ def agent_settings(
         parser.error(f"--llm-context-limit: {error}")
 
 
+def analysis_provider(
+    parser: argparse.ArgumentParser,
+    arguments: argparse.Namespace,
+    environ: Mapping[str, str],
+) -> AnalysisProvider | None:
+    """Build the optional analysis provider and validate its installation at startup."""
+    home_option: Path | None = arguments.ghidra_home
+    language_id: str | None = arguments.ghidra_language
+    if not arguments.enable_ghidra:
+        if home_option is not None or language_id is not None:
+            parser.error("--ghidra-home and --ghidra-language require --enable-ghidra")
+        return None
+    home = home_option
+    if home is None:
+        configured_home = environ.get("GHIDRA_HOME", "").strip()
+        if configured_home:
+            home = Path(configured_home)
+    if home is None:
+        parser.error("--enable-ghidra requires --ghidra-home or GHIDRA_HOME")
+    try:
+        return GhidraProvider(home, language_id)
+    except AnalysisError as error:
+        parser.error(f"--enable-ghidra: {error}")
+
+
 def close_metrics(metrics: MetricsRecorder) -> bool:
     """Close the metrics destination, reporting a failure on standard error.
 
@@ -204,11 +248,15 @@ def main() -> None:
     registry = default_registry()
     parser = _parser(registry)
     arguments = parser.parse_args()
+    provider = analysis_provider(parser, arguments, os.environ)
     agent = agent_settings(parser, arguments, registry, os.environ)
     try:
         asyncio.run(
             SilicoreDashboardApp(
-                arguments.url, agent, firmware_workspace=arguments.firmware_workspace
+                arguments.url,
+                agent,
+                firmware_workspace=arguments.firmware_workspace,
+                analysis_provider=provider,
             ).run_async()
         )
     finally:

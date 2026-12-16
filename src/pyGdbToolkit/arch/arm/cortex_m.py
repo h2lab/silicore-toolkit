@@ -131,6 +131,11 @@ class CortexMTargetDescription(ArmTargetDescription):
     core: CortexMCoreDescription | None
 
     @property
+    def architecture_variant(self) -> str | None:
+        """Return the architecture version identified from the Cortex-M core."""
+        return None if self.core is None else self.core.architecture_version.value
+
+    @property
     def identification_registers(self) -> tuple[tuple[str, int], ...]:
         """Expose the CPUID already read by the architecture probe."""
         return (("CPUID", self.raw_cpuid),)

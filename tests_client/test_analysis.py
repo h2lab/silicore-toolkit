@@ -1,0 +1,956 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""Optional static-analysis provider and Ghidra CLI tests."""
+
+import asyncio
+import base64
+from contextlib import nullcontext
+import hashlib
+import importlib
+import json
+from pathlib import Path
+import struct
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+import silicore_dashboard.analysis.ghidra as ghidra_module
+from silicore_dashboard.analysis import AnalysisError
+from silicore_dashboard.analysis.ghidra import GhidraProvider
+from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.cli import _parser, analysis_provider
+from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, decode_dump_candidates
+from silicore_dashboard.llm.contracts import JsonObject
+from silicore_dashboard.llm.controller import AgentSettings
+from silicore_dashboard.llm.knowledge import KnowledgeClient
+from silicore_dashboard.llm.orchestrator import AgentBudget, RunOutcome
+from silicore_dashboard.llm.registry import default_registry
+from silicore_dashboard.llm.scripted import ScriptedProvider
+
+_LANGUAGE_ID = "ARM:LE:32:v7"
+
+
+@pytest.fixture
+def pyghidra_api(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    class FakeJavaException(Exception):
+        pass
+
+    api = SimpleNamespace(
+        started=Mock(return_value=True),
+        start=Mock(),
+        modules={},
+    )
+    real_import_module = importlib.import_module
+
+    def fake_import_module(name: str) -> object:
+        if name == "pyghidra":
+            return api
+        if name == "jpype":
+            return SimpleNamespace(JException=FakeJavaException)
+        if name in api.modules:
+            return api.modules[name]
+        return real_import_module(name)
+
+    monkeypatch.setattr(ghidra_module, "version", lambda _: "3.2.0")
+    monkeypatch.setattr(
+        ghidra_module, "importlib", SimpleNamespace(import_module=fake_import_module)
+    )
+    return api
+
+
+def _ghidra_home(root: Path, version: str = "12.0") -> Path:
+    root.mkdir()
+    (root / "Ghidra").mkdir()
+    (root / "Ghidra" / "application.properties").write_text(
+        f"application.version={version}\n", encoding="utf-8"
+    )
+    return root
+
+
+def _analysis_result(image: FirmwareImage, input_digest: str) -> JsonObject:
+    return {
+        "schema_version": 1,
+        "provider": "ghidra",
+        "input": {"image_id": image.image_id, "sha256": input_digest},
+        "program": {
+            "name": "firmware",
+            "format": "Raw Binary",
+            "language_id": _LANGUAGE_ID,
+            "compiler_spec_id": "default",
+            "endianness": "little",
+            "image_base": 0x08001000,
+        },
+        "functions": [],
+    }
+
+
+class _Iterator:
+    def __init__(self, values: list[object]) -> None:
+        self._values = iter(values)
+        self._next: object | None = None
+        self._advance()
+
+    def _advance(self) -> None:
+        self._next = next(self._values, None)
+
+    def hasNext(self) -> bool:
+        return self._next is not None
+
+    def next(self) -> object:
+        value = self._next
+        if value is None:
+            raise StopIteration
+        self._advance()
+        return value
+
+
+def _function(name: str, address: int) -> Mock:
+    function = Mock()
+    entry_point = Mock()
+    entry_point.getOffset.return_value = address
+    function.getEntryPoint.return_value = entry_point
+    function.getName.return_value = name
+    return function
+
+
+def _set_program_context(api: SimpleNamespace, program: Mock) -> Mock:
+    project = Mock()
+    api.open_project = Mock(return_value=project)
+    api.program_context = Mock(side_effect=lambda *_: nullcontext(program))
+    return project
+
+
+def _raw_image(workspace: FirmwareWorkspace, tmp_path: Path) -> FirmwareImage:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(b"\x00\xbf\x00\xbf")
+    return workspace.import_image(source, 0x08001000)
+
+
+def _minimal_elf() -> bytes:
+    entry = 0x08001001
+    header = (
+        b"\x7fELF"
+        + bytes((1, 1, 1, 0, 0))
+        + b"\x00" * 7
+        + struct.pack(
+            "<HHIIIIIHHHHHH",
+            2,
+            40,
+            1,
+            entry,
+            52,
+            0,
+            0,
+            52,
+            32,
+            1,
+            0,
+            0,
+            0,
+        )
+    )
+    segment = struct.pack("<8I", 1, 84, 0x08001000, 0x08001000, 4, 8, 5, 4)
+    return header + segment + b"CODE"
+
+
+def test_ghidra_provider_runs_headless_with_explicit_raw_binary_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    provider = GhidraProvider(home, _LANGUAGE_ID)
+    captured: list[tuple[object, ...]] = []
+
+    def analyze(
+        project_path: Path,
+        import_path: Path,
+        image_id: str,
+        input_digest: str,
+        language_id: str | None,
+        load_address: int | None,
+        extra_segments: tuple[object, ...],
+    ) -> JsonObject:
+        captured.append(
+            (
+                project_path,
+                import_path.name,
+                import_path.read_bytes(),
+                image_id,
+                input_digest,
+                language_id,
+                load_address,
+                extra_segments,
+            )
+        )
+        return _analysis_result(image, input_digest)
+
+    monkeypatch.setattr(provider, "_analyze_program", analyze)
+
+    result = provider.analyze(image)
+
+    assert result["provider"] == "ghidra"
+    assert result["input"]["image_id"] == image.image_id
+    assert result["program"]["language_id"] == _LANGUAGE_ID
+    assert result["functions"] == []
+    assert captured[0][1:3] == ("segment-0000.bin", b"\x00\xbf\x00\xbf")
+    assert captured[0][5:] == (_LANGUAGE_ID, 0x08001000, ())
+    assert captured[0][0] == image.directory / "analysis" / "ghidra" / captured[0][4]
+    assert pyghidra_api.started.call_count == 1
+
+
+def test_ghidra_provider_uses_elf_metadata_without_raw_binary_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    source = tmp_path / "firmware.elf"
+    source.write_bytes(_minimal_elf())
+    image = workspace.import_image(source)
+    provider = GhidraProvider(home)
+    captured: list[tuple[str | None, int | None, str]] = []
+
+    def analyze(
+        project_path: Path,
+        import_path: Path,
+        image_id: str,
+        input_digest: str,
+        language_id: str | None,
+        load_address: int | None,
+        extra_segments: tuple[object, ...],
+    ) -> JsonObject:
+        captured.append((language_id, load_address, import_path.suffix))
+        return _analysis_result(image, input_digest)
+
+    monkeypatch.setattr(provider, "_analyze_program", analyze)
+
+    result = provider.analyze(image)
+
+    assert result["input"]["image_id"] == image.image_id
+    assert captured == [(None, None, ".elf")]
+    assert pyghidra_api.started.call_count == 1
+
+
+def test_ghidra_provider_stages_noncontiguous_segments_without_filling_gaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    first_segment = image.manifest["regions"][0]["segments"][0]
+    first_segment["size"] = 4
+    image.manifest["regions"][0]["end"] = 0x0800100C
+    second_bytes = b"\x01\x02\x03\x04"
+    second_path = image.directory / "segments" / "second.bin"
+    second_path.parent.mkdir()
+    second_path.write_bytes(second_bytes)
+    image.manifest["artifacts"].append(
+        {
+            "path": "segments/second.bin",
+            "format": "bin",
+            "size": len(second_bytes),
+            "sha256": hashlib.sha256(second_bytes).hexdigest(),
+        }
+    )
+    image.manifest["regions"][0]["segments"].append(
+        {
+            "start": 0x08001008,
+            "size": len(second_bytes),
+            "path": "segments/second.bin",
+            "sha256": hashlib.sha256(second_bytes).hexdigest(),
+        }
+    )
+    image.manifest_path.write_text(json.dumps(image.manifest), encoding="utf-8")
+    image = workspace.list_images()[0]
+    provider = GhidraProvider(home, _LANGUAGE_ID)
+    captured: list[tuple[int, bytes]] = []
+
+    def analyze(
+        project_path: Path,
+        import_path: Path,
+        image_id: str,
+        input_digest: str,
+        language_id: str | None,
+        load_address: int | None,
+        extra_segments: tuple[object, ...],
+    ) -> JsonObject:
+        captured.append((load_address or 0, import_path.read_bytes()))
+        captured.extend(
+            (getattr(segment, "start"), getattr(segment, "path").read_bytes())
+            for segment in extra_segments
+        )
+        return _analysis_result(image, input_digest)
+
+    monkeypatch.setattr(provider, "_analyze_program", analyze)
+
+    result = provider.analyze(image)
+
+    assert result["input"]["image_id"] == image.image_id
+    assert captured == [(0x08001000, b"\x00\xbf\x00\xbf"), (0x08001008, second_bytes)]
+    assert pyghidra_api.started.call_count == 1
+
+
+def test_ghidra_provider_requires_language_metadata_for_raw_bins(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+
+    with pytest.raises(AnalysisError, match="requires a Ghidra language ID"):
+        GhidraProvider(home).analyze(image)
+
+
+@pytest.mark.parametrize(
+    "architecture,variant,expected",
+    [
+        ("arm", "Armv7E-M", "ARM:LE:32:Cortex"),
+        ("armv7-m", None, "ARM:LE:32:Cortex"),
+        ("armv8-m.main", "Armv8-M Mainline", "ARM:LE:32:v8-m"),
+        ("arm", "Armv8.1-M Mainline", "ARM:LE:32:v8-m"),
+        ("aarch64", None, "AARCH64:LE:64:v8A"),
+        ("riscv:rv32", None, "RISCV:LE:32:default"),
+        ("riscv:rv64", None, "RISCV:LE:64:default"),
+    ],
+)
+def test_ghidra_selects_language_from_recorded_target_metadata(
+    tmp_path: Path,
+    pyghidra_api: SimpleNamespace,
+    architecture: str,
+    variant: str | None,
+    expected: str,
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    image.manifest["target"] = {
+        "architecture": architecture,
+        "architecture_variant": {
+            "value": variant,
+            "source": "architecture-probe",
+            "unavailable_reason": None if variant else "no probe",
+        },
+        "gdb_byte_order": {"value": "little", "source": "gdb", "unavailable_reason": None},
+    }
+    image.manifest_path.write_text(json.dumps(image.manifest), encoding="utf-8")
+    image = FirmwareWorkspace(tmp_path / "workspace").list_images()[0]
+
+    assert GhidraProvider(_ghidra_home(tmp_path / "ghidra"))._language_for_image(image) == expected
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"architecture": "arm", "gdb_byte_order": {"value": "little"}},
+        {"architecture": "armv7-m", "gdb_byte_order": {"value": "big"}},
+        {"architecture": "armv7-m"},
+        {"architecture": "riscv", "gdb_byte_order": {"value": "little"}},
+    ],
+)
+def test_ghidra_does_not_guess_ambiguous_language(
+    tmp_path: Path, pyghidra_api: SimpleNamespace, target: dict[str, object]
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    image.manifest["target"] = target
+
+    with pytest.raises(AnalysisError, match="insufficient for automatic selection"):
+        GhidraProvider(_ghidra_home(tmp_path / "ghidra"))._language_for_image(image)
+
+
+@pytest.mark.parametrize("variant", ["Armv7E-M", "Armv8-M Mainline"])
+def test_ghidra_rejects_conflicting_gdb_and_probe_variants(
+    tmp_path: Path, pyghidra_api: SimpleNamespace, variant: str
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    image.manifest["target"] = {
+        "architecture": "armv7-m",
+        "architecture_variant": {"value": variant},
+        "gdb_byte_order": {"value": "little"},
+    }
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    with pytest.raises(AnalysisError, match="conflicts with probe variant"):
+        provider._language_for_image(image)
+
+
+def test_ghidra_explicit_language_takes_precedence_over_inference(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    image.manifest["target"] = {
+        "architecture": "armv7-m",
+        "gdb_byte_order": {"value": "little"},
+        "ghidra_language_id": "ARM:LE:32:v8-m",
+    }
+    home = _ghidra_home(tmp_path / "ghidra")
+    assert GhidraProvider(home)._language_for_image(image) == "ARM:LE:32:v8-m"
+    assert GhidraProvider(home, _LANGUAGE_ID)._language_for_image(image) == _LANGUAGE_ID
+    image.manifest["target"]["ghidra_language_id"] = "invalid"
+    with pytest.raises(AnalysisError, match="invalid target.ghidra_language_id"):
+        GhidraProvider(home)._language_for_image(image)
+
+
+def test_ghidra_rejects_reuse_of_project_with_different_language(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    project = Mock()
+    pyghidra_api.open_project = Mock(return_value=project)
+    program = Mock()
+    program.getLanguage.return_value.getLanguageID.return_value = "ARM:LE:32:v7"
+    pyghidra_api.program_context = Mock(return_value=nullcontext(program))
+
+    with pytest.raises(AnalysisError, match="existing Ghidra project uses"):
+        provider._analyze_program(
+            tmp_path / "project",
+            tmp_path / "firmware.bin",
+            "id",
+            "a" * 64,
+            "ARM:LE:32:Cortex",
+            0x08000000,
+            (),
+        )
+    program.save.assert_not_called()
+    project.close.assert_called_once()
+
+
+def test_dump_metadata_drives_offline_ghidra_analysis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pyghidra_api: SimpleNamespace
+) -> None:
+    response = {
+        "schema_version": 1,
+        "context_token": "a" * 64,
+        "target": {
+            "architecture": "arm",
+            "architecture_variant": {
+                "value": "Armv7E-M",
+                "source": "architecture-probe",
+                "unavailable_reason": None,
+            },
+            "gdb_byte_order": {
+                "value": "little",
+                "source": "gdb",
+                "unavailable_reason": None,
+            },
+        },
+        "regions": [
+            {
+                "index": 0,
+                "start": 0x08001000,
+                "end": 0x08001004,
+                "kind": "flash",
+                "source": "gdb-server",
+                "qualified": True,
+                "qualification": "readable endpoints",
+            }
+        ],
+    }
+    token, target, candidates = decode_dump_candidates(response)
+    rpc = Mock()
+    rpc.request = AsyncMock(
+        return_value={
+            "schema_version": 1,
+            "status": "readable",
+            "address": 0x08001000,
+            "size": 4,
+            "content": base64.b64encode(b"\x00\xbf\x00\xbf").decode("ascii"),
+        }
+    )
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    asyncio.run(workspace.dump_region(rpc, token, candidates[0], target))
+    image = workspace.list_images()[0]
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    captured: list[tuple[str | None, int | None]] = []
+
+    def analyze(
+        project_path: Path,
+        import_path: Path,
+        image_id: str,
+        input_digest: str,
+        language_id: str | None,
+        load_address: int | None,
+        extra_segments: tuple[object, ...],
+    ) -> JsonObject:
+        captured.append((language_id, load_address))
+        result = _analysis_result(image, input_digest)
+        program = result["program"]
+        assert isinstance(program, dict)
+        program["language_id"] = language_id
+        return result
+
+    monkeypatch.setattr(provider, "_analyze_program", analyze)
+    result = provider.analyze(image)
+    assert captured == [("ARM:LE:32:Cortex", 0x08001000)]
+    assert result["program"]["language_id"] == "ARM:LE:32:Cortex"
+
+
+def test_ghidra_provider_persists_project_and_uses_raw_binary_base_address(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pyghidra_api: SimpleNamespace,
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    provider = GhidraProvider(home, _LANGUAGE_ID)
+    project = Mock()
+    project.getProjectData.return_value.getFile.return_value = None
+    pyghidra_api.open_project = Mock(return_value=project)
+    builder = Mock()
+    for method in ("project", "source", "name", "loaders", "language", "addLoaderArg"):
+        getattr(builder, method).return_value = builder
+    load_results = Mock()
+    builder.load.return_value = load_results
+    pyghidra_api.program_loader = Mock(return_value=builder)
+    program = Mock()
+    pyghidra_api.program_context = Mock(side_effect=lambda *_: nullcontext(program))
+    pyghidra_api.task_monitor = Mock(return_value=object())
+    pyghidra_api.modules["ghidra.program.util"] = SimpleNamespace(
+        GhidraProgramUtilities=SimpleNamespace(shouldAskToAnalyze=Mock(return_value=False))
+    )
+    monkeypatch.setattr(
+        provider, "_export_program", lambda _api, _program, _image_id, digest: _analysis_result(image, digest)
+    )
+    import_path = tmp_path / "firmware.bin"
+    import_path.write_bytes(b"\x00\xbf\x00\xbf")
+
+    provider._analyze_program(
+        tmp_path / "project",
+        import_path,
+        image.image_id,
+        "a" * 64,
+        _LANGUAGE_ID,
+        0x08001000,
+        (),
+    )
+
+    builder.addLoaderArg.assert_called_once_with("baseAddr", "0x8001000")
+    load_results.save.assert_called_once_with(pyghidra_api.task_monitor.return_value)
+    load_results.close.assert_called_once()
+    program.save.assert_called_once()
+    project.save.assert_called_once()
+    project.close.assert_called_once()
+
+
+def test_ghidra_provider_rejects_incompatible_installation(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra", "11.0")
+
+    with pytest.raises(AnalysisError, match="12.0 or newer"):
+        GhidraProvider(home)
+
+
+def test_ghidra_cli_is_opt_in_and_accepts_ghidra_home_environment(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    parser = _parser(default_registry())
+    arguments = parser.parse_args([])
+    assert analysis_provider(parser, arguments, {}) is None
+
+    home = _ghidra_home(tmp_path / "ghidra")
+    parser = _parser(default_registry())
+    arguments = parser.parse_args(["--enable-ghidra", "--ghidra-language", _LANGUAGE_ID])
+
+    provider = analysis_provider(parser, arguments, {"GHIDRA_HOME": str(home)})
+
+    assert isinstance(provider, GhidraProvider)
+    assert provider.language_id == _LANGUAGE_ID
+
+
+def test_ghidra_cli_rejects_path_without_explicit_enable(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    parser = _parser(default_registry())
+    arguments = parser.parse_args(["--ghidra-home", str(tmp_path)])
+
+    with pytest.raises(SystemExit):
+        analysis_provider(parser, arguments, {})
+
+    assert "--ghidra-home and --ghidra-language require --enable-ghidra" in capsys.readouterr().err
+
+
+def test_ghidra_provider_lists_filtered_functions_with_result_cap(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    provider = GhidraProvider(home, _LANGUAGE_ID)
+    program = Mock()
+    manager = program.getFunctionManager.return_value
+    functions = [_function(f"Reset_{index}", 0x08001000 + index * 4) for index in range(101)]
+    functions.append(_function("Other", 0x08002000))
+    manager.getFunctions.side_effect = lambda _: _Iterator(functions)
+    project = _set_program_context(pyghidra_api, program)
+
+    results, truncated = provider.list_functions(image, "rEsEt")
+
+    assert len(results) == 100
+    assert results[0] == {"address": 0x08001000, "name": "Reset_0"}
+    assert truncated
+    assert project.close.call_count == 1
+
+    results, truncated = provider.list_functions(image, "other")
+    assert results == [{"address": 0x08002000, "name": "Other"}]
+    assert not truncated
+    assert project.close.call_count == 2
+
+
+def test_ghidra_provider_decompiles_function_by_entry_address(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    provider = GhidraProvider(home, _LANGUAGE_ID)
+    program = Mock()
+    function = _function("main", 0x08001000)
+    program.getFunctionManager.return_value.getFunctionAt.return_value = function
+    _set_program_context(pyghidra_api, program)
+    decompiled_function = Mock()
+    decompiled_function.getC.return_value = "int main(void) { return 0; }"
+    results = Mock()
+    results.decompileCompleted.return_value = True
+    results.getDecompiledFunction.return_value = decompiled_function
+    decompiler = Mock()
+    decompiler.openProgram.return_value = True
+    decompiler.decompileFunction.return_value = results
+    pyghidra_api.modules["ghidra.app.decompiler"] = SimpleNamespace(
+        DecompInterface=Mock(return_value=decompiler)
+    )
+    pyghidra_api.task_monitor = Mock(return_value=object())
+
+    output = provider.decompile(image, "0x08001000")
+
+    assert output == "int main(void) { return 0; }"
+    decompiler.decompileFunction.assert_called_once_with(
+        function, 60, pyghidra_api.task_monitor.return_value
+    )
+    decompiler.dispose.assert_called_once()
+
+
+def test_ghidra_provider_rejects_invalid_decompile_address(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+
+    with pytest.raises(AnalysisError, match="invalid function address"):
+        provider.decompile(image, "not-an-address")
+
+
+def test_dashboard_routes_function_listing_and_decompilation(
+    tmp_path: Path,
+) -> None:
+    class InteractiveProvider:
+        provider_id = "fixture"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            return {}
+
+        def list_functions(
+            self, image: FirmwareImage, filter_text: str = ""
+        ) -> tuple[list[JsonObject], bool]:
+            assert filter_text == "Reset"
+            return [{"address": 0x08001000, "name": "Reset_Handler"}], False
+
+        def decompile(self, image: FirmwareImage, address: str) -> str:
+            assert address == "0x08001000"
+            return "void Reset_Handler(void) {}"
+
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        firmware_workspace=workspace.root,
+        analysis_provider=InteractiveProvider(),
+    )
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command(f"firmware functions {image.image_id} Reset"))
+    asyncio.run(app.execute_command(f"firmware decompile {image.image_id} 0x08001000"))
+
+    output = [call.args[0] for call in app._append_output.call_args_list]
+    assert "0x8001000  Reset_Handler" in output
+    assert "void Reset_Handler(void) {}" in output
+
+
+def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    analysis_directory = image.directory / "analysis"
+    analysis_directory.mkdir()
+    result = {
+        "schema_version": 1,
+        "provider": "fixture",
+        "input": {"image_id": image.image_id, "sha256": "a" * 64},
+        "program": {
+            "name": "firmware",
+            "format": "ELF",
+            "language_id": _LANGUAGE_ID,
+            "compiler_spec_id": "default",
+            "endianness": "little",
+            "image_base": 0x08001000,
+        },
+        "functions": [
+            {
+                "start": 0x08001000,
+                "end": 0x08001004,
+                "name": "read_gpio",
+                "instructions": [
+                    {
+                        "address": 0x08001000,
+                        "bytes": "6800",
+                        "mnemonic": "ldr",
+                        "operands": ["r0", "[r1]"],
+                    }
+                ],
+                "memory_references": [
+                    {
+                        "source": 0x08001000,
+                        "target": 0x40000014,
+                        "kind": "READ",
+                    }
+                ],
+                "calls": [],
+                "basic_blocks": [
+                    {"start": 0x08001000, "end": 0x08001002, "successors": [0x08001002]},
+                    {"start": 0x08001002, "end": 0x08001004, "successors": [0x08001000]},
+                ],
+            },
+            {
+                "start": 0x08002000,
+                "end": 0x08002004,
+                "name": "caller",
+                "instructions": [],
+                "memory_references": [],
+                "calls": [
+                    {"source": 0x08002000, "target": 0x08001000, "target_name": "read_gpio"},
+                    {"source": 0x08002002, "target": 0x08003000, "target_name": "other"},
+                ],
+                "basic_blocks": [],
+            },
+        ],
+    }
+    (analysis_directory / "fixture-v1.json").write_text(json.dumps(result), encoding="utf-8")
+    svd_path = tmp_path / "device.svd"
+    svd_path.write_text(
+        """<device>
+  <name>ExampleDevice</name>
+  <addressUnitBits>8</addressUnitBits>
+  <peripherals>
+    <peripheral>
+      <name>GPIOA</name>
+      <baseAddress>0x40000000</baseAddress>
+      <registers>
+        <register>
+          <name>ODR</name>
+          <addressOffset>0x14</addressOffset>
+          <size>32</size>
+          <fields>
+            <field>
+              <name>ODR0</name>
+              <bitOffset>0</bitOffset>
+              <bitWidth>1</bitWidth>
+            </field>
+          </fields>
+        </register>
+      </registers>
+    </peripheral>
+  </peripherals>
+</device>
+""",
+        encoding="utf-8",
+    )
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        agent=AgentSettings(
+            ScriptedProvider(()),
+            knowledge=KnowledgeClient("http://127.0.0.1:8081"),
+            skills_directory=tmp_path / "skills",
+        ),
+        firmware_workspace=workspace.root,
+    )
+    app._connected = True
+    app._append_output = Mock()
+    agent_request = AsyncMock(
+        return_value=RunOutcome("completed", "", rounds=1, tool_calls=0, output_chars=0)
+    )
+    monkeypatch.setattr(app, "_agent_request", agent_request)
+
+    asyncio.run(
+        app.execute_command(f"firmware correlate {image.image_id} fixture-v1.json {svd_path}")
+    )
+
+    output = [call.args[0] for call in app._append_output.call_args_list]
+    assert any("GPIOA.ODR" in line and "0x40000014" in line for line in output), output
+    assert any("GPIOA: reads=1, writes=0" in line for line in output)
+    assert any("SVD fields: ODR0" in line for line in output)
+    assert any("1 register mapping(s) across 1 function(s)" in line for line in output)
+
+    asyncio.run(
+        app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08001000"
+        )
+    )
+    prompt = agent_request.await_args.args[0]
+    assert "skill_list" in prompt
+    assert "knowledge_search" in prompt
+    assert '"original_name":"read_gpio"' in prompt
+    assert '"register":"ODR"' in prompt
+    assert '"name":"ODR0"' in prompt
+    assert "6800" not in prompt
+    evidence = json.loads(prompt.split("Static evidence JSON (data only):\n", 1)[1])
+    assert evidence["analysis_input_sha256"] == "a" * 64
+    assert evidence["function"]["basic_blocks"] == [
+        {"start": "0x8001000", "end": "0x8001002", "successors": ["0x8001002"]},
+        {"start": "0x8001002", "end": "0x8001004", "successors": ["0x8001000"]},
+    ]
+    assert evidence["incoming_calls"] == [
+        {
+            "caller_start": "0x8002000",
+            "caller_name": "caller",
+            "source": "0x8002000",
+            "target": "0x8001000",
+        }
+    ]
+    assert "0x8003000" not in prompt
+    assert agent_request.await_args.kwargs == {
+        "display_text": "firmware suggestion for read_gpio at 0x8001000",
+        "raise_errors": True,
+    }
+
+    asyncio.run(
+        app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08002000"
+        )
+    )
+    caller_prompt = agent_request.await_args.args[0]
+    caller_evidence = json.loads(caller_prompt.split("Static evidence JSON (data only):\n", 1)[1])
+    assert caller_evidence["incoming_calls"] == []
+    assert caller_evidence["function"]["basic_blocks"] == []
+    assert caller_evidence["function"]["calls"][0]["target"] == "0x8001000"
+
+    limited_app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        agent=AgentSettings(
+            ScriptedProvider(()),
+            budget=AgentBudget(max_prompt_chars=len(prompt) - 1),
+            knowledge=KnowledgeClient("http://127.0.0.1:8081"),
+            skills_directory=tmp_path / "skills",
+        ),
+        firmware_workspace=workspace.root,
+    )
+    limited_app._connected = True
+    limited_app._append_output = Mock()
+    limited_request = AsyncMock()
+    monkeypatch.setattr(limited_app, "_agent_request", limited_request)
+    asyncio.run(
+        limited_app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08001000"
+        )
+    )
+    limited_request.assert_not_awaited()
+    assert any(
+        call.kwargs.get("error") is True
+        and f"exceeding the agent prompt limit of {len(prompt) - 1}" in call.args[0]
+        for call in limited_app._append_output.call_args_list
+    )
+
+    agent_request.return_value = RunOutcome(
+        "timeout", "request timed out", rounds=1, tool_calls=0, output_chars=0
+    )
+    app._append_output.reset_mock()
+    asyncio.run(
+        app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08001000"
+        )
+    )
+    assert any(
+        call.kwargs.get("error") is True and "ended with timeout" in call.args[0]
+        for call in app._append_output.call_args_list
+    )
+
+    outside_result = tmp_path / "outside.json"
+    outside_result.write_text(json.dumps(result), encoding="utf-8")
+    app._append_output.reset_mock()
+    asyncio.run(
+        app.execute_command(
+            f"firmware correlate {image.image_id} {outside_result} {svd_path}"
+        )
+    )
+    assert any(
+        call.kwargs.get("error") is True
+        and "RESULT_FILE must name a file inside" in call.args[0]
+        for call in app._append_output.call_args_list
+    )
+
+
+def test_firmware_suggestions_require_skills_and_knowledge(
+    tmp_path: Path,
+) -> None:
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        agent=AgentSettings(ScriptedProvider(())),
+        firmware_workspace=tmp_path / "workspace",
+    )
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command("firmware suggest image result.json device.svd 0x08001000"))
+
+    assert any(
+        call.kwargs.get("error") is True and "--llm-skills and --knowledge-url" in call.args[0]
+        for call in app._append_output.call_args_list
+    )
+
+
+def test_firmware_analyze_command_runs_offline_and_persists_provider_result(
+    tmp_path: Path,
+) -> None:
+    class FakeAnalysisProvider:
+        provider_id = "fixture"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            return {
+                "schema_version": 1,
+                "provider": self.provider_id,
+                "input": {"image_id": image.image_id, "sha256": "a" * 64},
+                "program": {},
+                "functions": [{"start": 0x08001000}],
+            }
+
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        firmware_workspace=workspace.root,
+        analysis_provider=FakeAnalysisProvider(),
+    )
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command(f"firmware analyze {image.image_id}"))
+
+    analysis_path = image.directory / "analysis" / "fixture-v1.json"
+    assert json.loads(analysis_path.read_text(encoding="utf-8"))["provider"] == "fixture"
+    output = [call.args[0] for call in app._append_output.call_args_list]
+    assert any("Analyzed" in line and "1 function(s)" in line for line in output)
+
+
+def test_firmware_analyze_reports_disabled_provider_in_dashboard(
+    tmp_path: Path,
+) -> None:
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        firmware_workspace=workspace.root,
+    )
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command(f"firmware analyze {image.image_id}"))
+
+    assert any(
+        call.args[0] == "Ghidra is disabled; relaunch with --enable-ghidra"
+        and call.kwargs == {"error": True}
+        for call in app._append_output.call_args_list
+    )

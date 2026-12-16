@@ -46,9 +46,16 @@ def create_approval_request(
     *,
     knowledge_enabled: bool = False,
     skills_enabled: bool = False,
+    firmware_enabled: bool = False,
+    firmware_analysis_enabled: bool = False,
 ) -> ApprovalRequest:
     """Freeze the normalized plan, exact RPC routes, context and policy explanation."""
-    catalogue = ToolCatalogue(include_knowledge=knowledge_enabled, include_skills=skills_enabled)
+    catalogue = ToolCatalogue(
+        include_knowledge=knowledge_enabled,
+        include_skills=skills_enabled,
+        include_firmware=firmware_enabled,
+        include_firmware_analysis=firmware_analysis_enabled,
+    )
     composite = expand_composite_plan(plan, catalogue)
     if composite is not None:
         plan = composite.expanded

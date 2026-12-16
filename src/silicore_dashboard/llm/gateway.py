@@ -12,10 +12,18 @@ import math
 from pathlib import Path
 from tempfile import mkdtemp
 import time
+from typing import Any
 
 from websockets.exceptions import ConnectionClosed
 
+from silicore_dashboard.analysis import (
+    AnalysisError,
+    AnalysisInteractionProvider,
+    AnalysisProvider,
+    save_analysis_result,
+)
 from silicore_dashboard.metrics import MetricSpan, MetricsRecorder, MetricValue
+from silicore_dashboard.firmware import FirmwareWorkspace, decode_dump_candidates
 from silicore_dashboard.rpc import RpcError
 from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_workspace_file
 
@@ -77,7 +85,7 @@ class GatewayCancelledError(asyncio.CancelledError):
     """Cancellation preserving prior observations and the possibly in-flight call ID."""
 
     def __init__(self, results: tuple[ToolResult, ...], pending_call_id: str | None) -> None:
-        super().__init__("plan cancelled; an in-flight target operation may still complete")
+        super().__init__("plan cancelled; an in-flight operation may still complete")
         self.results = results
         self.pending_call_id = pending_call_id
 
@@ -216,6 +224,15 @@ class _PreparedPlan:
 
 
 @dataclass(frozen=True)
+class _FirmwareCandidates:
+    context_id: str
+    target_epoch: int
+    token: str
+    target: dict[str, Any]
+    regions: dict[int, dict[str, Any]]
+
+
+@dataclass(frozen=True)
 class _ExecutionAssessment:
     """Initial policy decisions for one execution, not an authorization to dispatch."""
 
@@ -346,6 +363,8 @@ class ToolGateway:
         knowledge: KnowledgeClient | None = None,
         skills: SkillBrowser | None = None,
         metrics: MetricsRecorder | None = None,
+        firmware_workspace: FirmwareWorkspace | None = None,
+        analysis_provider: AnalysisProvider | None = None,
     ) -> None:
         """Bind transport, policy and an optional auditor UI with a finite deadline.
 
@@ -371,8 +390,15 @@ class ToolGateway:
         self._elf_current = elf_current
         self._knowledge = knowledge
         self._skills = skills
+        self._firmware_workspace = firmware_workspace
+        self._analysis_provider = analysis_provider
+        self._firmware_candidates: _FirmwareCandidates | None = None
         self._catalogue = ToolCatalogue(
-            include_knowledge=knowledge is not None, include_skills=skills is not None
+            include_knowledge=knowledge is not None,
+            include_skills=skills is not None,
+            include_firmware=firmware_workspace is not None,
+            include_firmware_analysis=firmware_workspace is not None
+            and analysis_provider is not None,
         )
         self._lock = asyncio.Lock()
         self._target_epoch = 0
@@ -811,6 +837,47 @@ class ToolGateway:
                         "tool": call.name,
                         "method": call.method,
                     }
+                    if call.name in (
+                        "firmware_list",
+                        "firmware_dump_candidates",
+                        "firmware_dump_region",
+                        "firmware_analyze",
+                        "firmware_functions",
+                        "firmware_decompile",
+                    ):
+                        pending_call_id = call.call_id
+                        try:
+                            with trace.span("gateway.call", kind="firmware", **labels):
+                                firmware_result = await self._firmware_operation(
+                                    call, context, target_epoch
+                                )
+                        except TimeoutError:
+                            detail = (
+                                "; the native analysis may still be running and modifying its project"
+                                if call.name == "firmware_analyze"
+                                else ""
+                            )
+                            results.append(
+                                _failure(call.call_id, f"firmware operation timed out{detail}")
+                            )
+                            break
+                        except (
+                            AnalysisError,
+                            RpcError,
+                            OSError,
+                            ConnectionClosed,
+                            ValueError,
+                        ) as error:
+                            results.append(
+                                _failure(call.call_id, f"firmware operation failed: {error}")
+                            )
+                            break
+                        pending_call_id = None
+                        result = trace.result(step, call.call_id, firmware_result, command=False)
+                        results.append(result)
+                        if result.is_error:
+                            break
+                        continue
                     if call.method.startswith("local.investigation."):
                         arguments = call.tool_call().arguments
                         try:
@@ -1257,6 +1324,152 @@ class ToolGateway:
         )
         return bound_sheet(evidence)
 
+    async def _firmware_operation(
+        self, call: PreparedCall, context: TargetContext, target_epoch: int
+    ) -> JsonObject:
+        workspace = self._firmware_workspace
+        if workspace is None:
+            raise ValueError("firmware workspace is unavailable")
+        if call.name == "firmware_list":
+            images = await asyncio.wait_for(
+                asyncio.to_thread(workspace.list_images), timeout=call.timeout
+            )
+            offset = call.tool_call().arguments["offset"]
+            if not isinstance(offset, int) or isinstance(offset, bool):
+                raise ValueError("firmware list offset must be an integer")
+            next_offset = offset + 100
+            return {
+                "images": [
+                    {
+                        "image_id": image.image_id,
+                        "regions": [
+                            {"start": region["start"], "end": region["end"]}
+                            for region in image.manifest["regions"]
+                        ],
+                    }
+                    for image in images[offset:next_offset]
+                ],
+                "next_offset": next_offset if next_offset < len(images) else None,
+            }
+        if call.name in ("firmware_analyze", "firmware_functions", "firmware_decompile"):
+            return await self._firmware_analysis(call, workspace)
+        if call.name == "firmware_dump_candidates":
+            self._firmware_candidates = None
+            response = await self._client.request(
+                call.method, json.loads(call.params_json), timeout=call.timeout + 5
+            )
+            token, target, regions = decode_dump_candidates(response)
+            self._firmware_candidates = _FirmwareCandidates(
+                context.context_id,
+                target_epoch,
+                token,
+                target,
+                {item["index"]: item for item in regions},
+            )
+            summaries: list[JsonValue] = [
+                {
+                    "index": region["index"],
+                    "address": f"0x{region['start']:x}",
+                    "length": region["end"] - region["start"],
+                    "qualified": region["qualified"],
+                    "qualification": region["qualification"],
+                    "name": region.get("name") if isinstance(region.get("name"), str) else None,
+                }
+                for region in regions
+            ]
+            return {"context_token": token, "regions": summaries}
+
+        arguments = call.tool_call().arguments
+        snapshot = self._firmware_candidates
+        if (
+            snapshot is None
+            or snapshot.context_id != context.context_id
+            or snapshot.target_epoch != target_epoch
+            or arguments["context_token"] != snapshot.token
+        ):
+            raise ValueError("candidate snapshot is unavailable or stale; request candidates again")
+        region_index = arguments["region_index"]
+        if not isinstance(region_index, int) or isinstance(region_index, bool):
+            raise ValueError("firmware candidate index must be an integer")
+        region = snapshot.regions.get(region_index)
+        if (
+            region is None
+            or region["qualified"] is not True
+            or region["start"] != arguments["address"]
+            or region["end"] - region["start"] != arguments["length"]
+        ):
+            raise ValueError("requested range does not match a qualified candidate")
+        image = await asyncio.wait_for(
+            workspace.dump_region(self._client, snapshot.token, region, snapshot.target),
+            timeout=call.timeout,
+        )
+        acquired = image.manifest["regions"][0]
+        return {
+            "image_id": image.image_id,
+            "status": acquired["status"],
+            "readable_segments": len(acquired["segments"]),
+            "unreadable_blocks": acquired["unreadable"],
+        }
+
+    async def _firmware_analysis(
+        self, call: PreparedCall, workspace: FirmwareWorkspace
+    ) -> JsonObject:
+        provider = self._analysis_provider
+        if provider is None:
+            raise AnalysisError("firmware analysis provider is unavailable")
+        arguments = call.tool_call().arguments
+        images = await asyncio.wait_for(
+            asyncio.to_thread(workspace.list_images), timeout=call.timeout
+        )
+        image = next((item for item in images if item.image_id == arguments["image_id"]), None)
+        if image is None:
+            raise AnalysisError(f"firmware image not found: {arguments['image_id']}")
+        if call.name == "firmware_analyze":
+            result = await asyncio.wait_for(
+                asyncio.to_thread(provider.analyze, image), timeout=call.timeout
+            )
+            functions = result.get("functions")
+            if not isinstance(functions, list):
+                raise AnalysisError("analysis provider returned a result without functions")
+            await asyncio.to_thread(save_analysis_result, image, provider.provider_id, result)
+            program = result.get("program")
+            language = program.get("language_id") if isinstance(program, dict) else None
+            return {
+                "image_id": image.image_id,
+                "provider": provider.provider_id,
+                "functions": len(functions),
+                "language_id": language if isinstance(language, str) else None,
+                "result_file": f"{provider.provider_id}-v1.json",
+            }
+        if not isinstance(provider, AnalysisInteractionProvider):
+            raise AnalysisError(
+                f"analysis provider {provider.provider_id!r} does not support "
+                "interactive reverse engineering"
+            )
+        if call.name == "firmware_functions":
+            filter_text = arguments.get("filter", "")
+            if not isinstance(filter_text, str):
+                raise ValueError("function filter must be text")
+            entries, truncated = await asyncio.wait_for(
+                asyncio.to_thread(provider.list_functions, image, filter_text), timeout=call.timeout
+            )
+            return {
+                "image_id": image.image_id,
+                "functions": list(entries),
+                "truncated": truncated,
+            }
+        address = arguments["address"]
+        if not isinstance(address, int) or isinstance(address, bool):
+            raise ValueError("function address must be an integer")
+        decompilation = await asyncio.wait_for(
+            asyncio.to_thread(provider.decompile, image, f"0x{address:x}"), timeout=call.timeout
+        )
+        return {
+            "image_id": image.image_id,
+            "address": f"0x{address:x}",
+            "decompilation": decompilation,
+        }
+
     async def _download(self, call: PreparedCall) -> ToolResult:
         filename = call.tool_call().arguments["filename"]
         if not isinstance(filename, str):
@@ -1301,6 +1514,10 @@ class ToolGateway:
             decision,
             knowledge_enabled=self._knowledge is not None,
             skills_enabled=self._skills is not None,
+            firmware_enabled=self._firmware_workspace is not None,
+            firmware_analysis_enabled=(
+                self._firmware_workspace is not None and self._analysis_provider is not None
+            ),
         )
         deadline = asyncio.get_running_loop().time() + self._approval_timeout
         try:

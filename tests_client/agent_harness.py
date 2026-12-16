@@ -4,11 +4,13 @@
 """Drive the dashboard agent CLI over a loopback server, without target polling."""
 
 from collections.abc import Callable
+from pathlib import Path
 
 from textual.pilot import Pilot
 from textual.widgets import Input, RichLog
 
 from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.analysis import AnalysisProvider
 from silicore_dashboard.llm.approval_screen import ApprovalScreen
 from silicore_dashboard.llm.controller import AgentSettings
 
@@ -16,8 +18,16 @@ from silicore_dashboard.llm.controller import AgentSettings
 class AgentApp(SilicoreDashboardApp):
     """Dashboard connecting its transport without the periodic target refresh."""
 
-    def __init__(self, url: str, agent: AgentSettings | None, *, connect: bool = True) -> None:
-        super().__init__(url, agent)
+    def __init__(
+        self,
+        url: str,
+        agent: AgentSettings | None,
+        *,
+        connect: bool = True,
+        firmware_workspace: Path | None = None,
+        analysis_provider: AnalysisProvider | None = None,
+    ) -> None:
+        super().__init__(url, agent, firmware_workspace, analysis_provider)
         self.connect = connect
 
     async def _connect_and_initialize(self) -> None:

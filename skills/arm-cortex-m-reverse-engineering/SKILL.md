@@ -137,6 +137,20 @@ Never invent a toolkit command, option or feature. Optional disassembly
 support must be checked for installation and must not be mistaken for
 complete decompilation or automatic function reconstruction.
 
+The dashboard also provides manual `firmware` commands for local image import,
+optional headless Ghidra analysis, function browsing, SVD correlation and
+suggest-only LLM interpretation. See `references/15-analysis-workflows.md`
+and `references/08-peripheral-reverse-engineering.md` for current syntax and
+limitations. These are dashboard commands, not agent tool names: use them
+only through the dashboard manual command input, or ask the operator to run
+them if that input is unavailable. The separate `firmware_dump_candidates` and
+`firmware_dump_region` agent tools can request an explicitly approved Flash
+acquisition; they return metadata rather than firmware bytes. `firmware_list`
+lists local images. When an analysis provider is enabled, `firmware_analyze`,
+`firmware_functions` and `firmware_decompile` let the agent inspect them.
+Analysis and disclosure of function information require approval. SVD
+correlation remains a manual dashboard command.
+
 ## Tool selection
 
 Use only tools that are available and useful. Possible tools include GDB,
