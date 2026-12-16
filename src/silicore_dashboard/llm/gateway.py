@@ -52,6 +52,7 @@ from .contracts import (
     ToolResult,
 )
 from .disassembly import DisassemblyError, disassemble_thumb
+from .firmware_evidence import firmware_evidence_page, load_firmware_analysis
 from .knowledge import KnowledgeClient, KnowledgeError
 from .memory import MemoryResultError, memory_bytes
 from .project.elf import ElfError, ElfInspector
@@ -839,6 +840,7 @@ class ToolGateway:
                     }
                     if call.name in (
                         "firmware_list",
+                        "firmware_hardware_evidence",
                         "firmware_dump_candidates",
                         "firmware_dump_region",
                         "firmware_analyze",
@@ -1330,6 +1332,10 @@ class ToolGateway:
         workspace = self._firmware_workspace
         if workspace is None:
             raise ValueError("firmware workspace is unavailable")
+        if call.name == "firmware_hardware_evidence":
+            return await asyncio.wait_for(
+                self._firmware_hardware_evidence(call, workspace, context), timeout=call.timeout
+            )
         if call.name == "firmware_list":
             images = await asyncio.wait_for(
                 asyncio.to_thread(workspace.list_images), timeout=call.timeout
@@ -1410,6 +1416,41 @@ class ToolGateway:
             "readable_segments": len(acquired["segments"]),
             "unreadable_blocks": acquired["unreadable"],
         }
+
+    async def _firmware_hardware_evidence(
+        self, call: PreparedCall, workspace: FirmwareWorkspace, context: TargetContext
+    ) -> JsonObject:
+        arguments = call.tool_call().arguments
+        image_id, provider = arguments["image_id"], arguments["provider"]
+        view, offset, limit = arguments["view"], arguments["offset"], arguments["limit"]
+        snapshot = arguments.get("snapshot")
+        if (
+            not isinstance(image_id, str)
+            or not isinstance(provider, str)
+            or not isinstance(view, str)
+            or not isinstance(offset, int)
+            or not isinstance(limit, int)
+            or snapshot is not None
+            and not isinstance(snapshot, str)
+        ):
+            raise ValueError("invalid firmware evidence arguments")
+        images = await asyncio.to_thread(workspace.list_images)
+        image = next((item for item in images if item.image_id == image_id), None)
+        if image is None:
+            raise ValueError(f"firmware image not found: {image_id}")
+        analysis, digest = await asyncio.to_thread(load_firmware_analysis, image, provider)
+        svd: object = None
+        if view != "references":
+            svd = await self._client.request(
+                "svd.correlation_snapshot", {"timeout": call.timeout}, timeout=call.timeout + 5
+            )
+            if await fetch_target_context(self._client) != context:
+                raise ValueError(
+                    "target context changed during SVD capture; request evidence again"
+                )
+        return await asyncio.to_thread(
+            firmware_evidence_page, analysis, digest, view, offset, limit, snapshot, svd
+        )
 
     async def _firmware_analysis(
         self, call: PreparedCall, workspace: FirmwareWorkspace

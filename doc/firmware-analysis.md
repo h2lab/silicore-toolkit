@@ -261,7 +261,25 @@ Cancelling or timing out the agent operation cannot stop a running worker:
 it may continue modifying the native Ghidra project. A timeout before analysis
 completes does not publish the JSON result. Check the workspace before retrying;
 cancellation during result persistence can still complete that write.
-SVD correlation is not yet available as an agent tool.
+
+The agent's `firmware_hardware_evidence` tool can inspect a saved provider
+result even when Ghidra is disabled. The `peripherals`, `matches` and
+`unmatched` views correlate it with the SVD currently loaded in the GDB
+session, without reading target memory. The SVD is retrieved from the server,
+not from a dashboard-local interpretation of its filesystem path. If no SVD is
+loaded, these views report an error; `references` remains available to inspect
+raw provider-resolved addresses, which can be investigated with skills and
+retrieved documentation. Each evidence request requires approval for disclosure
+to the model provider.
+
+Results are paginated: pass `next_offset` and `snapshot` to continue the same
+view. A changed analysis result or SVD invalidates the snapshot. Pages preserve
+register matches, operation, instruction addresses, confidence, evidence and
+candidate fields, as well as unmatched references in their own view. These are
+static observations, not proof of execution or field-level access; the loaded
+SVD must be checked against the analyzed device. The result includes the
+provider's input digest and a digest of the saved analysis result, but does not
+revalidate the provider's input digest against the current image.
 
 The dashboard's capture selector and **Send dump to agent** button are separate
 from this firmware workspace: they handle small, temporary `capture-thumb`

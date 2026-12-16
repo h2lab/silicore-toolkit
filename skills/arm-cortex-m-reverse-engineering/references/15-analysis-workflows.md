@@ -46,7 +46,15 @@ its ID, status and unreadable-block details. With Ghidra enabled, use
 disclosure of function information require separate approval. Ghidra uses the
 captured architecture metadata when sufficient; do not invent a language ID
 when inference fails. A timed-out or cancelled analysis can continue modifying
-its native project. Peripheral correlation remains a manual operation.
+its native project.
+Use `firmware_hardware_evidence` with `peripherals`, `matches` and `unmatched`
+views to correlate the saved result with the SVD loaded in GDB. Each page
+requires approval: pass its `snapshot` with `next_offset` to continue, and
+restart if the evidence changes. When no SVD is loaded, use `references` for
+raw static addresses and consult relevant skills and RAG documentation rather
+than guessing a device family. Treat mappings and field candidates as
+hypotheses about static references, not proof of runtime usage; verify that the
+SVD describes the analyzed device.
 
 ## A. Unknown raw firmware image
 

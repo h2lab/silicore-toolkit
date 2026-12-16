@@ -643,6 +643,7 @@ advertised individually when a project is loaded:
 | `target_select_core` | `target.select_core` with integer `core` | execution control, unknown |
 | `svd_peripherals` | `svd.peripherals` (loaded metadata only) | observe |
 | `svd_inspect`, `svd_read_register` | `svd.inspect`, `svd.read_register` (internal peripheral composite steps) | observe; read memory |
+| `firmware_hardware_evidence` | local analysis result and, except for raw references, `svd.correlation_snapshot` | approved disclosure of static firmware evidence; no target memory read |
 | `toolkit_commands`, `toolkit_help` | `toolkit.commands`, `toolkit.help` | observe |
 | `register_names` | MI `-data-list-register-names` | observe |
 | `register_values` | MI `-data-list-register-values x` | observe |

@@ -148,8 +148,9 @@ them if that input is unavailable. The separate `firmware_dump_candidates` and
 acquisition; they return metadata rather than firmware bytes. `firmware_list`
 lists local images. When an analysis provider is enabled, `firmware_analyze`,
 `firmware_functions` and `firmware_decompile` let the agent inspect them.
-Analysis and disclosure of function information require approval. SVD
-correlation remains a manual dashboard command.
+`firmware_hardware_evidence` exposes static references and SVD-correlated
+peripheral candidates. Analysis and disclosure of firmware evidence require
+approval. Correlation is not proof of execution or of SVD/device compatibility.
 
 ## Tool selection
 

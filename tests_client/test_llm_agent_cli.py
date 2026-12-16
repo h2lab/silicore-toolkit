@@ -5,10 +5,12 @@
 
 import asyncio
 import base64
+import hashlib
 from collections.abc import Callable
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
+from uuid import UUID
 import sqlite3
 from typing import Any
 
@@ -456,6 +458,146 @@ def test_dashboard_approves_agent_firmware_analysis(tmp_path: Path) -> None:
                 await until(pilot, lambda: "Agent request completed" in console(app))
                 assert (image.directory / "analysis" / "ghidra-v1.json").is_file()
                 assert "Analysis complete." in console(app)
+
+    asyncio.run(exercise())
+
+
+def test_agent_identifies_svd_mapped_peripherals_without_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FakeAnalysis:
+        provider_id = "fixture"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            assert image.manifest["target"]["architecture"] == "armv7-m"
+            return {
+                "schema_version": 1,
+                "provider": self.provider_id,
+                "input": {"image_id": image.image_id, "sha256": "a" * 64},
+                "program": {
+                    "name": "fw",
+                    "format": "raw",
+                    "language_id": "ARM:LE:32:Cortex",
+                    "compiler_spec_id": "default",
+                    "endianness": "little",
+                    "image_base": 0x8000000,
+                },
+                "functions": [
+                    {
+                        "start": 0x8000000,
+                        "end": 0x8000004,
+                        "name": "setup",
+                        "instructions": [],
+                        "calls": [],
+                        "basic_blocks": [],
+                        "memory_references": [
+                            {
+                                "source": 0x8000000,
+                                "target": 0x40000000,
+                                "kind": "WRITE",
+                            }
+                        ],
+                    }
+                ],
+            }
+
+    async def exercise() -> None:
+        image_id = "12345678-1234-5678-1234-567812345678"
+        token = "a" * 64
+        monkeypatch.setattr("silicore_dashboard.firmware.uuid4", lambda: UUID(image_id))
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        device = {
+            "name": "Example",
+            "address_unit_bits": 8,
+            "peripherals": {
+                "UART": {
+                    "name": "UART",
+                    "base_address": 0x40000000,
+                    "registers": [{"name": "CTRL", "address_offset": 0, "size": 32, "fields": []}],
+                }
+            },
+        }
+        encoded = json.dumps(device, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        responses = _responses()
+        responses["firmware.dump.candidates"] = {
+            "schema_version": 1,
+            "context_token": token,
+            "target": {"architecture": "armv7-m"},
+            "regions": [
+                {
+                    "index": 0,
+                    "start": 0x08000000,
+                    "end": 0x08000004,
+                    "kind": "flash",
+                    "source": "gdb-server",
+                    "qualified": True,
+                    "qualification": "readable endpoints",
+                }
+            ],
+        }
+        responses["firmware.dump.read"] = {
+            "schema_version": 1,
+            "status": "readable",
+            "address": 0x08000000,
+            "size": 4,
+            "content": base64.b64encode(b"CODE").decode("ascii"),
+        }
+        responses["svd.correlation_snapshot"] = {
+            "schema_version": 1,
+            "device": device,
+            "sha256": hashlib.sha256(encoded.encode()).hexdigest(),
+        }
+        provider = TrackedProvider(
+            _calls(ToolCall("c", "firmware_dump_candidates", {})),
+            _calls(
+                ToolCall(
+                    "d",
+                    "firmware_dump_region",
+                    {
+                        "context_token": token,
+                        "region_index": 0,
+                        "address": "0x08000000",
+                        "length": 4,
+                    },
+                )
+            ),
+            _calls(ToolCall("a", "firmware_analyze", {"image_id": image_id})),
+            _calls(
+                ToolCall(
+                    "e",
+                    "firmware_hardware_evidence",
+                    {"image_id": image_id, "provider": "fixture"},
+                )
+            ),
+            _answer("Static evidence points to UART."),
+        )
+        recorder = Recorder()
+        recorder.release.set()
+        async with FakeRpcServer(responses) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+                firmware_workspace=workspace,
+                analysis_provider=FakeAnalysis(),
+            )
+            try:
+                outcome = await controller.submit("Find peripherals used by the firmware")
+                assert outcome.reason == "completed" and outcome.tool_calls == 4
+                assert len(recorder.requests) == 4
+                assert "firmware.dump.read" in server.methods
+                assert "svd.correlation_snapshot" in server.methods
+                assert workspace.list_images()[0].image_id == image_id
+                result = provider.sessions[0].inputs[-1]
+                assert isinstance(result, ToolResults)
+                page = json.loads(result.results[0].content)["result"]
+                assert page["items"][0]["peripheral"] == "UART"
+                assert "not proof of runtime access" in page["note"]
+            finally:
+                await controller.close()
 
     asyncio.run(exercise())
 

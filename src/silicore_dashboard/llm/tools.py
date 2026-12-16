@@ -665,6 +665,30 @@ _FIRMWARE_TOOLS = (
         ),
     ),
     _Tool(
+        "firmware_hardware_evidence",
+        "Inspect static memory references or correlate them with the SVD loaded in the "
+        "current GDB session. Views: peripherals, matches, unmatched, references. "
+        "References work without an SVD; other views require one. Results are static "
+        "evidence, not proof of runtime access. Requires approval to disclose evidence. "
+        "For later pages pass both next_offset and the returned snapshot token.",
+        "local.firmware.hardware_evidence",
+        parameters=(
+            _Parameter("image_id", "string", "Local firmware image ID.", max_length=36),
+            _Parameter("provider", "string", "Analysis provider ID.", max_length=64),
+            _Parameter(
+                "view",
+                "string",
+                "Evidence view.",
+                False,
+                default="peripherals",
+                choices=("peripherals", "matches", "unmatched", "references"),
+            ),
+            _Parameter("offset", "integer", "First record index.", False, 0, 1000000, default=0),
+            _Parameter("limit", "integer", "Maximum records per page.", False, 1, 50, default=25),
+            _Parameter("snapshot", "string", "Prior page snapshot token.", False, max_length=64),
+        ),
+    ),
+    _Tool(
         "firmware_dump_candidates",
         "Qualify server-declared Flash regions by reading their endpoints on the stopped "
         "target. Requires auditor approval. Returns a snapshot token and candidate bounds; "
@@ -1334,6 +1358,24 @@ class ToolCatalogue:
                 or re.fullmatch(r"[0-9a-f]{64}", token) is None
             ):
                 raise ToolValidationError("invalid firmware candidate token or address range")
+        elif tool.name == "firmware_hardware_evidence":
+            provider, offset, snapshot = (
+                arguments["provider"],
+                arguments["offset"],
+                arguments.get("snapshot"),
+            )
+            if (
+                not isinstance(provider, str)
+                or re.fullmatch(r"[a-z][a-z0-9-]*", provider) is None
+                or not isinstance(offset, int)
+                or offset > 0
+                and snapshot is None
+                or snapshot is not None
+                and (
+                    not isinstance(snapshot, str) or re.fullmatch(r"[0-9a-f]{64}", snapshot) is None
+                )
+            ):
+                raise ToolValidationError("invalid firmware evidence provider or snapshot")
         elif tool.name == "memory_read":
             address, length = arguments["address"], arguments["length"]
             if not isinstance(address, int) or not isinstance(length, int):

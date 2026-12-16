@@ -351,6 +351,23 @@ class ProtectionPolicy:
                 PolicyOutcome.ALLOW,
                 ("local firmware image identifiers and metadata are disclosed to the provider",),
             )
+        if call.name == "firmware_hardware_evidence":
+            if (
+                call.tool_call().arguments["view"] != "references"
+                and "svd_peripherals" in self._denied_tools
+            ):
+                return PolicyDecision(
+                    PolicyOutcome.DENY, ("underlying SVD metadata is prohibited",)
+                )
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    "discloses firmware-derived static reference and SVD correlation evidence "
+                    "to the model provider; no target memory is read",
+                    "SVD mappings are candidates, not proof of runtime access or of a match "
+                    "between the SVD and the analyzed device",
+                ),
+            )
         if call.name == "firmware_analyze":
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,

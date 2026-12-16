@@ -388,6 +388,10 @@ class PyGdbServer:
             return await self.target_context(_timeout(params)), False
         if method == "svd.peripherals":
             return await self.svd_peripherals(), False
+        if method == "svd.correlation_snapshot":
+            if set(params) - {"timeout"}:
+                raise ValueError("Unexpected parameters for svd.correlation_snapshot")
+            return await self.svd_correlation_snapshot(_timeout(params)), False
         if method in ("svd.inspect", "svd.read_register"):
             arguments = _svd_agent_arguments(method, params)
             return await self.svd_agent(method, arguments, _timeout(params)), False
@@ -621,6 +625,26 @@ class PyGdbServer:
         if data is None:
             raise RuntimeError("GDB did not return structured SVD metadata")
         return {"loaded": data["device"] is not None, **data}
+
+    async def svd_correlation_snapshot(self, timeout: float) -> dict[str, Any]:
+        """Return the loaded SVD's bounded, target-independent correlation metadata."""
+        marker = "PYGDBSERVER_SVD_CORRELATION_JSON:"
+        command = (
+            "python import json; from pyGdbToolkit.svd_agent import correlation_snapshot_request; "
+            f"print('{marker}' + json.dumps(correlation_snapshot_request()))"
+        )
+        data = await self._python_json(marker, command, timeout)
+        if isinstance(data, dict) and isinstance(data.get("error"), str):
+            raise RuntimeError(data["error"])
+        if (
+            not isinstance(data, dict)
+            or isinstance(data.get("schema_version"), bool)
+            or data.get("schema_version") != 1
+            or not isinstance(data.get("device"), dict)
+            or not isinstance(data.get("sha256"), str)
+        ):
+            raise RuntimeError("GDB did not return a valid SVD correlation snapshot")
+        return data
 
     async def svd_agent(
         self, method: str, arguments: dict[str, Any], timeout: float
