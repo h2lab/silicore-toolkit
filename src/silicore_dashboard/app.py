@@ -21,6 +21,7 @@ from textual.widgets import Button, Footer, Header, Input, RichLog, Select, Stat
 
 from .audit import AuditContextManager
 from .audit_report import make_report, write_report
+from .analysis import AnalysisError, AnalysisProvider, save_analysis_result
 from .firmware import (
     FirmwareWorkspace,
     decode_dump_candidates,
@@ -204,6 +205,7 @@ class SilicoreDashboardApp(App[None]):
         url: str,
         agent: AgentSettings | None = None,
         firmware_workspace: Path | None = None,
+        analysis_provider: AnalysisProvider | None = None,
     ) -> None:
         super().__init__()
         self.dark = False
@@ -211,6 +213,7 @@ class SilicoreDashboardApp(App[None]):
         self._firmware_workspace = FirmwareWorkspace(
             firmware_workspace or default_firmware_workspace()
         )
+        self._analysis_provider = analysis_provider
         self._firmware_candidates: dict[int, tuple[str, dict[str, object], dict[str, Any]]] = {}
         self._transcript = AgentTranscript()
         self._audit = AuditContextManager()
@@ -696,7 +699,7 @@ class SilicoreDashboardApp(App[None]):
         local_firmware = (
             len(words) > 1
             and words[0].lower() == "firmware"
-            and words[1].lower() in {"help", "import", "list"}
+            and words[1].lower() in {"help", "import", "list", "analyze"}
         )
         local = local or local_firmware
         if not self._connected and not local:
@@ -711,7 +714,7 @@ class SilicoreDashboardApp(App[None]):
                 raise StoreError("wait for the audit snapshot to complete")
             else:
                 await self._execute_manual_command(command)
-        except (RpcError, OSError, ValueError, StoreError, sqlite3.Error) as error:
+        except (AnalysisError, RpcError, OSError, ValueError, StoreError, sqlite3.Error) as error:
             self._append_output(str(error), error=True)
 
     def _record_audit(self, kind: str, payload: JsonObject) -> None:
@@ -935,6 +938,7 @@ class SilicoreDashboardApp(App[None]):
                 "firmware import FILE [--address ADDRESS]",
                 "firmware candidates",
                 "firmware dump REGION_INDEX",
+                "firmware analyze IMAGE_ID (requires --enable-ghidra)",
             ):
                 self._append_output(line)
             self._append_output(
@@ -1055,9 +1059,40 @@ class SilicoreDashboardApp(App[None]):
                 "unreadable": len(region["unreadable"]),
             }
 
+        if action == "analyze":
+            if len(arguments) != 2:
+                raise ValueError("Usage: firmware analyze IMAGE_ID")
+            provider = self._analysis_provider
+            if provider is None:
+                raise AnalysisError("Ghidra is disabled; relaunch with --enable-ghidra")
+            images = await asyncio.to_thread(self._firmware_workspace.list_images)
+            selected_image = next(
+                (candidate for candidate in images if candidate.image_id == arguments[1]), None
+            )
+            if selected_image is None:
+                raise ValueError(f"firmware image not found: {arguments[1]}")
+            result = await asyncio.to_thread(provider.analyze, selected_image)
+            functions = result.get("functions")
+            if not isinstance(functions, list):
+                raise AnalysisError("analysis provider returned a result without functions")
+            result_path = await asyncio.to_thread(
+                save_analysis_result, selected_image, provider.provider_id, result
+            )
+            self._append_output(
+                f"Analyzed {selected_image.image_id} with {provider.provider_id}: "
+                f"{len(functions)} function(s)"
+            )
+            self._append_output(f"Analysis result: {result_path}")
+            return {
+                "image_id": selected_image.image_id,
+                "provider": provider.provider_id,
+                "analysis": str(result_path),
+                "functions": len(functions),
+            }
+
         raise ValueError(
             "Usage: firmware list | import FILE [--address ADDRESS] | "
-            "candidates | dump REGION_INDEX"
+            "candidates | dump REGION_INDEX | analyze IMAGE_ID"
         )
 
     async def _execute_audit_command(self, command: str) -> bool:

@@ -28,7 +28,8 @@ reuses the existing memory-map, target-memory, file-transfer and ELF facilities.
 - The dashboard's `project` command transfers declared RTOS build artifacts.
   `ElfInspector` analyzes those local ELF artifacts with `pyelftools`; it is
   not a general firmware importer. Optional Capstone support only disassembles
-  explicitly supplied Thumb bytes. There is currently no Ghidra integration.
+  explicitly supplied Thumb bytes. Optional Ghidra support is provided as a
+  separate dashboard-side analysis provider below.
 - Dashboard skills and pyGdbKnowledge are optional LLM-facing facilities.
   Neither is required to acquire or import an image, or to run static analysis.
 
@@ -139,6 +140,7 @@ firmware list
 firmware import FILE [--address ADDRESS]
 firmware candidates
 firmware dump REGION_INDEX
+firmware analyze IMAGE_ID
 ```
 
 `firmware list` and `firmware import` work without a target connection. ELF
@@ -156,3 +158,23 @@ only the selected candidate, in 1 MiB blocks, with a 512 MiB region limit.
 Each block is checked against the candidate snapshot and current GDB context.
 Read errors are recorded and the remaining blocks are attempted; a transport
 or context failure aborts publication of the image.
+
+## Optional Ghidra analysis
+
+Static analysis is opt-in and runs locally through Ghidra Headless; the
+dashboard and `pyGdbServer` do not require Ghidra for their normal operation.
+Enable it with `--enable-ghidra`, and provide either `--ghidra-home DIR` or the
+`GHIDRA_HOME` environment variable. Ghidra 10.0 or newer is required. ELF
+imports use Ghidra's ELF loader to determine the language and image base. Raw
+BIN images need a processor and byte-order language ID supplied using
+`--ghidra-language LANGUAGE_ID`, or recorded as
+`target.ghidra_language_id` in the image manifest.
+
+When enabled, `firmware analyze IMAGE_ID` analyzes the selected local image
+without requiring a connected target. The versioned Silicore result is written
+to `analysis/ghidra-v1.json` in that image's workspace directory; repeating
+the command replaces the prior result atomically. Fragmented dumps are loaded
+as separate memory blocks, preserving unreadable gaps rather than filling
+them. Analysis has a 15-minute timeout. The export contains static
+disassembly, references, calls and control-flow blocks; it does not include
+decompilation or claim to describe live hardware state.
