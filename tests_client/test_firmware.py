@@ -181,10 +181,26 @@ def test_dump_saves_readable_runs_and_records_failed_blocks(
             rpc,
             "a" * 64,
             _candidate(),
-            {"architecture": "armv7-m", "fingerprint": None},
+            {
+                "architecture": "armv7-m",
+                "architecture_variant": {
+                    "value": "Armv7-M",
+                    "source": "architecture-probe",
+                    "unavailable_reason": None,
+                },
+                "gdb_byte_order": {
+                    "value": "little",
+                    "source": "gdb",
+                    "unavailable_reason": None,
+                },
+                "fingerprint": None,
+            },
         )
     )
 
+    saved_target = FirmwareWorkspace(tmp_path / "workspace").list_images()[0].manifest["target"]
+    assert saved_target["architecture_variant"]["value"] == "Armv7-M"
+    assert saved_target["gdb_byte_order"]["value"] == "little"
     region = image.manifest["regions"][0]
     assert region["status"] == "partial"
     assert region["unreadable"] == [{"start": 0x08000004, "size": 4, "error": "flash read denied"}]

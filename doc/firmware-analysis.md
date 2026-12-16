@@ -185,6 +185,11 @@ only the selected candidate, in 1 MiB blocks, with a 512 MiB region limit.
 Each block is checked against the candidate snapshot and current GDB context.
 Read errors are recorded and the remaining blocks are attempted; a transport
 or context failure aborts publication of the image.
+The image also retains GDB's effective byte order and any instruction-set
+variant from a context-bound, previously cached architecture probe. These are
+session observations, not proof of the target's actual configuration; no
+additional target probe is performed to obtain them. The byte-order snapshot is
+checked again before each block read. If unavailable, its reason is recorded.
 
 ## Optional Ghidra analysis and reverse engineering
 
@@ -197,10 +202,20 @@ requires Ghidra. Install the optional Python dependency with
 environment variable. PyGhidra 3.2 requires Ghidra 12.0 or newer. Ghidra
 requires a compatible JDK; for example, the supplied Ghidra 12.2 distribution
 declares Java 25 as its minimum. `JAVA_HOME_OVERRIDE` can select that JDK.
-Raw BIN images additionally require a processor and byte-order language ID,
-provided by `--ghidra-language LANGUAGE_ID` or
-`target.ghidra_language_id` in the image manifest. ELF imports use Ghidra's
-ELF loader to determine the language and image base.
+For raw target dumps, the provider selects a Ghidra language from the recorded
+GDB architecture, byte order and, when available, the context-bound
+architecture-probe variant. Automatic selection currently supports
+little-endian Cortex-M, AArch64, and explicitly sized RISC-V GDB architectures.
+For Cortex-M it selects a Thumb-default language. The dashboard normally runs
+`lscpu` on connection, which can populate the probe variant even when GDB
+reports only `arm`. Automatic selection rejects conflicting or insufficient
+metadata rather than guessing. Older dumps and imported BINs may lack these
+facts; big-endian and other ambiguous cases also require an explicit language.
+Use `--ghidra-language LANGUAGE_ID` or set `target.ghidra_language_id` in the
+image manifest; the command-line option takes precedence. If an existing
+Ghidra project uses a different language, use that existing language or
+acquire/import another image instead of silently reusing the wrong project.
+ELF imports use Ghidra's ELF loader to determine the language and image base.
 
 `firmware analyze IMAGE_ID` analyzes the selected local image without a
 connected target. Its versioned Silicore result is written to
@@ -216,6 +231,13 @@ Ghidra's decompilation for a function entry address. These commands do not
 open a separate Ghidra window. The static export contains functions,
 instructions, references, calls and control-flow blocks; it does not claim to
 describe live hardware state.
+
+The dashboard's capture selector and **Send dump to agent** button are separate
+from this firmware workspace: they handle small, temporary `capture-thumb`
+snapshots, disassembled locally and disclosed only after explicit selection.
+They do not list persistent firmware images or send Ghidra analysis to the
+agent. Use `firmware list` for the persistent images and `firmware suggest`
+for a selected function's analysis evidence.
 
 Use `firmware correlate IMAGE_ID RESULT_FILE SVD_FILE` to correlate a saved
 provider result with a local CMSIS-SVD file. `RESULT_FILE` is relative to the

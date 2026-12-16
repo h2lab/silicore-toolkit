@@ -19,7 +19,7 @@ from .cmd_svd import SvdSessionState
 from .ocd.base import CoreInfo
 from .session import SESSION, ToolkitSession
 
-__all__ = ["collect_target_context"]
+__all__ = ["collect_target_context", "gdb_byte_order"]
 
 type Fact = dict[str, str | None]
 
@@ -42,7 +42,8 @@ def _gdb_architecture() -> str:
     return str(gdb.selected_inferior().architecture().name())
 
 
-def _gdb_byte_order() -> str:
+def gdb_byte_order() -> str:
+    """Return GDB's effective byte order without reading target memory."""
     output = gdb.execute("show endian", to_string=True)
     if not isinstance(output, str):
         raise ValueError("GDB did not return byte order text")
@@ -60,7 +61,7 @@ def collect_target_context(
     session: ToolkitSession = SESSION,
     current_core: Callable[[], CoreInfo] = _current_core,
     gdb_architecture: Callable[[], str] = _gdb_architecture,
-    gdb_byte_order: Callable[[], str] = _gdb_byte_order,
+    gdb_byte_order: Callable[[], str] = gdb_byte_order,
 ) -> dict[str, Any]:
     """Describe the target from session state without new target accesses.
 

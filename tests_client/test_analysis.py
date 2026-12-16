@@ -4,6 +4,7 @@
 """Optional static-analysis provider and Ghidra CLI tests."""
 
 import asyncio
+import base64
 from contextlib import nullcontext
 import hashlib
 import importlib
@@ -20,7 +21,7 @@ from silicore_dashboard.analysis import AnalysisError
 from silicore_dashboard.analysis.ghidra import GhidraProvider
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.cli import _parser, analysis_provider
-from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace
+from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, decode_dump_candidates
 from silicore_dashboard.llm.contracts import JsonObject
 from silicore_dashboard.llm.controller import AgentSettings
 from silicore_dashboard.llm.knowledge import KnowledgeClient
@@ -299,6 +300,186 @@ def test_ghidra_provider_requires_language_metadata_for_raw_bins(
 
     with pytest.raises(AnalysisError, match="requires a Ghidra language ID"):
         GhidraProvider(home).analyze(image)
+
+
+@pytest.mark.parametrize(
+    "architecture,variant,expected",
+    [
+        ("arm", "Armv7E-M", "ARM:LE:32:Cortex"),
+        ("armv7-m", None, "ARM:LE:32:Cortex"),
+        ("armv8-m.main", "Armv8-M Mainline", "ARM:LE:32:v8-m"),
+        ("arm", "Armv8.1-M Mainline", "ARM:LE:32:v8-m"),
+        ("aarch64", None, "AARCH64:LE:64:v8A"),
+        ("riscv:rv32", None, "RISCV:LE:32:default"),
+        ("riscv:rv64", None, "RISCV:LE:64:default"),
+    ],
+)
+def test_ghidra_selects_language_from_recorded_target_metadata(
+    tmp_path: Path,
+    pyghidra_api: SimpleNamespace,
+    architecture: str,
+    variant: str | None,
+    expected: str,
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    image.manifest["target"] = {
+        "architecture": architecture,
+        "architecture_variant": {
+            "value": variant,
+            "source": "architecture-probe",
+            "unavailable_reason": None if variant else "no probe",
+        },
+        "gdb_byte_order": {"value": "little", "source": "gdb", "unavailable_reason": None},
+    }
+    image.manifest_path.write_text(json.dumps(image.manifest), encoding="utf-8")
+    image = FirmwareWorkspace(tmp_path / "workspace").list_images()[0]
+
+    assert GhidraProvider(_ghidra_home(tmp_path / "ghidra"))._language_for_image(image) == expected
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"architecture": "arm", "gdb_byte_order": {"value": "little"}},
+        {"architecture": "armv7-m", "gdb_byte_order": {"value": "big"}},
+        {"architecture": "armv7-m"},
+        {"architecture": "riscv", "gdb_byte_order": {"value": "little"}},
+    ],
+)
+def test_ghidra_does_not_guess_ambiguous_language(
+    tmp_path: Path, pyghidra_api: SimpleNamespace, target: dict[str, object]
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    image.manifest["target"] = target
+
+    with pytest.raises(AnalysisError, match="insufficient for automatic selection"):
+        GhidraProvider(_ghidra_home(tmp_path / "ghidra"))._language_for_image(image)
+
+
+@pytest.mark.parametrize("variant", ["Armv7E-M", "Armv8-M Mainline"])
+def test_ghidra_rejects_conflicting_gdb_and_probe_variants(
+    tmp_path: Path, pyghidra_api: SimpleNamespace, variant: str
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    image.manifest["target"] = {
+        "architecture": "armv7-m",
+        "architecture_variant": {"value": variant},
+        "gdb_byte_order": {"value": "little"},
+    }
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    with pytest.raises(AnalysisError, match="conflicts with probe variant"):
+        provider._language_for_image(image)
+
+
+def test_ghidra_explicit_language_takes_precedence_over_inference(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    image.manifest["target"] = {
+        "architecture": "armv7-m",
+        "gdb_byte_order": {"value": "little"},
+        "ghidra_language_id": "ARM:LE:32:v8-m",
+    }
+    home = _ghidra_home(tmp_path / "ghidra")
+    assert GhidraProvider(home)._language_for_image(image) == "ARM:LE:32:v8-m"
+    assert GhidraProvider(home, _LANGUAGE_ID)._language_for_image(image) == _LANGUAGE_ID
+    image.manifest["target"]["ghidra_language_id"] = "invalid"
+    with pytest.raises(AnalysisError, match="invalid target.ghidra_language_id"):
+        GhidraProvider(home)._language_for_image(image)
+
+
+def test_ghidra_rejects_reuse_of_project_with_different_language(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    project = Mock()
+    pyghidra_api.open_project = Mock(return_value=project)
+    program = Mock()
+    program.getLanguage.return_value.getLanguageID.return_value = "ARM:LE:32:v7"
+    pyghidra_api.program_context = Mock(return_value=nullcontext(program))
+
+    with pytest.raises(AnalysisError, match="existing Ghidra project uses"):
+        provider._analyze_program(
+            tmp_path / "project",
+            tmp_path / "firmware.bin",
+            "id",
+            "a" * 64,
+            "ARM:LE:32:Cortex",
+            0x08000000,
+            (),
+        )
+    program.save.assert_not_called()
+    project.close.assert_called_once()
+
+
+def test_dump_metadata_drives_offline_ghidra_analysis(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pyghidra_api: SimpleNamespace
+) -> None:
+    response = {
+        "schema_version": 1,
+        "context_token": "a" * 64,
+        "target": {
+            "architecture": "arm",
+            "architecture_variant": {
+                "value": "Armv7E-M",
+                "source": "architecture-probe",
+                "unavailable_reason": None,
+            },
+            "gdb_byte_order": {
+                "value": "little",
+                "source": "gdb",
+                "unavailable_reason": None,
+            },
+        },
+        "regions": [
+            {
+                "index": 0,
+                "start": 0x08001000,
+                "end": 0x08001004,
+                "kind": "flash",
+                "source": "gdb-server",
+                "qualified": True,
+                "qualification": "readable endpoints",
+            }
+        ],
+    }
+    token, target, candidates = decode_dump_candidates(response)
+    rpc = Mock()
+    rpc.request = AsyncMock(
+        return_value={
+            "schema_version": 1,
+            "status": "readable",
+            "address": 0x08001000,
+            "size": 4,
+            "content": base64.b64encode(b"\x00\xbf\x00\xbf").decode("ascii"),
+        }
+    )
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    asyncio.run(workspace.dump_region(rpc, token, candidates[0], target))
+    image = workspace.list_images()[0]
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    captured: list[tuple[str | None, int | None]] = []
+
+    def analyze(
+        project_path: Path,
+        import_path: Path,
+        image_id: str,
+        input_digest: str,
+        language_id: str | None,
+        load_address: int | None,
+        extra_segments: tuple[object, ...],
+    ) -> JsonObject:
+        captured.append((language_id, load_address))
+        result = _analysis_result(image, input_digest)
+        program = result["program"]
+        assert isinstance(program, dict)
+        program["language_id"] = language_id
+        return result
+
+    monkeypatch.setattr(provider, "_analyze_program", analyze)
+    result = provider.analyze(image)
+    assert captured == [("ARM:LE:32:Cortex", 0x08001000)]
+    assert result["program"]["language_id"] == "ARM:LE:32:Cortex"
 
 
 def test_ghidra_provider_persists_project_and_uses_raw_binary_base_address(

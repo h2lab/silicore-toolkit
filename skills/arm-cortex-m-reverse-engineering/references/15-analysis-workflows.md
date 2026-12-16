@@ -28,6 +28,11 @@ With a stopped target, `firmware candidates` checks server-declared Flash
 ranges and `firmware dump REGION_INDEX` explicitly acquires a selected
 qualified region; review the reported evidence first. A qualified range is
 not proof that every byte is readable, and unreadable blocks are recorded.
+For supported little-endian Cortex-M dumps, Ghidra selects a Thumb-default
+language from the recorded GDB and context-bound probe metadata; unavailable
+or conflicting metadata must not be guessed. The dashboard's **Send dump to
+agent** selector contains separate temporary `capture-thumb` snapshots, not
+the persistent images listed by `firmware list`.
 Import, analysis and correlation can be done without a target connection;
 suggestions currently require a pyGdbServer connection for the agent context.
 

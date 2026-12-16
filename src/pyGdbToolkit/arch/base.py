@@ -30,6 +30,11 @@ class TargetDescription:
     revision: str
 
     @property
+    def architecture_variant(self) -> str | None:
+        """Return the identified instruction-set variant, when known."""
+        return None
+
+    @property
     def identification_registers(self) -> tuple[tuple[str, int], ...]:
         """Return identification registers already observed by the architecture probe."""
         return ()

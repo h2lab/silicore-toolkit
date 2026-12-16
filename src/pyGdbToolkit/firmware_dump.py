@@ -21,6 +21,7 @@ from .memmap_runtime import (
     svd_regions,
 )
 from .session import SESSION, SessionSlice
+from .target_context import gdb_byte_order
 from .target_memory import TargetMemoryReader, TargetReadError
 
 MAX_FIRMWARE_DUMP_BLOCK_SIZE = 1024 * 1024
@@ -55,9 +56,27 @@ def _excluded_regions(regions: list[MemoryRegion]) -> list[MemoryRegion]:
     return excluded
 
 
+def _dump_context() -> dict[str, Any]:
+    context = gdb_memory_context()
+    try:
+        byte_order: dict[str, str | None] = {
+            "value": gdb_byte_order(),
+            "source": "gdb",
+            "unavailable_reason": None,
+        }
+    except (gdb.error, AttributeError, RuntimeError, ValueError) as error:
+        byte_order = {
+            "value": None,
+            "source": "gdb",
+            "unavailable_reason": f"GDB byte order unavailable: {error}",
+        }
+    context["gdb_byte_order"] = byte_order
+    return context
+
+
 def _candidate_snapshot() -> tuple[str, dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     require_stopped_target()
-    context = gdb_memory_context()
+    context = _dump_context()
     regions = remote_memory_map(lambda command: gdb.execute(command, to_string=True))
     excluded = _excluded_regions(regions)
     memory = TargetMemoryReader()
@@ -102,8 +121,24 @@ def _candidate_snapshot() -> tuple[str, dict[str, Any], list[dict[str, Any]], di
         )
 
     fingerprint = SESSION.target_info
+    probe, probe_reason = SESSION.context_bound_probe()
+    probed_target = None if probe is None else probe.target
+    variant = None if probed_target is None else probed_target.architecture_variant
+    variant_reason = None
+    if variant is None:
+        variant_reason = (
+            probe_reason
+            or (None if probe is None else probe.unavailable_reason)
+            or "architecture probe did not identify an instruction-set variant"
+        )
     target = {
         "architecture": context["architecture"],
+        "architecture_variant": {
+            "value": variant,
+            "source": "architecture-probe",
+            "unavailable_reason": variant_reason,
+        },
+        "gdb_byte_order": context["gdb_byte_order"],
         "fingerprint": None if fingerprint is None else fingerprint.to_dict(),
     }
     token_payload = {
@@ -201,7 +236,7 @@ def firmware_dump_read_request(
     if state.token != context_token or capture is None:
         raise ValueError("firmware dump token is stale; request firmware.dump.candidates again")
     require_stopped_target()
-    if gdb_memory_context() != capture.context:
+    if _dump_context() != capture.context:
         state.reset()
         raise ValueError(
             "target context or memory map changed; request firmware.dump.candidates again"

@@ -28,6 +28,28 @@ _MINIMUM_GHIDRA_VERSION = (12, 0)
 _MINIMUM_PYGHIDRA_VERSION = (3, 2)
 _GHIDRA_VERSION = re.compile(r"^\s*application\.version\s*=\s*(\d+)\.(\d+)")
 _LANGUAGE_ID = re.compile(r"[A-Za-z0-9_.-]+:(?:LE|BE):[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+")
+_CORTEX_M_GDB_VARIANTS = {
+    "armv6-m": "armv6-m",
+    "armv6s-m": "armv6-m",
+    "armv7-m": "armv7-m",
+    "armv7e-m": "armv7e-m",
+    "armv8-m.base": "armv8-m baseline",
+    "armv8-m.main": "armv8-m mainline",
+    "armv8.1-m.main": "armv8.1-m mainline",
+}
+_CORTEX_M_PROBE_VARIANTS = {
+    "armv6-m": "Cortex",
+    "armv7-m": "Cortex",
+    "armv7e-m": "Cortex",
+    "armv8-m baseline": "v8-m",
+    "armv8-m mainline": "v8-m",
+    "armv8.1-m mainline": "v8-m",
+}
+_GDB_LITTLE_ENDIAN_LANGUAGES = {
+    "aarch64": "AARCH64:LE:64:v8A",
+    "riscv:rv32": "RISCV:LE:32:default",
+    "riscv:rv64": "RISCV:LE:64:default",
+}
 _MAX_ANALYSIS_SECONDS = 900
 _DECOMPILER_TIMEOUT_SECONDS = 60
 _MAX_FUNCTION_RESULTS = 100
@@ -250,6 +272,14 @@ class GhidraProvider(AnalysisInteractionProvider):
                     load_results.close()
 
             with api.program_context(project, program_path) as program:
+                if not new_program and language_id is not None:
+                    existing_language = str(program.getLanguage().getLanguageID())
+                    if existing_language != language_id:
+                        raise AnalysisError(
+                            f"existing Ghidra project uses {existing_language}, but this analysis "
+                            f"requires {language_id}; use the existing language or acquire/import "
+                            "another image"
+                        )
                 if extra_segments:
                     self._add_extra_segments(api, program, extra_segments)
                 program_utilities = importlib.import_module("ghidra.program.util")
@@ -654,13 +684,40 @@ class GhidraProvider(AnalysisInteractionProvider):
             return self.language_id
         target = image.manifest.get("target")
         metadata_language = target.get("ghidra_language_id") if isinstance(target, dict) else None
-        if isinstance(metadata_language, str) and _LANGUAGE_ID.fullmatch(metadata_language):
+        if metadata_language is not None:
+            if not isinstance(metadata_language, str) or not _LANGUAGE_ID.fullmatch(
+                metadata_language
+            ):
+                raise AnalysisError("invalid target.ghidra_language_id in firmware manifest")
             return metadata_language
         architecture = target.get("architecture") if isinstance(target, dict) else None
-        detail = f" (target architecture: {architecture})" if architecture else ""
+        variant_fact = target.get("architecture_variant") if isinstance(target, dict) else None
+        if variant_fact is not None and not isinstance(variant_fact, dict):
+            raise AnalysisError("invalid target.architecture_variant in firmware manifest")
+        variant = variant_fact.get("value") if isinstance(variant_fact, dict) else None
+        order = target.get("gdb_byte_order") if isinstance(target, dict) else None
+        byte_order = order.get("value") if isinstance(order, dict) else None
+        if isinstance(architecture, str) and byte_order == "little":
+            name = architecture.strip().casefold()
+            gdb_variant = _CORTEX_M_GDB_VARIANTS.get(name)
+            probe_variant = variant.strip().casefold() if isinstance(variant, str) else None
+            if variant is not None and probe_variant not in _CORTEX_M_PROBE_VARIANTS:
+                raise AnalysisError(f"unrecognized architecture probe variant: {variant!r}")
+            if probe_variant is not None and name != "arm" and gdb_variant != probe_variant:
+                raise AnalysisError(
+                    f"GDB architecture {architecture!r} conflicts with probe variant {variant!r}"
+                )
+            cortex_variant = probe_variant or gdb_variant
+            if cortex_variant is not None:
+                return f"ARM:LE:32:{_CORTEX_M_PROBE_VARIANTS[cortex_variant]}"
+            if name in _GDB_LITTLE_ENDIAN_LANGUAGES:
+                return _GDB_LITTLE_ENDIAN_LANGUAGES[name]
+        detail = f" (target architecture: {architecture}, GDB byte order: {byte_order})"
         raise AnalysisError(
             "raw binary analysis requires a Ghidra language ID that specifies processor "
-            f"and byte order; use --ghidra-language or provide target.ghidra_language_id{detail}"
+            "and byte order; the recorded GDB architecture and byte order are insufficient "
+            f"for automatic selection{detail}. Use --ghidra-language or provide "
+            "target.ghidra_language_id"
         )
 
     @staticmethod
