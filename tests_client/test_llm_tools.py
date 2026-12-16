@@ -172,6 +172,30 @@ def test_definitions_and_prepared_calls_are_detached() -> None:
     assert prepared.tool_call().arguments == {"address": 0, "length": 4, "timeout": 30}
 
 
+def test_firmware_tools_are_optional_and_validate_exact_ranges() -> None:
+    catalogue = ToolCatalogue(include_firmware=True)
+    names = {item.name for item in catalogue.definitions(black_box=True)}
+    assert {"firmware_dump_candidates", "firmware_dump_region"} <= names
+    assert "firmware_dump_region" not in {item.name for item in ToolCatalogue().definitions()}
+    arguments = {
+        "context_token": "a" * 64,
+        "region_index": 0,
+        "address": "0x08000000",
+        "length": 4,
+    }
+    assert catalogue.prepare(ToolCall("d", "firmware_dump_region", arguments)).effects == (
+        ActionEffect.READ_MEMORY,
+        ActionEffect.PERSISTENT_CHANGE,
+    )
+    for invalid in (
+        {**arguments, "context_token": "invalid"},
+        {**arguments, "address": "0xffffffffffffffff", "length": 2},
+        {**arguments, "length": 0},
+    ):
+        with pytest.raises(ToolValidationError):
+            catalogue.prepare(ToolCall("d", "firmware_dump_region", invalid))
+
+
 @pytest.mark.parametrize("black_box", [False, True])
 def test_advertised_evidence_and_byte_order_guidance(black_box: bool) -> None:
     definitions = ToolCatalogue(include_knowledge=True).definitions(black_box=black_box)

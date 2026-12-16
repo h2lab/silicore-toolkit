@@ -36,6 +36,13 @@ the persistent images listed by `firmware list`.
 Import, analysis and correlation can be done without a target connection;
 suggestions currently require a pyGdbServer connection for the agent context.
 
+The agent tools `firmware_dump_candidates` and `firmware_dump_region` offer
+the same acquisition path without a project. Each requires auditor approval;
+use the exact token, index, address and length from the qualified candidate.
+The image stays in the local firmware workspace, and the model receives only
+its ID, status and unreadable-block details. These tools do not invoke Ghidra
+or correlate peripherals; those operations remain manual.
+
 ## A. Unknown raw firmware image
 
 1. Identify format, size and hash.

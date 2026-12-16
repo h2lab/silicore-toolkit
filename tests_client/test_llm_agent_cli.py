@@ -4,6 +4,7 @@
 """The agent CLI and its controller, over a loopback server and a scripted provider."""
 
 import asyncio
+import base64
 from collections.abc import Callable
 from dataclasses import asdict, replace
 import json
@@ -15,6 +16,7 @@ import pytest
 from textual.widgets import Input, Select, Static
 
 from silicore_dashboard.audit import AuditContextManager
+from silicore_dashboard.firmware import FirmwareWorkspace
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.approval_screen import ApprovalScreen
 from silicore_dashboard.llm.confidentiality import TEST_DATA_WARNING, Redactor
@@ -273,6 +275,83 @@ def test_first_request_transmits_snapshot_and_catalogue_then_runs_policy_allowed
             assert len(opened) == 1
             assert len(provider.sessions) == 1
             await controller.close()
+
+    asyncio.run(exercise())
+
+
+def test_agent_can_acquire_one_approved_flash_image_without_project(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        token = "a" * 64
+        provider = TrackedProvider(
+            _calls(ToolCall("c", "firmware_dump_candidates", {})),
+            _calls(
+                ToolCall(
+                    "d",
+                    "firmware_dump_region",
+                    {
+                        "context_token": token,
+                        "region_index": 0,
+                        "address": "0x08000000",
+                        "length": 4,
+                    },
+                )
+            ),
+            _answer("Acquisition complete."),
+        )
+        recorder = Recorder()
+        recorder.release.set()
+        responses = _responses()
+        responses["firmware.dump.candidates"] = {
+            "schema_version": 1,
+            "context_token": token,
+            "target": {"architecture": "armv7-m"},
+            "regions": [
+                {
+                    "index": 0,
+                    "start": 0x08000000,
+                    "end": 0x08000004,
+                    "kind": "flash",
+                    "source": "gdb-server",
+                    "qualified": True,
+                    "qualification": "readable endpoints",
+                }
+            ],
+        }
+        responses["firmware.dump.read"] = {
+            "schema_version": 1,
+            "status": "readable",
+            "address": 0x08000000,
+            "size": 4,
+            "content": base64.b64encode(b"CODE").decode("ascii"),
+        }
+        async with FakeRpcServer(responses) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            workspace = FirmwareWorkspace(tmp_path / "workspace")
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+                firmware_workspace=workspace,
+            )
+            try:
+                outcome = await controller.submit("Acquire the Flash")
+                assert outcome.reason == "completed"
+                assert outcome.tool_calls == 2
+                assert len(recorder.requests) == 2
+                assert {"firmware_dump_candidates", "firmware_dump_region"} <= {
+                    tool.name for tool in provider.sessions[0].tools
+                }
+                assert "firmware.dump.read" in server.methods
+                assert len(workspace.list_images()) == 1
+                results = [
+                    item for item in provider.sessions[0].inputs if isinstance(item, ToolResults)
+                ]
+                assert len(results) == 2
+                assert all("Q09ERQ==" not in result.results[0].content for result in results)
+            finally:
+                await controller.close()
 
     asyncio.run(exercise())
 

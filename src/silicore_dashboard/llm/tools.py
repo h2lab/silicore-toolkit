@@ -12,6 +12,7 @@ from typing import Literal
 
 from pyGdbToolkit.shared.address_analysis import MAX_ADDRESS_ANALYSIS_BYTES
 from pyGdbToolkit.shared.firmware_identity import MAX_FIRMWARE_COMPARE_BYTES
+from silicore_dashboard.firmware import MAX_FIRMWARE_FILE_SIZE
 from silicore_dashboard.workspace import (
     AGENT_DOWNLOAD_MAX_BYTES,
     WORKSPACE_DOWNLOAD_CHUNK_SIZE,
@@ -649,6 +650,38 @@ _TOOLS = (
     ),
 )
 
+_FIRMWARE_TOOLS = (
+    _Tool(
+        "firmware_dump_candidates",
+        "Qualify server-declared Flash regions by reading their endpoints on the stopped "
+        "target. Requires auditor approval. Returns a snapshot token and candidate bounds; "
+        "qualification does not prove that the entire region is readable or side-effect free.",
+        "firmware.dump.candidates",
+        (ActionEffect.READ_MEMORY,),
+    ),
+    _Tool(
+        "firmware_dump_region",
+        "Acquire one qualified candidate into the local firmware workspace. Requires auditor "
+        "approval of the exact range; use the token, region index, address and length from "
+        "a prior firmware_dump_candidates result. Returns image metadata and unreadable "
+        "block errors, never firmware bytes. Set timeout up to 300 seconds for larger regions.",
+        "local.firmware.dump",
+        (ActionEffect.READ_MEMORY, ActionEffect.PERSISTENT_CHANGE),
+        (
+            _Parameter("context_token", "string", "Candidate snapshot token.", max_length=64),
+            _Parameter("region_index", "integer", "Qualified candidate index.", maximum=65535),
+            _Parameter("address", "address", "Exact candidate start address.", maximum=2**64 - 1),
+            _Parameter(
+                "length",
+                "integer",
+                "Exact candidate size in bytes.",
+                minimum=1,
+                maximum=MAX_FIRMWARE_FILE_SIZE,
+            ),
+        ),
+    ),
+)
+
 _SOURCE_TOOLS = (
     _Tool(
         "read",
@@ -1050,9 +1083,16 @@ class PreparedCall:
 class ToolCatalogue:
     """Advertise schemas and map validated calls to fixed RPC routes."""
 
-    def __init__(self, *, include_knowledge: bool = False, include_skills: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        include_knowledge: bool = False,
+        include_skills: bool = False,
+        include_firmware: bool = False,
+    ) -> None:
         self._include_knowledge = include_knowledge
         self._include_skills = include_skills
+        self._include_firmware = include_firmware
         self._include_disassembly = available()
 
     def _base_tools(self) -> tuple[_Tool, ...]:
@@ -1092,6 +1132,8 @@ class ToolCatalogue:
             tools += _PROJECT_TOOLS
         if include_elf:
             tools += _ELF_TOOLS
+        if self._include_firmware:
+            tools += _FIRMWARE_TOOLS
         knowledge_enabled = (
             self._include_knowledge if include_knowledge is None else include_knowledge
         )
@@ -1117,6 +1159,8 @@ class ToolCatalogue:
             tools += _KNOWLEDGE_TOOLS
         if self._include_skills:
             tools += _SKILL_TOOLS
+        if self._include_firmware:
+            tools += _FIRMWARE_TOOLS
         tool = next((tool for tool in tools if tool.name == call.name), None)
         if tool is None:
             raise ToolValidationError(f"unknown tool: {call.name}")
@@ -1126,6 +1170,7 @@ class ToolCatalogue:
             "svd_read_register",
             "elf_address_lookup",
             "analyze_address",
+            "firmware_dump_region",
         ) and isinstance(arguments["address"], str):
             arguments["address"] = int(arguments["address"], 16)
         params = dict(arguments)
@@ -1221,6 +1266,20 @@ class ToolCatalogue:
                 raise ToolValidationError("stack decoding needs explicit CPU register names")
             arguments["ranges"] = normalized_ranges
             params["ranges"] = normalized_ranges
+        elif tool.name == "firmware_dump_region":
+            address, length, token = (
+                arguments["address"],
+                arguments["length"],
+                arguments["context_token"],
+            )
+            if (
+                not isinstance(address, int)
+                or not isinstance(length, int)
+                or address + length > 2**64
+                or not isinstance(token, str)
+                or re.fullmatch(r"[0-9a-f]{64}", token) is None
+            ):
+                raise ToolValidationError("invalid firmware candidate token or address range")
         elif tool.name == "memory_read":
             address, length = arguments["address"], arguments["length"]
             if not isinstance(address, int) or not isinstance(length, int):

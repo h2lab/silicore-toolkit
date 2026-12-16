@@ -176,7 +176,7 @@ are rejected explicitly until an importer is added. `--firmware-workspace DIR`
 selects the persistent local image directory.
 
 Target acquisition requires a stopped GDB target and is deliberately
-operator-driven. `firmware candidates` reads the server-declared memory map,
+operator-authorized. `firmware candidates` reads the server-declared memory map,
 then samples the first and last byte of each `flash` range. A candidate is
 eligible only when both samples are readable and it does not overlap another
 declared range or a loaded SVD register envelope. This evidence does not prove
@@ -190,6 +190,21 @@ variant from a context-bound, previously cached architecture probe. These are
 session observations, not proof of the target's actual configuration; no
 additional target probe is performed to obtain them. The byte-order snapshot is
 checked again before each block read. If unavailable, its reason is recorded.
+
+The dashboard agent can also request acquisition without a project. Its
+`firmware_dump_candidates` tool requires approval before sampling endpoints.
+After reviewing the returned candidates, the agent can propose
+`firmware_dump_region` using the exact token, index, address and length.
+The auditor must separately approve that range; the gateway verifies it
+against the qualified snapshot and the live target context before reading.
+Configured memory prohibitions remain effective: discovery is denied when
+endpoint addresses cannot be checked against a prohibition, and a dump is
+denied if its range overlaps one. The workspace stores the bytes locally;
+only the image ID, status, segment count and unreadable-block details are sent
+to the model.
+Timeout or cancellation does not publish an incomplete image, although an
+in-flight target read may still complete. Ghidra analysis and SVD correlation
+are not yet agent tools and still require the manual commands below.
 
 ## Optional Ghidra analysis and reverse engineering
 

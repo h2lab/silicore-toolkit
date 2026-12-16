@@ -389,6 +389,7 @@ class SilicoreDashboardApp(App[None]):
                 approver=self.request_plan_approval,
                 sink=self._show_agent_event,
                 audit=self._audit,
+                firmware_workspace=self._firmware_workspace,
             )
         )
         self._connected = False

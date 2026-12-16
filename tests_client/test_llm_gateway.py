@@ -35,6 +35,7 @@ from silicore_dashboard.llm.gateway import (
 )
 from silicore_dashboard.llm.policy import ProtectionPolicy
 from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
+from silicore_dashboard.firmware import FirmwareWorkspace
 from silicore_dashboard.metrics import JsonlMetricsRecorder
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
@@ -162,6 +163,250 @@ class RecordingRequester:
         if self.failure is not None:
             raise self.failure
         return self.response
+
+
+class FirmwareRequester(RecordingRequester):
+    """Provide one endpoint-qualified Flash region and one bounded block."""
+
+    async def request(
+        self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+    ) -> Any:
+        if method == "target.context":
+            return await super().request(method, params, timeout)
+        self.requests.append((method, dict(params or {}), timeout))
+        if method == self.block_on:
+            self.started.set()
+            await asyncio.Event().wait()
+        if method == "firmware.dump.candidates":
+            return {
+                "schema_version": 1,
+                "context_token": "a" * 64,
+                "target": {"architecture": "armv7-m"},
+                "regions": [
+                    {
+                        "index": 2,
+                        "start": 0x08000000,
+                        "end": 0x08000004,
+                        "kind": "flash",
+                        "source": "gdb-server",
+                        "qualified": True,
+                        "qualification": "readable endpoints",
+                    }
+                ],
+            }
+        if method == "firmware.dump.read":
+            return {
+                "schema_version": 1,
+                "status": "readable",
+                "address": 0x08000000,
+                "size": 4,
+                "content": base64.b64encode(b"CODE").decode("ascii"),
+            }
+        raise AssertionError(f"unexpected method: {method}")
+
+
+def _firmware_dump_call(**changes: Any) -> ToolCall:
+    arguments: dict[str, Any] = {
+        "context_token": "a" * 64,
+        "region_index": 2,
+        "address": "0x08000000",
+        "length": 4,
+    }
+    arguments.update(changes)
+    return ToolCall("dump", "firmware_dump_region", arguments)
+
+
+def test_agent_firmware_dump_requires_approval_and_never_discloses_bytes(tmp_path: Path) -> None:
+    requester = FirmwareRequester()
+    approvals: list[dict[str, Any]] = []
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        approvals.append(json.loads(request.payload_json))
+        return request.respond(approved=True)
+
+    async def exercise() -> None:
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        (candidates,) = await gateway.execute(
+            _plan(ToolCall("candidates", "firmware_dump_candidates", {})), _context()
+        )
+        assert not candidates.is_error
+        assert json.loads(candidates.content)["result"]["regions"][0]["address"] == "0x8000000"
+        (dump,) = await gateway.execute(_plan(_firmware_dump_call()), _context())
+        assert not dump.is_error
+        result = json.loads(dump.content)["result"]
+        assert result["status"] == "complete"
+        image = workspace.list_images()[0]
+        assert result["image_id"] == image.image_id
+        segment = image.manifest["regions"][0]["segments"][0]
+        assert (image.directory / segment["path"]).read_bytes() == b"CODE"
+        assert "CODE" not in dump.content and "Q09ERQ==" not in dump.content
+        assert len(approvals) == 2
+        plan = approvals[1]["plan"]["steps"][0]
+        assert plan["call"]["arguments"]["address"] == 0x08000000
+        assert plan["call"]["arguments"]["length"] == 4
+        assert "persistent_change" in plan["effects"]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"context_token": "b" * 64},
+        {"region_index": 3},
+        {"address": "0x08000001"},
+        {"length": 3},
+    ],
+)
+def test_agent_dump_rejects_mismatched_candidate_without_reading(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    requester = FirmwareRequester()
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        return request.respond(approved=True)
+
+    async def exercise() -> None:
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=FirmwareWorkspace(tmp_path / "workspace"),
+        )
+        await gateway.execute(_plan(ToolCall("c", "firmware_dump_candidates", {})), _context())
+        (result,) = await gateway.execute(_plan(_firmware_dump_call(**changes)), _context())
+        assert result.is_error
+        assert all(method != "firmware.dump.read" for method, _, _ in requester.requests)
+        assert not (tmp_path / "workspace").exists()
+
+    asyncio.run(exercise())
+
+
+def test_agent_dump_rejected_approval_never_reads_or_persists(tmp_path: Path) -> None:
+    requester = FirmwareRequester()
+
+    async def reject(request: ApprovalRequest) -> ApprovalResponse:
+        return request.respond(approved=False)
+
+    gateway = ToolGateway(
+        requester,
+        ProtectionPolicy(firmware_enabled=True),
+        approver=reject,
+        firmware_workspace=FirmwareWorkspace(tmp_path / "workspace"),
+    )
+    with pytest.raises(GatewayError, match="rejected"):
+        asyncio.run(
+            gateway.execute(_plan(ToolCall("c", "firmware_dump_candidates", {})), _context())
+        )
+    assert all(method != "firmware.dump.candidates" for method, _, _ in requester.requests)
+    assert not (tmp_path / "workspace").exists()
+
+
+def test_agent_dump_requires_a_fresh_snapshot_after_target_change(tmp_path: Path) -> None:
+    class ChangingRequester(FirmwareRequester):
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "target.select_core":
+                self.requests.append((method, dict(params or {}), timeout))
+                return _mi_result()
+            return await super().request(method, params, timeout)
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        return request.respond(approved=True)
+
+    async def exercise() -> None:
+        requester = ChangingRequester()
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        (missing,) = await gateway.execute(_plan(_firmware_dump_call()), _context())
+        assert missing.is_error and "stale" in missing.content
+        await gateway.execute(_plan(ToolCall("c", "firmware_dump_candidates", {})), _context())
+        await gateway.execute(
+            _plan(ToolCall("select", "target_select_core", {"core": 0})), _context()
+        )
+        (stale,) = await gateway.execute(_plan(_firmware_dump_call()), _context())
+        assert stale.is_error and "stale" in stale.content
+        assert all(method != "firmware.dump.read" for method, _, _ in requester.requests)
+        assert workspace.list_images() == ()
+
+    asyncio.run(exercise())
+
+
+def test_agent_dump_denial_and_timeout_leave_no_published_image(tmp_path: Path) -> None:
+    requester = FirmwareRequester()
+    approvals = 0
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        nonlocal approvals
+        approvals += 1
+        return request.respond(approved=approvals != 2)
+
+    async def exercise() -> None:
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        await gateway.execute(_plan(ToolCall("c", "firmware_dump_candidates", {})), _context())
+        with pytest.raises(GatewayError, match="rejected"):
+            await gateway.execute(_plan(_firmware_dump_call()), _context())
+        assert all(method != "firmware.dump.read" for method, _, _ in requester.requests)
+        requester.block_on = "firmware.dump.read"
+        (result,) = await gateway.execute(_plan(_firmware_dump_call(timeout=0.01)), _context())
+        assert result.is_error and "timed out" in result.content
+        assert workspace.list_images() == ()
+
+    asyncio.run(exercise())
+
+
+def test_agent_dump_reports_unreadable_blocks_without_fabricating_bytes(tmp_path: Path) -> None:
+    class UnreadableRequester(FirmwareRequester):
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "firmware.dump.read":
+                return {
+                    "schema_version": 1,
+                    "status": "unreadable",
+                    "address": 0x08000000,
+                    "size": 4,
+                    "error": "target read failed",
+                }
+            return await super().request(method, params, timeout)
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        return request.respond(approved=True)
+
+    async def exercise() -> None:
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        gateway = ToolGateway(
+            UnreadableRequester(),
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        await gateway.execute(_plan(ToolCall("c", "firmware_dump_candidates", {})), _context())
+        (dump,) = await gateway.execute(_plan(_firmware_dump_call()), _context())
+        result = json.loads(dump.content)["result"]
+        assert result["status"] == "unreadable"
+        assert result["unreadable_blocks"][0]["error"] == "target read failed"
+        assert workspace.list_images()[0].manifest["regions"][0]["segments"] == []
+
+    asyncio.run(exercise())
 
 
 def _metrics(path: Path) -> list[dict[str, Any]]:

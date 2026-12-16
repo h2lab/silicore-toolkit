@@ -110,10 +110,13 @@ class ProtectionPolicy:
         denied_memory: Iterable[MemoryRegion] = (),
         knowledge_enabled: bool = False,
         skills_enabled: bool = False,
+        firmware_enabled: bool = False,
     ) -> None:
         """Bind optional tool prohibitions and half-open protected address ranges."""
         self._catalogue = ToolCatalogue(
-            include_knowledge=knowledge_enabled, include_skills=skills_enabled
+            include_knowledge=knowledge_enabled,
+            include_skills=skills_enabled,
+            include_firmware=firmware_enabled,
         )
         known = {
             definition.name
@@ -339,6 +342,37 @@ class ProtectionPolicy:
                     "observed firmware with the loaded ELF artifacts",
                     "memory reads may clear status bits or consume FIFO data; declared "
                     "flash regions are not evidence of side-effect-free access",
+                ),
+            )
+        if call.name == "firmware_dump_candidates":
+            if "memory_read" in self._denied_tools or self._denied_memory:
+                return PolicyDecision(
+                    PolicyOutcome.DENY,
+                    ("candidate endpoint reads cannot enforce configured memory prohibitions",),
+                )
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    "samples the first and last byte of server-declared Flash regions on "
+                    "the stopped target; endpoint addresses are not known until discovery",
+                    "declared Flash is not proof that reads are safe or the region is complete",
+                ),
+            )
+        if call.name == "firmware_dump_region":
+            if "memory_read" in self._denied_tools:
+                return PolicyDecision(
+                    PolicyOutcome.DENY, ("memory reads are prohibited by local configuration",)
+                )
+            decision = self._memory_read(call, context)
+            if decision.outcome is PolicyOutcome.DENY:
+                return decision
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    *decision.reasons,
+                    "uses firmware.dump.read in blocks of at most 1 MiB and saves the acquired "
+                    "bytes persistently in the local firmware workspace; "
+                    "bytes are not returned to the model",
                 ),
             )
         if call.name in ("memory_read", "svd_read_register", "analyze_address"):

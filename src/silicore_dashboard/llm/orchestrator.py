@@ -291,6 +291,7 @@ class AgentOrchestrator:
         redactor: Redactor | None = None,
         knowledge_enabled: bool = False,
         skills_enabled: bool = False,
+        firmware_enabled: bool = False,
         metrics: MetricsRecorder | None = None,
     ) -> None:
         """Bind one provider conversation to its gateway, target snapshot and sinks.
@@ -310,7 +311,9 @@ class AgentOrchestrator:
         self._redactor = redactor
         self._metrics = MetricsRecorder() if metrics is None else metrics
         self._catalogue = ToolCatalogue(
-            include_knowledge=knowledge_enabled, include_skills=skills_enabled
+            include_knowledge=knowledge_enabled,
+            include_skills=skills_enabled,
+            include_firmware=firmware_enabled,
         )
         self._task: asyncio.Task[Any] | None = None
         self._cancel_requested = False

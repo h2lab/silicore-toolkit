@@ -66,6 +66,31 @@ def _prohibited(start: int = 0x1000, end: int = 0x1010) -> MemoryRegion:
     return MemoryRegion(start, end, "protected", "auditor", "Device control")
 
 
+def test_firmware_acquisition_obeys_approvals_and_memory_prohibitions() -> None:
+    candidates = ToolCall("c", "firmware_dump_candidates", {})
+    dump = ToolCall(
+        "d",
+        "firmware_dump_region",
+        {"context_token": "a" * 64, "region_index": 0, "address": 0x1000, "length": 16},
+    )
+    policy = ProtectionPolicy(firmware_enabled=True)
+    for call in (candidates, dump):
+        assert policy.evaluate(_plan(call), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+        assert ProtectionPolicy().evaluate(_plan(call), _context()).outcome is PolicyOutcome.DENY
+        assert (
+            ProtectionPolicy(firmware_enabled=True, denied_tools=("memory_read",))
+            .evaluate(_plan(call), _context())
+            .outcome
+            is PolicyOutcome.DENY
+        )
+        assert (
+            ProtectionPolicy(firmware_enabled=True, denied_memory=(_prohibited(),))
+            .evaluate(_plan(call), _context())
+            .outcome
+            is PolicyOutcome.DENY
+        )
+
+
 @pytest.mark.parametrize(
     "name,arguments",
     [

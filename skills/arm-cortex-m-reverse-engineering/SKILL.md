@@ -143,7 +143,9 @@ suggest-only LLM interpretation. See `references/15-analysis-workflows.md`
 and `references/08-peripheral-reverse-engineering.md` for current syntax and
 limitations. These are dashboard commands, not agent tool names: use them
 only through the dashboard manual command input, or ask the operator to run
-them if that input is unavailable.
+them if that input is unavailable. The separate `firmware_dump_candidates` and
+`firmware_dump_region` agent tools can request an explicitly approved Flash
+acquisition; they return metadata rather than firmware bytes.
 
 ## Tool selection
 
