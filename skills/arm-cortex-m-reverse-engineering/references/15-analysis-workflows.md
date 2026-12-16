@@ -40,8 +40,13 @@ The agent tools `firmware_dump_candidates` and `firmware_dump_region` offer
 the same acquisition path without a project. Each requires auditor approval;
 use the exact token, index, address and length from the qualified candidate.
 The image stays in the local firmware workspace, and the model receives only
-its ID, status and unreadable-block details. These tools do not invoke Ghidra
-or correlate peripherals; those operations remain manual.
+its ID, status and unreadable-block details. With Ghidra enabled, use
+`firmware_list` to select an image, `firmware_analyze` to analyze it, and
+`firmware_functions` or `firmware_decompile` to inspect it. Analysis and each
+disclosure of function information require separate approval. Ghidra uses the
+captured architecture metadata when sufficient; do not invent a language ID
+when inference fails. A timed-out or cancelled analysis can continue modifying
+its native project. Peripheral correlation remains a manual operation.
 
 ## A. Unknown raw firmware image
 

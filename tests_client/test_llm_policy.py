@@ -92,6 +92,27 @@ def test_firmware_acquisition_obeys_approvals_and_memory_prohibitions() -> None:
 
 
 @pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("firmware_analyze", {"image_id": "image-1"}),
+        ("firmware_functions", {"image_id": "image-1"}),
+        ("firmware_decompile", {"image_id": "image-1", "address": "0x1000"}),
+    ],
+)
+def test_firmware_analysis_requires_approval(name: str, arguments: dict[str, Any]) -> None:
+    call = ToolCall("analysis", name, arguments)
+    enabled = ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True)
+    assert enabled.evaluate(_plan(call), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+    assert ProtectionPolicy(firmware_enabled=True).evaluate(_plan(call), _context()).outcome is (
+        PolicyOutcome.DENY
+    )
+    denied = ProtectionPolicy(
+        firmware_enabled=True, firmware_analysis_enabled=True, denied_tools=(name,)
+    )
+    assert denied.evaluate(_plan(call), _context()).outcome is PolicyOutcome.DENY
+
+
+@pytest.mark.parametrize(
     "name,arguments",
     [
         ("target_context", {}),

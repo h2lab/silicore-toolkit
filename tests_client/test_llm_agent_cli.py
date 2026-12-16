@@ -16,7 +16,7 @@ import pytest
 from textual.widgets import Input, Select, Static
 
 from silicore_dashboard.audit import AuditContextManager
-from silicore_dashboard.firmware import FirmwareWorkspace
+from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.approval_screen import ApprovalScreen
 from silicore_dashboard.llm.confidentiality import TEST_DATA_WARNING, Redactor
@@ -352,6 +352,110 @@ def test_agent_can_acquire_one_approved_flash_image_without_project(tmp_path: Pa
                 assert all("Q09ERQ==" not in result.results[0].content for result in results)
             finally:
                 await controller.close()
+
+    asyncio.run(exercise())
+
+
+def test_agent_can_analyze_and_decompile_without_project(tmp_path: Path) -> None:
+    class FakeAnalysis:
+        provider_id = "ghidra"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            return {
+                "functions": [{"name": "Reset_Handler"}],
+                "program": {"language_id": "ARM:LE:32:Cortex"},
+            }
+
+        def list_functions(
+            self, image: FirmwareImage, filter_text: str = ""
+        ) -> tuple[list[JsonObject], bool]:
+            return [{"address": 0x08000000, "name": "Reset_Handler"}], False
+
+        def decompile(self, image: FirmwareImage, address: str) -> str:
+            return "void Reset_Handler(void) {}"
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        provider = TrackedProvider(
+            _calls(ToolCall("a", "firmware_analyze", {"image_id": image.image_id})),
+            _calls(ToolCall("f", "firmware_functions", {"image_id": image.image_id})),
+            _calls(
+                ToolCall(
+                    "d",
+                    "firmware_decompile",
+                    {"image_id": image.image_id, "address": "0x08000000"},
+                )
+            ),
+            _answer("Analysis complete."),
+        )
+        recorder = Recorder()
+        recorder.release.set()
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+                firmware_workspace=workspace,
+                analysis_provider=FakeAnalysis(),
+            )
+            try:
+                outcome = await controller.submit("Analyze this image")
+                assert outcome.reason == "completed"
+                assert outcome.tool_calls == 3
+                assert len(recorder.requests) == 3
+                assert (image.directory / "analysis" / "ghidra-v1.json").is_file()
+                assert {"firmware_analyze", "firmware_functions", "firmware_decompile"} <= {
+                    tool.name for tool in provider.sessions[0].tools
+                }
+                results = [
+                    item for item in provider.sessions[0].inputs if isinstance(item, ToolResults)
+                ]
+                assert len(results) == 3
+                assert "Reset_Handler" in results[-1].results[0].content
+            finally:
+                await controller.close()
+
+    asyncio.run(exercise())
+
+
+def test_dashboard_approves_agent_firmware_analysis(tmp_path: Path) -> None:
+    class FakeAnalysis:
+        provider_id = "ghidra"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            return {"functions": [], "program": {"language_id": "ARM:LE:32:Cortex"}}
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        provider = TrackedProvider(
+            _calls(ToolCall("a", "firmware_analyze", {"image_id": image.image_id})),
+            _answer("Analysis complete."),
+        )
+        async with FakeRpcServer(_responses()) as server:
+            app = AgentApp(
+                server.url,
+                AgentSettings(provider),
+                firmware_workspace=workspace.root,
+                analysis_provider=FakeAnalysis(),
+            )
+            async with app.run_test(size=(110, 45)) as pilot:
+                await until(pilot, lambda: app._connected)
+                await type_agent(pilot, app, "Analyze the firmware")
+                await until(pilot, lambda: isinstance(app.screen, ApprovalScreen))
+                assert not (image.directory / "analysis" / "ghidra-v1.json").exists()
+                await pilot.click("#approval-accept")
+                await until(pilot, lambda: "Agent request completed" in console(app))
+                assert (image.directory / "analysis" / "ghidra-v1.json").is_file()
+                assert "Analysis complete." in console(app)
 
     asyncio.run(exercise())
 

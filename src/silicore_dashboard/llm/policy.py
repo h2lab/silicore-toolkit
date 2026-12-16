@@ -111,12 +111,14 @@ class ProtectionPolicy:
         knowledge_enabled: bool = False,
         skills_enabled: bool = False,
         firmware_enabled: bool = False,
+        firmware_analysis_enabled: bool = False,
     ) -> None:
         """Bind optional tool prohibitions and half-open protected address ranges."""
         self._catalogue = ToolCatalogue(
             include_knowledge=knowledge_enabled,
             include_skills=skills_enabled,
             include_firmware=firmware_enabled,
+            include_firmware_analysis=firmware_analysis_enabled,
         )
         known = {
             definition.name
@@ -342,6 +344,28 @@ class ProtectionPolicy:
                     "observed firmware with the loaded ELF artifacts",
                     "memory reads may clear status bits or consume FIFO data; declared "
                     "flash regions are not evidence of side-effect-free access",
+                ),
+            )
+        if call.name == "firmware_list":
+            return PolicyDecision(
+                PolicyOutcome.ALLOW,
+                ("local firmware image identifiers and metadata are disclosed to the provider",),
+            )
+        if call.name == "firmware_analyze":
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    "analyzes the selected local image and persistently modifies its native "
+                    "analysis project and result; no target memory is read",
+                    "a timed-out or cancelled analysis may continue modifying the native project",
+                ),
+            )
+        if call.name in ("firmware_functions", "firmware_decompile"):
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    "discloses firmware-derived function information to the model provider; "
+                    "decompilation may reveal firmware code",
                 ),
             )
         if call.name == "firmware_dump_candidates":

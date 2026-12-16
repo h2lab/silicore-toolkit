@@ -390,6 +390,7 @@ class SilicoreDashboardApp(App[None]):
                 sink=self._show_agent_event,
                 audit=self._audit,
                 firmware_workspace=self._firmware_workspace,
+                analysis_provider=self._analysis_provider,
             )
         )
         self._connected = False

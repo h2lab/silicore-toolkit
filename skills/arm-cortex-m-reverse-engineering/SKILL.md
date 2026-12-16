@@ -145,7 +145,11 @@ limitations. These are dashboard commands, not agent tool names: use them
 only through the dashboard manual command input, or ask the operator to run
 them if that input is unavailable. The separate `firmware_dump_candidates` and
 `firmware_dump_region` agent tools can request an explicitly approved Flash
-acquisition; they return metadata rather than firmware bytes.
+acquisition; they return metadata rather than firmware bytes. `firmware_list`
+lists local images. When an analysis provider is enabled, `firmware_analyze`,
+`firmware_functions` and `firmware_decompile` let the agent inspect them.
+Analysis and disclosure of function information require approval. SVD
+correlation remains a manual dashboard command.
 
 ## Tool selection
 

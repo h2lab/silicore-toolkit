@@ -203,8 +203,7 @@ denied if its range overlaps one. The workspace stores the bytes locally;
 only the image ID, status, segment count and unreadable-block details are sent
 to the model.
 Timeout or cancellation does not publish an incomplete image, although an
-in-flight target read may still complete. Ghidra analysis and SVD correlation
-are not yet agent tools and still require the manual commands below.
+in-flight target read may still complete.
 
 ## Optional Ghidra analysis and reverse engineering
 
@@ -247,12 +246,30 @@ open a separate Ghidra window. The static export contains functions,
 instructions, references, calls and control-flow blocks; it does not claim to
 describe live hardware state.
 
+With Ghidra enabled, the dashboard agent can use `firmware_list` to select a
+local image, `firmware_analyze` to analyze it, and `firmware_functions` and
+`firmware_decompile` to inspect the result. Analysis requires approval because
+it changes the local Ghidra project and writes the result. Function listing and
+decompilation each require approval before firmware-derived information is
+disclosed to the model provider. Analysis returns only a summary; no firmware
+bytes are sent to the model. The same language inference and error handling
+apply as for the manual command.
+
+The agent analysis timeout defaults to 1,000 seconds and can be set up to
+1,800 seconds. Ghidra's analysis monitor itself has a 15-minute limit.
+Cancelling or timing out the agent operation cannot stop a running worker:
+it may continue modifying the native Ghidra project. A timeout before analysis
+completes does not publish the JSON result. Check the workspace before retrying;
+cancellation during result persistence can still complete that write.
+SVD correlation is not yet available as an agent tool.
+
 The dashboard's capture selector and **Send dump to agent** button are separate
 from this firmware workspace: they handle small, temporary `capture-thumb`
 snapshots, disassembled locally and disclosed only after explicit selection.
 They do not list persistent firmware images or send Ghidra analysis to the
-agent. Use `firmware list` for the persistent images and `firmware suggest`
-for a selected function's analysis evidence.
+agent. Use `firmware list` or the agent's `firmware_list` for persistent images;
+`firmware suggest` remains a manual command for selected function evidence
+correlated with an SVD.
 
 Use `firmware correlate IMAGE_ID RESULT_FILE SVD_FILE` to correlate a saved
 provider result with a local CMSIS-SVD file. `RESULT_FILE` is relative to the

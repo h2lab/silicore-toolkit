@@ -196,6 +196,24 @@ def test_firmware_tools_are_optional_and_validate_exact_ranges() -> None:
             catalogue.prepare(ToolCall("d", "firmware_dump_region", invalid))
 
 
+def test_firmware_analysis_tools_require_an_enabled_provider() -> None:
+    absent = ToolCatalogue(include_firmware=True)
+    assert "firmware_list" in {item.name for item in absent.definitions(black_box=True)}
+    assert "firmware_analyze" not in {item.name for item in absent.definitions(black_box=True)}
+    catalogue = ToolCatalogue(include_firmware=True, include_firmware_analysis=True)
+    definitions = {item.name: item for item in catalogue.definitions(black_box=True)}
+    assert {"firmware_analyze", "firmware_functions", "firmware_decompile"} <= definitions.keys()
+    arguments = {"image_id": "image-1"}
+    prepared = catalogue.prepare(ToolCall("a", "firmware_analyze", arguments))
+    assert prepared.timeout == 1000
+    assert prepared.effects == (ActionEffect.PERSISTENT_CHANGE,)
+    assert catalogue.prepare(ToolCall("a", "firmware_analyze", {**arguments, "timeout": 1800}))
+    with pytest.raises(ToolValidationError):
+        catalogue.prepare(ToolCall("a", "firmware_analyze", {**arguments, "timeout": 1801}))
+    with pytest.raises(ToolValidationError):
+        catalogue.prepare(ToolCall("d", "firmware_decompile", {**arguments, "address": "-1"}))
+
+
 @pytest.mark.parametrize("black_box", [False, True])
 def test_advertised_evidence_and_byte_order_guidance(black_box: bool) -> None:
     definitions = ToolCatalogue(include_knowledge=True).definitions(black_box=black_box)

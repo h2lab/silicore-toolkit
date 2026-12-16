@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import tempfile
+from threading import Event
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ from silicore_dashboard.llm.contracts import (
     ActionEffect,
     ActionPlan,
     ContextFact,
+    JsonObject,
     MemoryMapContext,
     PlannedAction,
     PolicyDecision,
@@ -35,7 +37,8 @@ from silicore_dashboard.llm.gateway import (
 )
 from silicore_dashboard.llm.policy import ProtectionPolicy
 from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
-from silicore_dashboard.firmware import FirmwareWorkspace
+from silicore_dashboard.analysis import AnalysisError
+from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace
 from silicore_dashboard.metrics import JsonlMetricsRecorder
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
@@ -405,6 +408,217 @@ def test_agent_dump_reports_unreadable_blocks_without_fabricating_bytes(tmp_path
         assert result["status"] == "unreadable"
         assert result["unreadable_blocks"][0]["error"] == "target read failed"
         assert workspace.list_images()[0].manifest["regions"][0]["segments"] == []
+
+    asyncio.run(exercise())
+
+
+class AnalysisRequester:
+    provider_id = "ghidra"
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    def analyze(self, image: FirmwareImage) -> JsonObject:
+        self.calls.append(("analyze", image.image_id))
+        return {
+            "functions": [{"name": "Reset_Handler"}],
+            "program": {"language_id": "ARM:LE:32:Cortex"},
+        }
+
+    def list_functions(
+        self, image: FirmwareImage, filter_text: str = ""
+    ) -> tuple[list[JsonObject], bool]:
+        self.calls.append(("functions", filter_text))
+        return [{"address": 0x8000000, "name": "Reset_Handler"}], False
+
+    def decompile(self, image: FirmwareImage, address: str) -> str:
+        self.calls.append(("decompile", address))
+        return "void Reset_Handler(void) {}"
+
+
+def test_agent_can_analyze_and_browse_an_approved_local_image(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        provider = AnalysisRequester()
+        approvals: list[dict[str, Any]] = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            approvals.append(json.loads(request.payload_json))
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=provider,
+        )
+        (listed,) = await gateway.execute(_plan(ToolCall("l", "firmware_list", {})), _context())
+        assert json.loads(listed.content)["result"]["images"][0]["image_id"] == image.image_id
+        args = {"image_id": image.image_id}
+        (analyzed,) = await gateway.execute(
+            _plan(ToolCall("a", "firmware_analyze", args)), _context()
+        )
+        result = json.loads(analyzed.content)["result"]
+        assert result["functions"] == 1
+        assert result["language_id"] == "ARM:LE:32:Cortex"
+        assert (image.directory / "analysis" / "ghidra-v1.json").is_file()
+        assert "Reset_Handler" not in analyzed.content
+        (functions,) = await gateway.execute(
+            _plan(ToolCall("f", "firmware_functions", {**args, "filter": "reset"})), _context()
+        )
+        assert json.loads(functions.content)["result"]["functions"][0]["name"] == "Reset_Handler"
+        (decompiled,) = await gateway.execute(
+            _plan(ToolCall("d", "firmware_decompile", {**args, "address": "0x8000000"})),
+            _context(),
+        )
+        assert "void Reset_Handler" in decompiled.content
+        assert provider.calls == [
+            ("analyze", image.image_id),
+            ("functions", "reset"),
+            ("decompile", "0x8000000"),
+        ]
+        assert len(approvals) == 3
+        assert "persistent_change" in approvals[0]["plan"]["steps"][0]["effects"]
+        assert "discloses" in str(approvals[2]["policy"]["reasons"])
+
+    asyncio.run(exercise())
+
+
+def test_agent_can_page_through_local_firmware_images(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        monkeypatch.setattr(workspace, "list_images", lambda: (image,) * 101)
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(firmware_enabled=True),
+            firmware_workspace=workspace,
+        )
+        (first,) = await gateway.execute(_plan(ToolCall("l", "firmware_list", {})), _context())
+        first_page = json.loads(first.content)["result"]
+        assert len(first_page["images"]) == 100
+        assert first_page["next_offset"] == 100
+        (last,) = await gateway.execute(
+            _plan(ToolCall("l", "firmware_list", {"offset": 100})), _context()
+        )
+        last_page = json.loads(last.content)["result"]
+        assert len(last_page["images"]) == 1
+        assert last_page["next_offset"] is None
+
+    asyncio.run(exercise())
+
+
+def test_agent_analysis_denial_and_errors_do_not_publish_results(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        provider = AnalysisRequester()
+
+        async def reject(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=False)
+
+        policy = ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True)
+        gateway = ToolGateway(
+            RecordingRequester(),
+            policy,
+            approver=reject,
+            firmware_workspace=workspace,
+            analysis_provider=provider,
+        )
+        call = ToolCall("a", "firmware_analyze", {"image_id": image.image_id})
+        with pytest.raises(GatewayError, match="rejected"):
+            await gateway.execute(_plan(call), _context())
+        assert provider.calls == []
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        class FailingProvider(AnalysisRequester):
+            def analyze(self, image: FirmwareImage) -> JsonObject:
+                raise AnalysisError("missing architecture metadata")
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            policy,
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=FailingProvider(),
+        )
+        (missing,) = await gateway.execute(
+            _plan(ToolCall("a", "firmware_analyze", {"image_id": "not-found"})), _context()
+        )
+        assert missing.is_error and "not found" in missing.content
+        (failed,) = await gateway.execute(_plan(call), _context())
+        assert failed.is_error and "missing architecture metadata" in failed.content
+        assert not (image.directory / "analysis" / "ghidra-v1.json").exists()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_agent_analysis_interruption_does_not_publish_result(tmp_path: Path, cancel: bool) -> None:
+    started, release, finished = Event(), Event(), Event()
+
+    class SlowProvider(AnalysisRequester):
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            started.set()
+            release.wait()
+            finished.set()
+            return super().analyze(image)
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=SlowProvider(),
+        )
+        try:
+            operation = asyncio.create_task(
+                gateway.execute(
+                    _plan(
+                        ToolCall(
+                            "a",
+                            "firmware_analyze",
+                            {"image_id": image.image_id, "timeout": 10 if cancel else 0.1},
+                        )
+                    ),
+                    _context(),
+                )
+            )
+            assert await asyncio.to_thread(started.wait, 2)
+            if cancel:
+                operation.cancel()
+                with pytest.raises(GatewayCancelledError) as error:
+                    await operation
+                assert error.value.pending_call_id == "a"
+                assert "in-flight operation" in str(error.value)
+            else:
+                (result,) = await operation
+                assert result.is_error and "may still be running" in result.content
+        finally:
+            release.set()
+        assert await asyncio.to_thread(finished.wait, 2)
+        assert not (image.directory / "analysis" / "ghidra-v1.json").exists()
 
     asyncio.run(exercise())
 
