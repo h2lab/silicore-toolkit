@@ -149,8 +149,12 @@ acquisition; they return metadata rather than firmware bytes. `firmware_list`
 lists local images. When an analysis provider is enabled, `firmware_analyze`,
 `firmware_functions` and `firmware_decompile` let the agent inspect them.
 `firmware_hardware_evidence` exposes static references and SVD-correlated
-peripheral candidates. Analysis and disclosure of firmware evidence require
-approval. Correlation is not proof of execution or of SVD/device compatibility.
+peripheral candidates. For a BIN image or dump, `firmware_resolve_indirect`
+adds a bounded scan; inspect its `indirect_matches`, `indirect_references`
+and `indirect_failures` evidence views and their coverage/limit information.
+Analysis and disclosure of firmware evidence require approval. Reconstructed
+addresses assume snapshot values and call arguments; correlation is not proof
+of execution or of SVD/device compatibility.
 
 ## Tool selection
 

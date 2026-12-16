@@ -667,9 +667,12 @@ _FIRMWARE_TOOLS = (
     _Tool(
         "firmware_hardware_evidence",
         "Inspect static memory references or correlate them with the SVD loaded in the "
-        "current GDB session. Views: peripherals, matches, unmatched, references. "
-        "References work without an SVD; other views require one. Results are static "
-        "evidence, not proof of runtime access. Requires approval to disclose evidence. "
+        "current GDB session. Views: peripherals, matches, unmatched, references, "
+        "indirect_matches, indirect_references, indirect_failures. Run "
+        "firmware_resolve_indirect first for indirect views. References and failures "
+        "work without an SVD; matching views require one. Results are static "
+        "evidence, not proof of runtime access. Indirect evidence can include snapshot "
+        "values and inferred call arguments. Requires approval to disclose evidence. "
         "For later pages pass both next_offset and the returned snapshot token.",
         "local.firmware.hardware_evidence",
         parameters=(
@@ -681,7 +684,15 @@ _FIRMWARE_TOOLS = (
                 "Evidence view.",
                 False,
                 default="peripherals",
-                choices=("peripherals", "matches", "unmatched", "references"),
+                choices=(
+                    "peripherals",
+                    "matches",
+                    "unmatched",
+                    "references",
+                    "indirect_matches",
+                    "indirect_references",
+                    "indirect_failures",
+                ),
             ),
             _Parameter("offset", "integer", "First record index.", False, 0, 1000000, default=0),
             _Parameter("limit", "integer", "Maximum records per page.", False, 1, 50, default=25),
@@ -727,6 +738,18 @@ _FIRMWARE_ANALYSIS_TOOLS = (
         "For raw dumps, architecture is inferred from recorded session metadata when possible. "
         "A timed-out or cancelled analysis may continue modifying the native project.",
         "local.firmware.analyze",
+        (ActionEffect.PERSISTENT_CHANGE,),
+        (_Parameter("image_id", "string", "Local firmware image ID.", max_length=36),),
+        timeout=_ANALYSIS_TIMEOUT,
+    ),
+    _Tool(
+        "firmware_resolve_indirect",
+        "Reconstruct indirect static memory accesses from a previously analyzed binary "
+        "image or dump. Requires approval and saves a separate bounded result. "
+        "Use firmware_hardware_evidence indirect views to inspect and correlate candidates. "
+        "Snapshot memory and call contexts are assumptions, not proof of runtime execution. "
+        "A timed-out or cancelled operation may continue running.",
+        "local.firmware.resolve_indirect",
         (ActionEffect.PERSISTENT_CHANGE,),
         (_Parameter("image_id", "string", "Local firmware image ID.", max_length=36),),
         timeout=_ANALYSIS_TIMEOUT,

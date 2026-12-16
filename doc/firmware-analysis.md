@@ -174,7 +174,7 @@ Field candidates describe the matched register; they do not claim that a
 specific field was read or written. References are static provider evidence,
 not proof that an access executes on a live target. Indirect addresses are
 correlated when the provider supplies their resolved target; the engine does
-not yet perform architecture-specific data-flow reconstruction.
+not perform architecture-specific data-flow reconstruction.
 
 ## Dashboard acquisition and import
 
@@ -316,6 +316,35 @@ it may continue modifying the native Ghidra project. A timeout before analysis
 completes does not publish the JSON result. Check the workspace before retrying;
 cancellation during result persistence can still complete that write.
 
+With Ghidra enabled, `firmware_resolve_indirect` performs a separate, approved
+P-code scan of an already analyzed BIN image or target dump. It persists
+`analysis/ghidra-indirect-v1.json` without changing the existing v1 result
+contract. The sidecar is bound to the firmware digest and the exact saved
+analysis result; if either changes, rerun the analysis and scan. Other
+providers may implement the same optional operation. ELF inputs are not yet
+supported by this scan.
+
+The scanner resolves a limited set of P-code constant operations, snapshot
+loads and direct-call arguments and return values. It examines local accesses
+and one caller-to-callee context; unresolved parameters, ambiguous merges,
+indirect calls and unsupported operations are not guessed. Reads used in
+reconstruction come only from verified image segments, never the live target.
+The Ghidra project must not contain initialized memory blocks outside those
+segments; its segment bytes and initialized blocks are checked again after
+the scan. Each candidate records the access instruction, operation, caller,
+known argument slots, snapshot reads and resolved return calls. Snapshot
+values can differ from runtime memory, and Ghidra's analysis metadata and
+control-flow recovery are not independently proven.
+
+The scan is bounded to 4,096 function lookups, 50,000 P-code operations per
+function, 2 million operation/evaluation steps, 32 expression levels, 10,000 candidates and
+10 minutes, with a 15-second per-function decompiler timeout. The result
+reports scanned functions, unresolved expressions, discarded out-of-body
+operations, decompilation failures and any truncation reason. A time-out or
+cancellation cannot stop an already running worker. These bounds and failures
+mean that an absent peripheral is not evidence that the firmware does not
+use it.
+
 The agent's `firmware_hardware_evidence` tool can inspect a saved provider
 result even when Ghidra is disabled. The `peripherals`, `matches` and
 `unmatched` views correlate it with the SVD currently loaded in the GDB
@@ -335,6 +364,15 @@ SVD must be checked against the analyzed device. The result includes the
 verified input digest and a digest of the saved analysis result. An image
 change that alters the analysis input invalidates saved evidence, including
 subsequent pages.
+
+After an indirect scan, use `indirect_matches` to correlate reconstructed
+candidates with the loaded SVD. `indirect_references` and
+`indirect_failures` do not require an SVD. These views use the same approval,
+pagination and snapshot-token rules as other evidence; changing the sidecar,
+base analysis or SVD invalidates the relevant token. Mapping confidence
+describes the address-to-register mapping, not confidence that an access
+occurs at runtime. A single instruction may produce multiple records for
+different call contexts or overlapping SVD register declarations.
 
 The dashboard's capture selector and **Send dump to agent** button are separate
 from this firmware workspace: they handle small, temporary `capture-thumb`

@@ -15,3 +15,4 @@ dist
 *.svd
 *.json
 !src/silicore_dashboard/schemas/firmware-analysis-v1.schema.json
+!src/silicore_dashboard/schemas/firmware-indirect-v1.schema.json

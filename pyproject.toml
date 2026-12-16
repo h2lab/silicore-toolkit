@@ -91,6 +91,7 @@ dev = [
 silicore_dashboard = [
     "schemas/audit-report-v1.schema.json",
     "schemas/firmware-analysis-v1.schema.json",
+    "schemas/firmware-indirect-v1.schema.json",
 ]
 
 [tool.setuptools.data-files]

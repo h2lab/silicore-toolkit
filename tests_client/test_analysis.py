@@ -680,6 +680,56 @@ def test_ghidra_rejects_changed_firmware_before_project_interaction(
     pyghidra_api.open_project.assert_not_called()
 
 
+def test_ghidra_indirect_analysis_rejects_extra_initialized_memory(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    program = Mock()
+    _set_program_context(pyghidra_api, program)
+    block = Mock()
+    block.isInitialized.return_value = True
+    block.getStart.return_value.getAddressSpace.return_value = (
+        program.getAddressFactory.return_value.getDefaultAddressSpace.return_value
+    )
+    block.getStart.return_value.getOffset.return_value = 0x09000000
+    block.getSize.return_value = 4
+    program.getMemory.return_value.getBlocks.return_value = [block]
+    with pytest.raises(AnalysisError, match="outside the verified firmware segments"):
+        provider.resolve_indirect(image)
+
+
+def test_ghidra_indirect_analysis_rechecks_project_bytes_after_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pyghidra_api: SimpleNamespace
+) -> None:
+    image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    program = Mock()
+    _set_program_context(pyghidra_api, program)
+    program.getMemory.return_value.getBlocks.return_value = []
+    program.getLanguage.return_value.isBigEndian.return_value = False
+    decompiler = Mock()
+    decompiler.openProgram.return_value = True
+    pyghidra_api.modules["ghidra.app.decompiler"] = SimpleNamespace(
+        DecompInterface=lambda: decompiler
+    )
+    pyghidra_api.modules["ghidra.program.model.pcode"] = SimpleNamespace()
+    pyghidra_api.task_monitor = Mock()
+
+    def scan() -> JsonObject:
+        def read_modified(address: object, data: bytearray) -> int:
+            data[:] = b"\x00\xbf\x01\xbf"
+            return len(data)
+
+        program.getMemory.return_value.getBytes.side_effect = read_modified
+        return {}
+
+    monkeypatch.setattr(ghidra_module, "GhidraDataflow", lambda *_: SimpleNamespace(scan=scan))
+    with pytest.raises(AnalysisError, match="project bytes differ"):
+        provider.resolve_indirect(image)
+    decompiler.dispose.assert_called_once()
+
+
 def test_ghidra_rejects_modified_extra_segment(
     tmp_path: Path, pyghidra_api: SimpleNamespace
 ) -> None:
@@ -928,6 +978,49 @@ def test_real_ghidra_imports_and_reopens_raw_image(tmp_path: Path) -> None:
         provider.list_functions(image)
     with pytest.raises(AnalysisError, match="project bytes differ"):
         provider.analyze(image)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("SILICORE_TEST_GHIDRA_HOME"),
+    reason="requires an explicitly configured real Ghidra installation",
+)
+def test_real_ghidra_resolves_snapshot_indirect_access(tmp_path: Path) -> None:
+    base = 0x08001000
+    data = bytearray(0x64)
+    data[:8] = struct.pack("<II", 0x20001000, base + 0x41)
+    data[0x40:0x4C] = bytes.fromhex("0248006801210160704700bf")
+    data[0x4C:0x50] = struct.pack("<I", base + 0x60)
+    data[0x60:0x64] = struct.pack("<I", 0x40000000)
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(data)
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = workspace.import_image(source, base)
+    image.manifest["origin"] = {"kind": "target-dump"}
+    image.manifest["regions"][0]["kind"] = "flash"
+    image.manifest["target"] = {
+        "architecture": "armv8-m.main",
+        "gdb_byte_order": {"value": "little"},
+    }
+    image.manifest_path.write_text(json.dumps(image.manifest), encoding="utf-8")
+    image = workspace.list_images()[0]
+    provider = GhidraProvider(Path(os.environ["SILICORE_TEST_GHIDRA_HOME"]))
+    result = provider.analyze(image)
+    save_analysis_result(image, provider.provider_id, result)
+
+    scan = provider.resolve_indirect(image)
+
+    assert scan["truncation_reason"] is None
+    matches = [
+        item
+        for item in scan["references"]
+        if item["address"] == 0x40000000 and item["operation"] == "write"
+    ]
+    assert len(matches) == 1
+    assert matches[0]["instruction_address"] == base + 0x46
+    assert {read["address"] for read in matches[0]["snapshot_reads"]} == {
+        base + 0x4C,
+        base + 0x60,
+    }
 
 
 @pytest.mark.skipif(

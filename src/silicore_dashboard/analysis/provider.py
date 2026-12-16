@@ -64,6 +64,15 @@ class AnalysisInteractionProvider(Protocol):
         ...
 
 
+@runtime_checkable
+class AnalysisIndirectProvider(Protocol):
+    """Optional bounded reconstruction of indirect firmware references."""
+
+    def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
+        """Return static reconstructed references and explicit scan limitations."""
+        ...
+
+
 def verify_analysis_input(
     image: FirmwareImage, analysis: FirmwareAnalysis, provider_id: str | None = None
 ) -> None:

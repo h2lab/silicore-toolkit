@@ -16,7 +16,7 @@ import stat
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import RLock, current_thread, main_thread
-from typing import Any, Generator
+from typing import Any, BinaryIO, Generator, Literal, Sequence
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -27,6 +27,7 @@ from ..firmware import (
     firmware_segments_digest,
 )
 from ..llm.contracts import JsonObject, JsonValue
+from .ghidra_dataflow import GhidraDataflow, SnapshotReader
 from .provider import AnalysisError, AnalysisInteractionProvider
 
 _MINIMUM_GHIDRA_VERSION = (12, 0)
@@ -749,6 +750,108 @@ class GhidraProvider(AnalysisInteractionProvider):
             finally:
                 if decompiler is not None:
                     decompiler.dispose()
+
+    def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
+        """Reconstruct bounded static references using only verified binary segments.
+
+        Parameters
+        ----------
+        image : FirmwareImage
+            Previously analyzed BIN image or target dump.
+
+        Returns
+        -------
+        JsonObject
+            Reconstructed addresses, provenance, coverage and truncation status.
+
+        Raises
+        ------
+        AnalysisError
+            If the snapshot, project or decompiler cannot be used safely.
+        """
+        artifacts = self._load_artifacts(image)
+        if any(artifact.format != "bin" for artifact in artifacts.values()):
+            raise AnalysisError("indirect analysis currently requires a binary image or dump")
+        segments = self._load_segments(image, artifacts)
+        if not segments:
+            raise AnalysisError("firmware image contains no readable binary segments")
+        digest = self._segments_digest(segments)
+        with TemporaryDirectory(prefix="silicore-dataflow-") as directory, ExitStack() as stack:
+            sources = []
+            staged_paths: list[Path] = []
+            for index, segment in enumerate(segments):
+                path = Path(directory) / f"segment-{index:04d}.bin"
+                self._copy_verified_range(
+                    segment.artifact.path,
+                    path,
+                    segment.file_offset,
+                    segment.size,
+                    segment.digest,
+                )
+                staged_paths.append(path)
+                source = stack.enter_context(path.open("rb"))
+
+                def read(offset: int, size: int, source: BinaryIO = source) -> bytes:
+                    source.seek(offset)
+                    return bytes(source.read(size))
+
+                sources.append((segment.start, segment.size, read))
+            with self._lock:
+                self._start_runtime()
+                decompiler: Any | None = None
+                try:
+                    with self._program_context(image) as program:
+                        self._validate_dataflow_blocks(program, segments)
+                        decompiler_class = getattr(
+                            importlib.import_module("ghidra.app.decompiler"), "DecompInterface"
+                        )
+                        decompiler = decompiler_class()
+                        if not decompiler.openProgram(program):
+                            raise AnalysisError("Ghidra's decompiler could not open the firmware")
+                        pcode = importlib.import_module("ghidra.program.model.pcode")
+                        byteorder: Literal["little", "big"] = (
+                            "big" if program.getLanguage().isBigEndian() else "little"
+                        )
+                        snapshot = SnapshotReader(sources, byteorder)
+                        scanner = GhidraDataflow(
+                            program, decompiler, pcode, self._pyghidra.task_monitor, snapshot
+                        )
+                        result = scanner.scan()
+                        self._validate_dataflow_blocks(program, segments)
+                        for segment, path in zip(segments, staged_paths):
+                            self._validate_loaded_segment(program, segment.start, segment.size)
+                            self._validate_loaded_bytes(
+                                program,
+                                path,
+                                segment.start,
+                                segment.size,
+                                expected_digest=segment.digest,
+                            )
+                    current, _ = firmware_input_identity(image)
+                    if current != digest:
+                        raise AnalysisError("firmware image changed during indirect analysis")
+                    return result
+                except AnalysisError:
+                    raise
+                except self._external_errors as error:
+                    raise AnalysisError(f"Ghidra indirect analysis failed: {error}") from error
+                finally:
+                    if decompiler is not None:
+                        decompiler.dispose()
+
+    @staticmethod
+    def _validate_dataflow_blocks(program: Any, segments: Sequence[_Segment]) -> None:
+        expected = {(segment.start, segment.size) for segment in segments}
+        space = program.getAddressFactory().getDefaultAddressSpace()
+        for block in program.getMemory().getBlocks():
+            if block.isInitialized() and (
+                block.getStart().getAddressSpace() != space
+                or (GhidraProvider._address(block.getStart()), int(block.getSize())) not in expected
+            ):
+                raise AnalysisError(
+                    "Ghidra project contains initialized memory outside "
+                    "the verified firmware segments"
+                )
 
     @contextmanager
     def _program_context(self, image: FirmwareImage) -> Generator[Any, None, None]:

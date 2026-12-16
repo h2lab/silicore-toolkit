@@ -18,6 +18,7 @@ from websockets.exceptions import ConnectionClosed
 
 from silicore_dashboard.analysis import (
     AnalysisError,
+    AnalysisIndirectProvider,
     AnalysisInteractionProvider,
     AnalysisProvider,
     save_analysis_result,
@@ -52,7 +53,13 @@ from .contracts import (
     ToolResult,
 )
 from .disassembly import DisassemblyError, disassemble_thumb
-from .firmware_evidence import firmware_evidence_page, load_firmware_analysis
+from silicore_dashboard.analysis.indirect import load_indirect_result, save_indirect_result
+
+from .firmware_evidence import (
+    firmware_evidence_page,
+    firmware_indirect_page,
+    load_firmware_analysis,
+)
 from .knowledge import KnowledgeClient, KnowledgeError
 from .memory import MemoryResultError, memory_bytes
 from .project.elf import ElfError, ElfInspector
@@ -844,6 +851,7 @@ class ToolGateway:
                         "firmware_dump_candidates",
                         "firmware_dump_region",
                         "firmware_analyze",
+                        "firmware_resolve_indirect",
                         "firmware_functions",
                         "firmware_decompile",
                     ):
@@ -857,7 +865,11 @@ class ToolGateway:
                             detail = (
                                 "; the native analysis may still be running and modifying its project"
                                 if call.name == "firmware_analyze"
-                                else ""
+                                else (
+                                    "; the data-flow scan may still be running"
+                                    if call.name == "firmware_resolve_indirect"
+                                    else ""
+                                )
                             )
                             results.append(
                                 _failure(call.call_id, f"firmware operation timed out{detail}")
@@ -1357,7 +1369,12 @@ class ToolGateway:
                 ],
                 "next_offset": next_offset if next_offset < len(images) else None,
             }
-        if call.name in ("firmware_analyze", "firmware_functions", "firmware_decompile"):
+        if call.name in (
+            "firmware_analyze",
+            "firmware_resolve_indirect",
+            "firmware_functions",
+            "firmware_decompile",
+        ):
             return await self._firmware_analysis(call, workspace)
         if call.name == "firmware_dump_candidates":
             self._firmware_candidates = None
@@ -1440,7 +1457,7 @@ class ToolGateway:
             raise ValueError(f"firmware image not found: {image_id}")
         analysis, digest = await asyncio.to_thread(load_firmware_analysis, image, provider)
         svd: object = None
-        if view != "references":
+        if view not in ("references", "indirect_references", "indirect_failures"):
             svd = await self._client.request(
                 "svd.correlation_snapshot", {"timeout": call.timeout}, timeout=call.timeout + 5
             )
@@ -1448,6 +1465,22 @@ class ToolGateway:
                 raise ValueError(
                     "target context changed during SVD capture; request evidence again"
                 )
+        if view.startswith("indirect_"):
+            indirect, indirect_digest = await asyncio.to_thread(
+                load_indirect_result, image, analysis, digest
+            )
+            return await asyncio.to_thread(
+                firmware_indirect_page,
+                analysis,
+                digest,
+                indirect,
+                indirect_digest,
+                view,
+                offset,
+                limit,
+                snapshot,
+                svd,
+            )
         return await asyncio.to_thread(
             firmware_evidence_page, analysis, digest, view, offset, limit, snapshot, svd
         )
@@ -1481,6 +1514,37 @@ class ToolGateway:
                 "functions": len(functions),
                 "language_id": language if isinstance(language, str) else None,
                 "result_file": f"{provider.provider_id}-v1.json",
+            }
+        if call.name == "firmware_resolve_indirect":
+            if not isinstance(provider, AnalysisIndirectProvider):
+                raise AnalysisError(
+                    f"analysis provider {provider.provider_id!r} does not support "
+                    "indirect reference reconstruction"
+                )
+            analysis, digest = await asyncio.to_thread(
+                load_firmware_analysis, image, provider.provider_id
+            )
+            scan = await asyncio.wait_for(
+                asyncio.to_thread(provider.resolve_indirect, image), timeout=call.timeout
+            )
+            await asyncio.to_thread(save_indirect_result, image, analysis, digest, scan)
+            references, failures = scan["references"], scan["failures"]
+            if not isinstance(references, list) or not isinstance(failures, list):
+                raise AnalysisError("indirect analysis returned an invalid scan summary")
+            return {
+                "image_id": image.image_id,
+                "provider": provider.provider_id,
+                "references": len(references),
+                "functions_total": scan["functions_total"],
+                "functions_scanned": scan["functions_scanned"],
+                "unresolved_expressions": scan["unresolved_expressions"],
+                "failure_count": len(failures),
+                "truncation_reason": scan["truncation_reason"],
+                "result_file": f"{provider.provider_id}-indirect-v1.json",
+                "note": (
+                    "Static candidates assume snapshot contents and do not prove execution. "
+                    "Use indirect evidence views for provenance and scan failures."
+                ),
             }
         if not isinstance(provider, AnalysisInteractionProvider):
             raise AnalysisError(

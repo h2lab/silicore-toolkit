@@ -718,6 +718,199 @@ def _svd_snapshot() -> dict[str, Any]:
     }
 
 
+def test_agent_resolves_and_pages_indirect_svd_evidence_with_approval(tmp_path: Path) -> None:
+    class EvidenceRequester(RecordingRequester):
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "svd.correlation_snapshot":
+                return _svd_snapshot()
+            return await super().request(method, params, timeout)
+
+    class IndirectProvider:
+        provider_id = "fixture"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            result = _static_analysis(image.image_id, firmware_input_digest(image))
+            result["functions"][0]["instructions"] = [
+                {"address": 0x8000000, "bytes": "00bf", "mnemonic": "nop", "operands": []},
+                {"address": 0x8000002, "bytes": "00bf", "mnemonic": "nop", "operands": []},
+            ]
+            return result
+
+        def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
+            records: list[Any] = []
+            for address in (0x8000000, 0x8000002):
+                records.append(
+                    {
+                        "function_address": 0x8000000,
+                        "function": "setup",
+                        "instruction_address": address,
+                        "address": 0x40000000,
+                        "operation": "read",
+                        "caller_address": None,
+                        "callsite_address": None,
+                        "arguments": [],
+                        "snapshot_reads": [{"address": 0x8000000, "size": 4, "value": 0x40000000}],
+                        "return_calls": [],
+                    }
+                )
+            return {
+                "references": records,
+                "functions_total": 1,
+                "functions_scanned": 1,
+                "calls_examined": 0,
+                "unresolved_expressions": 3,
+                "outside_body_operations": 0,
+                "failures": [],
+                "truncation_reason": None,
+            }
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        approvals: list[ApprovalRequest] = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            approvals.append(request)
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            EvidenceRequester(),
+            ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=IndirectProvider(),
+        )
+        args = {"image_id": image.image_id}
+        (analyzed,) = await gateway.execute(
+            _plan(ToolCall("analyze", "firmware_analyze", args)), _context()
+        )
+        assert not analyzed.is_error
+        (resolved,) = await gateway.execute(
+            _plan(ToolCall("resolve", "firmware_resolve_indirect", args)), _context()
+        )
+        assert json.loads(resolved.content)["result"]["references"] == 2
+        base = {**args, "provider": "fixture", "view": "indirect_matches", "limit": 1}
+        (first_result,) = await gateway.execute(
+            _plan(ToolCall("first", "firmware_hardware_evidence", base)), _context()
+        )
+        first = json.loads(first_result.content)["result"]
+        assert first["items"][0]["peripheral"] == "UART"
+        assert first["items"][0]["snapshot_reads"][0]["value"] == 0x40000000
+        assert first["items"][0]["mapping_confidence"] == "high"
+        assert first["unresolved_expressions"] == 3 and first["next_offset"] == 1
+        (second_result,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "second",
+                    "firmware_hardware_evidence",
+                    {**base, "offset": 1, "snapshot": first["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert (
+            json.loads(second_result.content)["result"]["items"][0]["instruction_address"]
+            == 0x8000002
+        )
+        sidecar = image.directory / "analysis" / "fixture-indirect-v1.json"
+        changed = json.loads(sidecar.read_text())
+        changed["truncation_reason"] = "test limit"
+        sidecar.write_text(json.dumps(changed))
+        (changed_page,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "changed",
+                    "firmware_hardware_evidence",
+                    {**base, "offset": 1, "snapshot": first["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert changed_page.is_error and "changed" in changed_page.content
+        assert len(approvals) == 5
+        path = image.directory / "analysis" / "fixture-v1.json"
+        path.write_text(path.read_text() + " ")
+        (stale,) = await gateway.execute(
+            _plan(ToolCall("stale", "firmware_hardware_evidence", base)), _context()
+        )
+        assert stale.is_error and "stale" in stale.content
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("failure", ["malformed", "changed-image"])
+def test_agent_does_not_publish_invalid_indirect_analysis(failure: str, tmp_path: Path) -> None:
+    class InvalidProvider:
+        provider_id = "fixture"
+
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            return _static_analysis(image.image_id, firmware_input_digest(image))
+
+        def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
+            if failure == "changed-image":
+                artifact = image.directory / image.manifest["artifacts"][0]["path"]
+                artifact.write_bytes(b"FAIL")
+            return {
+                "references": [],
+                "functions_total": 1,
+                "functions_scanned": 1,
+                "calls_examined": 0,
+                "unresolved_expressions": 0,
+                "outside_body_operations": 0,
+                "failures": [],
+                "truncation_reason": None,
+                **({"unexpected": True} if failure == "malformed" else {}),
+            }
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=InvalidProvider(),
+        )
+        args = {"image_id": image.image_id}
+        (analyzed,) = await gateway.execute(
+            _plan(ToolCall("analyze", "firmware_analyze", args)), _context()
+        )
+        assert not analyzed.is_error
+        (result,) = await gateway.execute(
+            _plan(ToolCall("resolve", "firmware_resolve_indirect", args)), _context()
+        )
+        assert result.is_error
+        expected = "invalid indirect analysis" if failure == "malformed" else "digest"
+        assert expected in result.content
+        assert not (image.directory / "analysis" / "fixture-indirect-v1.json").exists()
+
+    asyncio.run(exercise())
+
+
+def test_indirect_evidence_respects_svd_prohibition() -> None:
+    policy = ProtectionPolicy(denied_tools=("svd_peripherals",), firmware_enabled=True)
+    args = {"image_id": "id", "provider": "fixture"}
+    matches = _plan(
+        ToolCall("m", "firmware_hardware_evidence", {**args, "view": "indirect_matches"})
+    )
+    references = _plan(
+        ToolCall("r", "firmware_hardware_evidence", {**args, "view": "indirect_references"})
+    )
+    assert policy.evaluate(matches, _context()).outcome is PolicyOutcome.DENY
+    assert policy.evaluate(references, _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+
+
 def test_agent_hardware_evidence_correlates_svd_and_paginates_without_svd(
     tmp_path: Path,
 ) -> None:

@@ -61,6 +61,20 @@ than guessing a device family. Treat mappings and field candidates as
 hypotheses about static references, not proof of runtime usage; verify that the
 SVD describes the analyzed device.
 
+For BIN images and dumps, use `firmware_resolve_indirect` after
+`firmware_analyze`, then request `firmware_hardware_evidence` with
+`indirect_matches` to include reconstructed accesses in the investigation.
+Use `indirect_references` without an SVD and `indirect_failures` to inspect
+decompilation failures. Paginate every view using its own snapshot token.
+Record the scan coverage, unresolved-expression count and truncation reason:
+unsupported operations, unknown arguments and indirect calls are not guessed.
+The reported caller, argument values, snapshot reads and return calls explain
+the reconstruction, but do not prove reachability, runtime values or
+execution. Mapping confidence applies only to the SVD address match. An absent
+peripheral must not be interpreted as proof of non-use. Multiple records may
+describe the same instruction under different call contexts or overlapping
+register declarations.
+
 ## A. Unknown raw firmware image
 
 1. Identify format, size and hash.
