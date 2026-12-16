@@ -62,6 +62,59 @@ For example, `rtos showsched 8` arms a trace and `gdb continue` resumes the
 target; when tracing completes, the Rich chart arrives asynchronously as a
 `log.event` notification and is shown in the dashboard's command-output pane.
 
+### Firmware acquisition
+
+These read-only methods support the dashboard's explicit Flash acquisition
+workflow. They require a connected, stopped GDB target. The server does not
+accept arbitrary target addresses: `firmware.dump.read` names a region index
+and offset from a fresh `firmware.dump.candidates` result.
+
+#### `firmware.dump.candidates`
+
+Parameters: optional `timeout` (at most 300 seconds). The GDB-side toolkit
+returns only `flash` ranges declared by the GDB server. Each range is eligible
+only if its first and last byte are readable and it does not overlap another
+declared range or a loaded SVD register envelope. Endpoint samples are not
+proof that the full region is present or readable.
+
+```json
+{"jsonrpc":"2.0","id":40,"method":"firmware.dump.candidates","params":{}}
+{"jsonrpc":"2.0","id":40,"result":{
+  "schema_version":1,
+  "context_token":"<64 lowercase hex characters>",
+  "target":{"architecture":"armv7-m","fingerprint":null},
+  "regions":[{
+    "index":0,"start":134217728,"end":135266304,"kind":"flash",
+    "source":"gdb-server","name":"FLASH","qualified":true,
+    "qualification":"server-declared Flash with readable first and last byte samples"
+  }]
+}}
+```
+
+The context token binds the result to the selected inferior, thread, endpoint,
+architecture and declared regions. A new candidate request invalidates the
+previous token.
+
+#### `firmware.dump.read`
+
+Parameters: `context_token`, `region_index`, `offset`, `size`, and optional
+`timeout`. `offset` is relative to the selected region; `size` is between 1
+byte and 1 MiB. Requests outside the qualified range, stale tokens, or a
+changed target context are errors. Read failures within an otherwise valid
+request return `status: "unreadable"` with the requested address, size and
+error; successful reads return exact base64 bytes. The dashboard persists only
+successful blocks and records failed ones in the versioned image manifest.
+
+```json
+{"jsonrpc":"2.0","id":41,"method":"firmware.dump.read","params":{
+  "context_token":"<candidate token>","region_index":0,"offset":0,"size":1048576
+}}
+```
+
+This API does not write target memory, scan address space, read peripheral
+registers or replace unreadable data with placeholders. The dashboard dumps
+one explicitly selected region at a time and enforces a 512 MiB region limit.
+
 ### `mi.execute`
 
 Runs a raw MI command, which must start with `-`.

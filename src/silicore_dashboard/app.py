@@ -21,9 +21,14 @@ from textual.widgets import Button, Footer, Header, Input, RichLog, Select, Stat
 
 from .audit import AuditContextManager
 from .audit_report import make_report, write_report
+from .firmware import (
+    FirmwareWorkspace,
+    decode_dump_candidates,
+    default_firmware_workspace,
+)
 from .llm.approval import ApprovalRequest, ApprovalResponse
 from .llm.approval_screen import ApprovalScreen
-from .llm.contracts import JsonObject
+from .llm.contracts import JsonObject, JsonValue
 from .llm.controller import AgentController, AgentSettings, OpenedSession
 from .llm.disassembly import MAX_THUMB_BYTES, DisassemblyError, available, disassemble_thumb
 from .llm.memory import memory_bytes
@@ -194,10 +199,19 @@ class SilicoreDashboardApp(App[None]):
 
     BINDINGS = [("ctrl+q", "quit", "Quit"), ("ctrl+t", "toggle_dark", "toggle dark mode")]
 
-    def __init__(self, url: str, agent: AgentSettings | None = None) -> None:
+    def __init__(
+        self,
+        url: str,
+        agent: AgentSettings | None = None,
+        firmware_workspace: Path | None = None,
+    ) -> None:
         super().__init__()
         self.dark = False
         self.client = JsonRpcClient(url)
+        self._firmware_workspace = FirmwareWorkspace(
+            firmware_workspace or default_firmware_workspace()
+        )
+        self._firmware_candidates: dict[int, tuple[str, dict[str, object], dict[str, Any]]] = {}
         self._transcript = AgentTranscript()
         self._audit = AuditContextManager()
         self._agent_settings = agent
@@ -679,6 +693,12 @@ class SilicoreDashboardApp(App[None]):
         words = command.split(maxsplit=2)
         is_audit = bool(words) and words[0].lower() == "audit"
         local = is_audit and len(words) > 1 and words[1] in _AUDIT_LOCAL
+        local_firmware = (
+            len(words) > 1
+            and words[0].lower() == "firmware"
+            and words[1].lower() in {"help", "import", "list"}
+        )
+        local = local or local_firmware
         if not self._connected and not local:
             self._append_output("Not connected to pyGdbServer", error=True)
             return
@@ -722,6 +742,10 @@ class SilicoreDashboardApp(App[None]):
                 project = self._audit.project
                 self._finish_manual(operation, "ok", {} if project is None else project.to_json())
                 await self._audit_checkpoint()
+                return
+            firmware = await self._execute_firmware_command(command)
+            if firmware is not None:
+                self._finish_manual(operation, "ok", firmware)
                 return
             workspace = await self._execute_workspace_command(command)
             if workspace is not None:
@@ -898,6 +922,143 @@ class SilicoreDashboardApp(App[None]):
                 "Audit context changed: use /new so the agent receives the loaded project"
             )
         return True
+
+    async def _execute_firmware_command(self, command: str) -> JsonObject | None:
+        """Import, list or explicitly acquire a firmware image."""
+        words = shlex.split(command)
+        if not words or words[0].lower() != "firmware":
+            return None
+        arguments = words[1:]
+        if not arguments or arguments[0].lower() == "help":
+            for line in (
+                "firmware list",
+                "firmware import FILE [--address ADDRESS]",
+                "firmware candidates",
+                "firmware dump REGION_INDEX",
+            ):
+                self._append_output(line)
+            self._append_output(
+                f"Local workspace: {self._firmware_workspace.root} "
+                "(ELF imports need no target; raw BIN imports need --address)"
+            )
+            return {"command": "firmware.help"}
+
+        action = arguments[0].lower()
+        if action == "list":
+            if len(arguments) != 1:
+                raise ValueError("Usage: firmware list")
+            images = await asyncio.to_thread(self._firmware_workspace.list_images)
+            if not images:
+                self._append_output(f"No firmware images in {self._firmware_workspace.root}")
+            summaries: list[JsonValue] = []
+            for image in images:
+                artifacts = image.manifest["artifacts"]
+                summary: JsonObject = {
+                    "image_id": image.image_id,
+                    "created_at": image.manifest["created_at"],
+                    "artifact_count": len(artifacts),
+                    "directory": str(image.directory),
+                }
+                summaries.append(summary)
+                self._append_output(
+                    f"{image.image_id} · {len(artifacts)} artifact(s) · {image.directory}"
+                )
+            return {"images": summaries}
+
+        if action == "import":
+            if len(arguments) not in (2, 4) or (
+                len(arguments) == 4 and arguments[2] != "--address"
+            ):
+                raise ValueError("Usage: firmware import FILE [--address ADDRESS]")
+            address = int(arguments[3], 0) if len(arguments) == 4 else None
+            image = await asyncio.to_thread(
+                self._firmware_workspace.import_image,
+                Path(arguments[1]),
+                address,
+            )
+            artifact = image.manifest["artifacts"][0]
+            self._append_output(
+                f"Imported {artifact['format']} image {image.image_id} "
+                f"({artifact['size']} bytes, SHA-256 {artifact['sha256']})"
+            )
+            self._append_output(f"Manifest: {image.manifest_path}")
+            return {
+                "image_id": image.image_id,
+                "manifest": str(image.manifest_path),
+                "format": artifact["format"],
+                "size": artifact["size"],
+                "sha256": artifact["sha256"],
+            }
+
+        if action == "candidates":
+            if len(arguments) != 1:
+                raise ValueError("Usage: firmware candidates")
+            self._firmware_candidates.clear()
+            response = await self.client.request("firmware.dump.candidates", {}, timeout=60)
+            token, target, regions = decode_dump_candidates(response)
+            for region in regions:
+                index = region["index"]
+                assert isinstance(index, int)
+                if region["qualified"] is True:
+                    self._firmware_candidates[index] = (token, region, target)
+                status = "qualified" if region["qualified"] else "not qualified"
+                self._append_output(
+                    f"Region {index}: {status} {region['start']:#x}:{region['end']:#x} "
+                    f"{region.get('name') or 'Flash'} — {region['qualification']}"
+                )
+            if not regions:
+                self._append_output("No server-declared Flash regions are available.")
+            self._append_output(
+                "Select a qualified region with `firmware dump REGION_INDEX`; "
+                "only that explicit range will be read."
+            )
+            region_summaries: list[JsonValue] = []
+            for region in regions:
+                region_summary: JsonObject = {
+                    "index": region["index"],
+                    "start": region["start"],
+                    "end": region["end"],
+                    "qualified": region["qualified"],
+                }
+                region_summaries.append(region_summary)
+            return {
+                "context_token": token,
+                "regions": region_summaries,
+            }
+
+        if action == "dump":
+            if len(arguments) != 2:
+                raise ValueError("Usage: firmware dump REGION_INDEX")
+            try:
+                index = int(arguments[1], 10)
+            except ValueError as error:
+                raise ValueError("REGION_INDEX must be a decimal integer") from error
+            selected = self._firmware_candidates.get(index)
+            if selected is None:
+                raise ValueError("run `firmware candidates` and select a qualified region")
+            token, candidate, target = selected
+            image = await self._firmware_workspace.dump_region(
+                self.client, token, candidate, target
+            )
+            region = image.manifest["regions"][0]
+            self._append_output(
+                f"Saved {region['status']} Flash image {image.image_id} "
+                f"({len(region['segments'])} readable segment(s), "
+                f"{len(region['unreadable'])} unreadable block(s))"
+            )
+            self._append_output(f"Manifest: {image.manifest_path}")
+            return {
+                "image_id": image.image_id,
+                "manifest": str(image.manifest_path),
+                "status": region["status"],
+                "segments": len(region["segments"]),
+                "unreadable": len(region["unreadable"]),
+            }
+
+        raise ValueError(
+            "Usage: firmware list | import FILE [--address ADDRESS] | "
+            "candidates | dump REGION_INDEX"
+        )
 
     async def _execute_audit_command(self, command: str) -> bool:
         """Gather and display the audit context, optionally saving it as local JSON."""
@@ -1172,6 +1333,11 @@ def _help_text(
         Text("CLIENT COMMANDS", style="bold cyan"),
         Text("  help          Show this command reference."),
         Text("  history       List the last 40 commands; use Up/Down to browse them."),
+        Text("  firmware list  List local images; import and listing do not require a target."),
+        Text("  firmware import FILE [--address ADDRESS]  Import an ELF or address-based BIN."),
+        Text("  firmware candidates  Verify endpoints of server-declared Flash regions."),
+        Text("  firmware dump INDEX  Read only the explicitly selected qualified Flash region."),
+        Text("    Unreadable blocks are recorded in the manifest and omitted, never zero-filled."),
         Text("  upload FILE   Copy a local file into the server workspace."),
         Text("    Uploads replace existing files, accept quoted paths, and are limited to 5 MiB."),
         Text(
@@ -1222,6 +1388,10 @@ def _help_text(
         Text("  quit          Exit the dashboard; keep pyGdbServer, GDB, and the OCD running."),
         Text("  quit --all    Shut down pyGdbServer, GDB, and the OCD, then exit the dashboard."),
         Text("  Ctrl+Q        Same as quit."),
+        Text(
+            "  Local firmware workspace: configure with --firmware-workspace "
+            f"(default: {default_firmware_workspace()})."
+        ),
         Text("PYGDBTOOLKIT COMMANDS", style="bold cyan"),
         *_toolkit_help_text(toolkit_commands),
         Text("GDB AND OCD COMMANDS", style="bold cyan"),

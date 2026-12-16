@@ -56,6 +56,7 @@ llm-usage
 :caption: Internals
 
 architecture
+firmware-analysis
 session
 ocd
 providers-svd
