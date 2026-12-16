@@ -848,7 +848,9 @@ def test_agent_hardware_evidence_correlates_svd_and_paginates_without_svd(
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("failure", ["no-svd", "bad-digest", "wrong-image", "outside"])
+@pytest.mark.parametrize(
+    "failure", ["no-svd", "bad-digest", "wrong-image", "wrong-base", "outside"]
+)
 def test_agent_hardware_evidence_reports_invalid_or_unavailable_data(
     tmp_path: Path, failure: str
 ) -> None:
@@ -862,6 +864,8 @@ def test_agent_hardware_evidence_reports_invalid_or_unavailable_data(
         data = _static_analysis(
             "other" if failure == "wrong-image" else image.image_id, firmware_input_digest(image)
         )
+        if failure == "wrong-base":
+            data["program"]["image_base"] = 0
         result_path = directory / "fixture-v1.json"
         if failure == "outside":
             outside = tmp_path / "outside.json"
@@ -899,6 +903,7 @@ def test_agent_hardware_evidence_reports_invalid_or_unavailable_data(
             "no-svd": "no SVD device is loaded",
             "bad-digest": "digest mismatch",
             "wrong-image": "does not match",
+            "wrong-base": "image base does not match",
             "outside": "inside its image directory",
         }[failure]
         assert result.is_error and expected in result.content

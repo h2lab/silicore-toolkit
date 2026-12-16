@@ -3,7 +3,7 @@
 
 """Ghidra Headless implementation of the dashboard analysis-provider contract."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import importlib
@@ -15,7 +15,7 @@ import re
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import RLock
+from threading import RLock, current_thread, main_thread
 from typing import Any, Generator
 
 from jsonschema import Draft202012Validator, ValidationError
@@ -26,7 +26,7 @@ from .provider import AnalysisError, AnalysisInteractionProvider
 
 _MINIMUM_GHIDRA_VERSION = (12, 0)
 _MINIMUM_PYGHIDRA_VERSION = (3, 2)
-_GHIDRA_VERSION = re.compile(r"^\s*application\.version\s*=\s*(\d+)\.(\d+)")
+_GHIDRA_VERSION = re.compile(r"^\s*application\.version\s*=\s*(\d+)\.(\d+)", re.MULTILINE)
 _LANGUAGE_ID = re.compile(r"[A-Za-z0-9_.-]+:(?:LE|BE):[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+")
 _CORTEX_M_GDB_VARIANTS = {
     "armv6-m": "armv6-m",
@@ -224,6 +224,9 @@ class GhidraProvider(AnalysisInteractionProvider):
             return
         try:
             self._pyghidra.start(install_dir=self.ghidra_home)
+            if current_thread() is not main_thread():
+                # The JVM's initial thread is non-daemon, unlike later JPype attachments.
+                self._jpype.java.lang.Thread.detach()
         except self._external_errors as error:
             raise AnalysisError(f"could not start PyGhidra in headless mode: {error}") from error
 
@@ -251,8 +254,7 @@ class GhidraProvider(AnalysisInteractionProvider):
         api = self._pyghidra
         program_name = "firmware"
         program_path = f"/{program_name}"
-        project = api.open_project(project_path, "silicore", create=True)
-        try:
+        with self._project_context(project_path, create=True) as project:
             new_program = project.getProjectData().getFile(program_path) is None
             if new_program:
                 loader = api.program_loader().project(project).source(str(import_path))
@@ -261,9 +263,9 @@ class GhidraProvider(AnalysisInteractionProvider):
                     if load_address is None:
                         raise AnalysisError("raw binary load address is missing")
                     loader = (
-                        loader.loaders("ghidra.app.util.opinion.BinaryLoader")
+                        loader.loaders("BinaryLoader")
                         .language(language_id)
-                        .addLoaderArg("baseAddr", f"0x{load_address:x}")
+                        .addLoaderArg("-loader-baseAddr", f"0x{load_address:x}")
                     )
                 load_results = loader.load()
                 try:
@@ -280,6 +282,8 @@ class GhidraProvider(AnalysisInteractionProvider):
                             f"requires {language_id}; use the existing language or acquire/import "
                             "another image"
                         )
+                if load_address is not None:
+                    self._validate_loaded_segment(program, load_address, import_path.stat().st_size)
                 if extra_segments:
                     self._add_extra_segments(api, program, extra_segments)
                 program_utilities = importlib.import_module("ghidra.program.util")
@@ -289,9 +293,45 @@ class GhidraProvider(AnalysisInteractionProvider):
                     api.analyze(program, api.task_monitor(_MAX_ANALYSIS_SECONDS))
                 program.save("Silicore firmware analysis", api.task_monitor())
                 project.save()
-                return self._export_program(api, program, image_id, input_digest)
-        finally:
-            project.close()
+                return self._export_program(api, program, image_id, input_digest, load_address)
+
+    @contextmanager
+    def _project_context(
+        self, project_path: Path, create: bool = False
+    ) -> Generator[Any, None, None]:
+        with ExitStack() as stack:
+            if any(part.startswith(".") for part in project_path.parts):
+                temporary = Path(stack.enter_context(TemporaryDirectory(prefix="silicore-ghidra-")))
+                if any(part.startswith(".") for part in temporary.parts):
+                    raise AnalysisError("temporary directory is not a valid Ghidra project path")
+                alias = temporary / "project"
+                try:
+                    alias.symlink_to(project_path, target_is_directory=True)
+                except OSError as error:
+                    raise AnalysisError(
+                        f"cannot create temporary Ghidra project alias: {error}"
+                    ) from error
+                project_path = alias
+            project = self._pyghidra.open_project(str(project_path), "silicore", create=create)
+            try:
+                yield project
+            finally:
+                project.close()
+
+    @staticmethod
+    def _validate_loaded_segment(program: Any, start: int, size: int) -> None:
+        address = program.getAddressFactory().getDefaultAddressSpace().getAddress(f"0x{start:x}")
+        block = program.getMemory().getBlock(address)
+        if (
+            block is None
+            or GhidraProvider._address(block.getStart()) != start
+            or int(block.getSize()) != size
+        ):
+            raise AnalysisError(
+                "Ghidra project does not contain the firmware at its expected "
+                "load address; reimport the image or remove the native project "
+                "after backing it up"
+            )
 
     @staticmethod
     def _add_extra_segments(api: Any, program: Any, segments: tuple[_StagedSegment, ...]) -> None:
@@ -329,7 +369,9 @@ class GhidraProvider(AnalysisInteractionProvider):
                     stream.close()
 
     @staticmethod
-    def _export_program(api: Any, program: Any, image_id: str, input_digest: str) -> JsonObject:
+    def _export_program(
+        api: Any, program: Any, image_id: str, input_digest: str, load_address: int | None
+    ) -> JsonObject:
         language = program.getLanguage()
         result: JsonObject = {
             "schema_version": 1,
@@ -341,7 +383,11 @@ class GhidraProvider(AnalysisInteractionProvider):
                 "language_id": str(language.getLanguageID()),
                 "compiler_spec_id": str(program.getCompilerSpec().getCompilerSpecID()),
                 "endianness": "big" if language.isBigEndian() else "little",
-                "image_base": GhidraProvider._address(program.getImageBase()),
+                "image_base": (
+                    GhidraProvider._address(program.getImageBase())
+                    if load_address is None
+                    else load_address
+                ),
             },
         }
         functions: list[JsonValue] = []
@@ -553,19 +599,19 @@ class GhidraProvider(AnalysisInteractionProvider):
     def _program_context(self, image: FirmwareImage) -> Generator[Any, None, None]:
         input_digest = self._image_digest(image)
         project_path = self._project_path(image, input_digest)
-        project = None
         try:
-            project = self._pyghidra.open_project(project_path, "silicore")
-            with self._pyghidra.program_context(project, "/firmware") as program:
-                yield program
+            with self._project_context(project_path) as project:
+                with self._pyghidra.program_context(project, "/firmware") as program:
+                    artifacts = self._load_artifacts(image)
+                    if not any(artifact.format == "elf" for artifact in artifacts.values()):
+                        segments = self._load_segments(image, artifacts)
+                        self._validate_loaded_segment(program, segments[0].start, segments[0].size)
+                    yield program
         except FileNotFoundError as error:
             raise AnalysisError(
                 f"firmware image {image.image_id} has no Ghidra project; run "
                 f"`firmware analyze {image.image_id}` first"
             ) from error
-        finally:
-            if project is not None:
-                project.close()
 
     def _image_digest(self, image: FirmwareImage) -> str:
         artifacts = self._load_artifacts(image)

@@ -139,11 +139,11 @@ For version 1, every provider must set `input.sha256` as follows:
 
 The dashboard revalidates the current manifest and artifact/segment bytes and
 compares this digest and image ID before publishing a provider result or using
-a saved result for correlation, suggestions or agent hardware evidence.
-Existing Ghidra results use this same digest and remain compatible if their
-image is unchanged. Older or third-party results with a different digest
-convention cannot be verified and must be regenerated with a conforming
-provider. A mismatch prevents publication or evidence disclosure; an
+a saved result for correlation, suggestions or agent hardware evidence. For
+binary inputs, `program.image_base` must also equal the first segment's load
+address. Results with a different digest convention or an incorrect binary
+base are rejected and must be regenerated with a conforming provider. A
+mismatch prevents publication or evidence disclosure; an
 in-progress analysis may nevertheless already have changed its native
 provider project. These checks are not signatures and cannot prove that a
 provider actually analyzed the declared input or that the image matches a
@@ -259,6 +259,25 @@ connected target. Its versioned Silicore result is written to
 under `analysis/ghidra/` so subsequent reverse-engineering commands can reuse
 the analysis. Fragmented dumps are loaded as separate memory blocks, preserving
 unreadable gaps rather than filling them. Analysis has a 15-minute timeout.
+Ghidra rejects project paths containing hidden directory components. For such
+workspaces the dashboard uses a temporary local symlink to open the project,
+which remains stored in the workspace; the temporary directory must itself
+have a Ghidra-compatible path and the host must permit directory symlinks.
+Existing projects whose first binary segment was loaded at the wrong address
+are rejected: back up and remove that native project before reanalyzing, or
+import the firmware as a new image. A previously exported result with an
+incorrect binary base is also rejected.
+
+An optional local integration check exercises the real Ghidra loader, project
+reopening and worker-thread shutdown without a target, source code or ELF.
+Install the `ghidra` extra in the test environment and set a compatible JDK,
+then run:
+
+```console
+SILICORE_TEST_GHIDRA_HOME=/path/to/ghidra \
+JAVA_HOME_OVERRIDE=/path/to/jdk \
+python -m pytest -q tests_client/test_analysis.py -k real_ghidra
+```
 
 Use `firmware functions IMAGE_ID [FILTER]` to browse analyzed functions from
 the dashboard; results are capped at 100 and can be narrowed by a case-

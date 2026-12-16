@@ -354,8 +354,50 @@ def firmware_segments_digest(segments: Iterable[tuple[int, int, str]]) -> str:
     return digest.hexdigest()
 
 
+def firmware_input_identity(image: FirmwareImage) -> tuple[str, int | None]:
+    """Revalidate an image and compute its analysis digest and binary load address.
+
+    Parameters
+    ----------
+    image : FirmwareImage
+        Image whose current manifest and artifact bytes are validated.
+
+    Returns
+    -------
+    tuple[str, int or None]
+        ELF artifact SHA-256 and no address, or the canonical binary-segment
+        digest and the first segment's load address.
+
+    Raises
+    ------
+    FirmwareError
+        If the image or its analyzed inputs are invalid or ambiguous.
+    OSError
+        If the image cannot be read.
+    """
+    manifest = _load_manifest(image.manifest_path, image.image_id)
+    artifacts = manifest["artifacts"]
+    elf_artifacts = [artifact for artifact in artifacts if artifact["format"] == "elf"]
+    if elf_artifacts:
+        if len(elf_artifacts) != 1 or len(artifacts) != 1:
+            raise FirmwareError("firmware analysis requires one unambiguous ELF artifact")
+        artifact_digest = elf_artifacts[0]["sha256"]
+        if not isinstance(artifact_digest, str):
+            raise FirmwareError("ELF artifact digest is invalid")
+        return artifact_digest, None
+    binaries = {artifact["path"] for artifact in artifacts if artifact["format"] == "bin"}
+    segments: list[tuple[int, int, str]] = []
+    for region in manifest["regions"]:
+        for segment in region["segments"]:
+            if segment["path"] not in binaries:
+                raise FirmwareError("firmware image contains a non-binary segment")
+            segments.append((segment["start"], segment["size"], segment["sha256"]))
+    digest = firmware_segments_digest(segments)
+    return digest, min(start for start, _, _ in segments)
+
+
 def firmware_input_digest(image: FirmwareImage) -> str:
-    """Revalidate an image and compute the version-1 analysis input digest.
+    """Return the validated version-1 analysis input digest.
 
     Parameters
     ----------
@@ -374,24 +416,8 @@ def firmware_input_digest(image: FirmwareImage) -> str:
     OSError
         If the image cannot be read.
     """
-    manifest = _load_manifest(image.manifest_path, image.image_id)
-    artifacts = manifest["artifacts"]
-    elf_artifacts = [artifact for artifact in artifacts if artifact["format"] == "elf"]
-    if elf_artifacts:
-        if len(elf_artifacts) != 1 or len(artifacts) != 1:
-            raise FirmwareError("firmware analysis requires one unambiguous ELF artifact")
-        artifact_digest = elf_artifacts[0]["sha256"]
-        if not isinstance(artifact_digest, str):
-            raise FirmwareError("ELF artifact digest is invalid")
-        return artifact_digest
-    binaries = {artifact["path"] for artifact in artifacts if artifact["format"] == "bin"}
-    segments: list[tuple[int, int, str]] = []
-    for region in manifest["regions"]:
-        for segment in region["segments"]:
-            if segment["path"] not in binaries:
-                raise FirmwareError("firmware image contains a non-binary segment")
-            segments.append((segment["start"], segment["size"], segment["sha256"]))
-    return firmware_segments_digest(segments)
+    digest, _ = firmware_input_identity(image)
+    return digest
 
 
 def _workspace_directory(root: Path) -> None:

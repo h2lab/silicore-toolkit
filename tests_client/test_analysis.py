@@ -9,8 +9,11 @@ from contextlib import nullcontext
 import hashlib
 import importlib
 import json
+import os
 from pathlib import Path
 import struct
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -124,7 +127,14 @@ def _set_program_context(api: SimpleNamespace, program: Mock) -> Mock:
     project = Mock()
     api.open_project = Mock(return_value=project)
     api.program_context = Mock(side_effect=lambda *_: nullcontext(program))
+    _set_loaded_block(program, 0x08001000, 4)
     return project
+
+
+def _set_loaded_block(program: Mock, start: int, size: int) -> None:
+    block = program.getMemory.return_value.getBlock.return_value
+    block.getStart.return_value.getOffset.return_value = start
+    block.getSize.return_value = size
 
 
 def _raw_image(workspace: FirmwareWorkspace, tmp_path: Path) -> FirmwareImage:
@@ -320,7 +330,9 @@ def test_ghidra_provider_stages_noncontiguous_segments_without_filling_gaps(
         firmware_input_digest(image)
 
 
-@pytest.mark.parametrize("failure", ["wrong-image", "wrong-provider", "wrong-digest", "incomplete"])
+@pytest.mark.parametrize(
+    "failure", ["wrong-image", "wrong-provider", "wrong-digest", "wrong-base", "incomplete"]
+)
 def test_provider_result_must_match_image_before_publication(tmp_path: Path, failure: str) -> None:
     image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
     result = _analysis_result(image, firmware_input_digest(image))
@@ -332,6 +344,8 @@ def test_provider_result_must_match_image_before_publication(tmp_path: Path, fai
         result["provider"] = "other"
     elif failure == "wrong-digest":
         result["input"]["sha256"] = "a" * 64
+    elif failure == "wrong-base":
+        result["program"]["image_base"] = 0
     else:
         del result["program"]["language_id"]
 
@@ -574,13 +588,16 @@ def test_ghidra_provider_persists_project_and_uses_raw_binary_base_address(
     builder.load.return_value = load_results
     pyghidra_api.program_loader = Mock(return_value=builder)
     program = Mock()
+    _set_loaded_block(program, 0x08001000, 4)
     pyghidra_api.program_context = Mock(side_effect=lambda *_: nullcontext(program))
     pyghidra_api.task_monitor = Mock(return_value=object())
     pyghidra_api.modules["ghidra.program.util"] = SimpleNamespace(
         GhidraProgramUtilities=SimpleNamespace(shouldAskToAnalyze=Mock(return_value=False))
     )
     monkeypatch.setattr(
-        provider, "_export_program", lambda _api, _program, _image_id, digest: _analysis_result(image, digest)
+        provider,
+        "_export_program",
+        lambda _api, _program, _image_id, digest, _base: _analysis_result(image, digest),
     )
     import_path = tmp_path / "firmware.bin"
     import_path.write_bytes(b"\x00\xbf\x00\xbf")
@@ -595,12 +612,121 @@ def test_ghidra_provider_persists_project_and_uses_raw_binary_base_address(
         (),
     )
 
-    builder.addLoaderArg.assert_called_once_with("baseAddr", "0x8001000")
+    builder.loaders.assert_called_once_with("BinaryLoader")
+    builder.addLoaderArg.assert_called_once_with("-loader-baseAddr", "0x8001000")
     load_results.save.assert_called_once_with(pyghidra_api.task_monitor.return_value)
     load_results.close.assert_called_once()
     program.save.assert_called_once()
     project.save.assert_called_once()
     project.close.assert_called_once()
+
+
+def test_ghidra_rejects_project_loaded_at_wrong_address(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"), _LANGUAGE_ID)
+    program = Mock()
+    project = _set_program_context(pyghidra_api, program)
+    program.getMemory.return_value.getBlock.return_value = None
+
+    with pytest.raises(AnalysisError, match="expected load address"):
+        provider.list_functions(image)
+    project.close.assert_called_once()
+
+
+def test_ghidra_opens_hidden_workspace_through_temporary_alias(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    project_path = tmp_path / ".workspace" / "project"
+    project_path.mkdir(parents=True)
+    project = Mock()
+    opened: list[Path] = []
+
+    def open_project(path: str, name: str, create: bool = False) -> Mock:
+        alias = Path(path)
+        assert alias.is_symlink() and alias.resolve() == project_path
+        assert name == "silicore" and create
+        opened.append(alias)
+        return project
+
+    pyghidra_api.open_project = open_project
+    with provider._project_context(project_path, create=True) as actual:
+        assert actual is project
+    project.close.assert_called_once()
+    assert len(opened) == 1 and not opened[0].exists()
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_ghidra_detaches_jvm_starting_worker(
+    tmp_path: Path, pyghidra_api: SimpleNamespace, background: bool
+) -> None:
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    pyghidra_api.started.return_value = False
+    thread = SimpleNamespace(detach=Mock())
+    provider._jpype.java = SimpleNamespace(lang=SimpleNamespace(Thread=thread))
+
+    if background:
+        asyncio.run(asyncio.to_thread(provider._start_runtime))
+    else:
+        provider._start_runtime()
+
+    pyghidra_api.start.assert_called_once_with(install_dir=provider.ghidra_home)
+    assert thread.detach.call_count == int(background)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("SILICORE_TEST_GHIDRA_HOME"),
+    reason="requires an explicitly configured real Ghidra installation",
+)
+def test_real_ghidra_imports_and_reopens_raw_image(tmp_path: Path) -> None:
+    workspace = FirmwareWorkspace(tmp_path / ".workspace" / "firmware")
+    image = _raw_image(workspace, tmp_path)
+    image.manifest["target"] = {
+        "architecture": "armv8-m.main",
+        "architecture_variant": {"value": "Armv8-M Mainline"},
+        "gdb_byte_order": {"value": "little"},
+    }
+    image.manifest_path.write_text(json.dumps(image.manifest), encoding="utf-8")
+    image = workspace.list_images()[0]
+    provider = GhidraProvider(Path(os.environ["SILICORE_TEST_GHIDRA_HOME"]))
+
+    result = provider.analyze(image)
+    assert result["program"]["language_id"] == "ARM:LE:32:v8-m"
+    assert result["program"]["image_base"] == 0x08001000
+    save_analysis_result(image, provider.provider_id, result)
+    provider.list_functions(image)
+
+    with provider._program_context(image) as program:
+        address = program.getAddressFactory().getDefaultAddressSpace().getAddress("0x8001000")
+        java_bytes = importlib.import_module("jpype").JArray(
+            importlib.import_module("jpype").JByte
+        )(4)
+        assert program.getMemory().getBytes(address, java_bytes) == 4
+        assert bytes(value & 0xFF for value in java_bytes) == b"\x00\xbf\x00\xbf"
+
+
+@pytest.mark.skipif(
+    not os.environ.get("SILICORE_TEST_GHIDRA_HOME"),
+    reason="requires an explicitly configured real Ghidra installation",
+)
+def test_real_ghidra_worker_start_exits_cleanly() -> None:
+    code = (
+        "import asyncio, pathlib, sys; "
+        "from silicore_dashboard.analysis.ghidra import GhidraProvider; "
+        "provider = GhidraProvider(pathlib.Path(sys.argv[1])); "
+        "asyncio.run(asyncio.to_thread(provider._start_runtime))"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, os.environ["SILICORE_TEST_GHIDRA_HOME"]],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_ghidra_provider_rejects_incompatible_installation(
@@ -610,6 +736,22 @@ def test_ghidra_provider_rejects_incompatible_installation(
 
     with pytest.raises(AnalysisError, match="12.0 or newer"):
         GhidraProvider(home)
+
+
+@pytest.mark.parametrize("version,accepted", [("12.2", True), ("11.4", False)])
+def test_ghidra_provider_reads_version_after_other_properties(
+    tmp_path: Path, pyghidra_api: SimpleNamespace, version: str, accepted: bool
+) -> None:
+    home = _ghidra_home(tmp_path / "ghidra", version)
+    (home / "Ghidra" / "application.properties").write_text(
+        f"# Build metadata\napplication.name=Ghidra\napplication.version={version}\n",
+        encoding="utf-8",
+    )
+    if accepted:
+        assert GhidraProvider(home).ghidra_home == home
+    else:
+        with pytest.raises(AnalysisError, match="12.0 or newer"):
+            GhidraProvider(home)
 
 
 def test_ghidra_cli_is_opt_in_and_accepts_ghidra_home_environment(

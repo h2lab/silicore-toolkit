@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from silicore_analysis import AnalysisImportError, FirmwareAnalysis, import_provider_result
 
-from ..firmware import FirmwareError, FirmwareImage, firmware_input_digest
+from ..firmware import FirmwareError, FirmwareImage, firmware_input_identity
 from ..llm.contracts import JsonObject
 
 _PROVIDER_ID = re.compile(r"[a-z][a-z0-9-]*")
@@ -90,11 +90,16 @@ def verify_analysis_input(
     ):
         raise AnalysisError("analysis result does not match the selected image and provider")
     try:
-        digest = firmware_input_digest(image)
+        digest, load_address = firmware_input_identity(image)
     except FirmwareError as error:
         raise AnalysisError(f"cannot verify firmware analysis input: {error}") from error
     if analysis.sha256 != digest:
         raise AnalysisError("analysis input digest does not match the current firmware image")
+    if load_address is not None and analysis.program.image_base != load_address:
+        raise AnalysisError(
+            "analysis image base does not match the firmware load address; "
+            "regenerate the analysis"
+        )
 
 
 def save_analysis_result(image: FirmwareImage, provider_id: str, result: JsonObject) -> Path:
