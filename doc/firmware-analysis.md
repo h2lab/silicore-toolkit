@@ -167,6 +167,7 @@ firmware analyze IMAGE_ID
 firmware functions IMAGE_ID [FILTER]
 firmware decompile IMAGE_ID ADDRESS
 firmware correlate IMAGE_ID RESULT_FILE SVD_FILE
+firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS
 ```
 
 `firmware list` and `firmware import` work without a target connection. ELF
@@ -224,3 +225,15 @@ provider-independent and does not require Ghidra to be enabled. It only uses
 memory-reference targets already present in the provider result; unmatched
 references remain reported, and a match is static evidence rather than proof
 of a runtime hardware access.
+
+Use `firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS` to request
+an LLM-assisted role and name suggestion for one analyzed function entry
+address. It requires `--llm`, `--llm-skills`, `--knowledge-url`, and a dashboard
+connection to pyGdbServer for the existing agent context; the command itself
+does not read target memory. The selected function's disassembly operands,
+references, calls, and SVD-correlated evidence are sent to the configured LLM.
+The agent is asked to inspect applicable skills and retrieve relevant RAG
+documentation, then distinguish static facts, interpretations, and hypotheses
+with confidence and citations. Device-family knowledge is not hard-coded in
+the correlation engine. Suggestions are display-only: this command does not
+rename functions or modify Ghidra.

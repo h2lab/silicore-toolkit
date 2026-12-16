@@ -11,7 +11,7 @@ import json
 from pathlib import Path
 import struct
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -22,7 +22,11 @@ from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.cli import _parser, analysis_provider
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace
 from silicore_dashboard.llm.contracts import JsonObject
+from silicore_dashboard.llm.controller import AgentSettings
+from silicore_dashboard.llm.knowledge import KnowledgeClient
+from silicore_dashboard.llm.orchestrator import RunOutcome
 from silicore_dashboard.llm.registry import default_registry
+from silicore_dashboard.llm.scripted import ScriptedProvider
 
 _LANGUAGE_ID = "ARM:LE:32:v7"
 
@@ -489,7 +493,7 @@ def test_dashboard_routes_function_listing_and_decompilation(
 
 
 def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     workspace = FirmwareWorkspace(tmp_path / "workspace")
     image = _raw_image(workspace, tmp_path)
@@ -564,9 +568,19 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     )
     app = SilicoreDashboardApp(
         "ws://127.0.0.1:1234",
+        agent=AgentSettings(
+            ScriptedProvider(()),
+            knowledge=KnowledgeClient("http://127.0.0.1:8081"),
+            skills_directory=tmp_path / "skills",
+        ),
         firmware_workspace=workspace.root,
     )
+    app._connected = True
     app._append_output = Mock()
+    agent_request = AsyncMock(
+        return_value=RunOutcome("completed", "", rounds=1, tool_calls=0, output_chars=0)
+    )
+    monkeypatch.setattr(app, "_agent_request", agent_request)
 
     asyncio.run(
         app.execute_command(f"firmware correlate {image.image_id} fixture-v1.json {svd_path}")
@@ -577,6 +591,37 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     assert any("GPIOA: reads=1, writes=0" in line for line in output)
     assert any("SVD fields: ODR0" in line for line in output)
     assert any("1 register mapping(s) across 1 function(s)" in line for line in output)
+
+    asyncio.run(
+        app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08001000"
+        )
+    )
+    prompt = agent_request.await_args.args[0]
+    assert "skill_list" in prompt
+    assert "knowledge_search" in prompt
+    assert '"original_name":"read_gpio"' in prompt
+    assert '"register":"ODR"' in prompt
+    assert '"name":"ODR0"' in prompt
+    assert "6800" not in prompt
+    assert agent_request.await_args.kwargs == {
+        "display_text": "firmware suggestion for read_gpio at 0x8001000",
+        "raise_errors": True,
+    }
+
+    agent_request.return_value = RunOutcome(
+        "timeout", "request timed out", rounds=1, tool_calls=0, output_chars=0
+    )
+    app._append_output.reset_mock()
+    asyncio.run(
+        app.execute_command(
+            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08001000"
+        )
+    )
+    assert any(
+        call.kwargs.get("error") is True and "ended with timeout" in call.args[0]
+        for call in app._append_output.call_args_list
+    )
 
     outside_result = tmp_path / "outside.json"
     outside_result.write_text(json.dumps(result), encoding="utf-8")
@@ -589,6 +634,24 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     assert any(
         call.kwargs.get("error") is True
         and "RESULT_FILE must name a file inside" in call.args[0]
+        for call in app._append_output.call_args_list
+    )
+
+
+def test_firmware_suggestions_require_skills_and_knowledge(
+    tmp_path: Path,
+) -> None:
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        agent=AgentSettings(ScriptedProvider(())),
+        firmware_workspace=tmp_path / "workspace",
+    )
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command("firmware suggest image result.json device.svd 0x08001000"))
+
+    assert any(
+        call.kwargs.get("error") is True and "--llm-skills and --knowledge-url" in call.args[0]
         for call in app._append_output.call_args_list
     )
 
