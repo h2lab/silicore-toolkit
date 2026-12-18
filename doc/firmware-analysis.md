@@ -467,5 +467,7 @@ returns a new immutable analysis and `NameAnnotation` records retaining the
 original names. `restore_name_proposals` restores those names only if the
 analysis identity and currently applied names still match, preventing a
 rollback from overwriting unrelated edits. These operations do not persist
-annotations or write to Ghidra; dashboard review, persistence, export and
-optional Ghidra reinjection remain in phase 6.
+annotations or write to Ghidra. The dashboard's **Reverse review** screen
+provides a separate, explicitly approved local annotation file and export;
+see [dashboard reverse workflows](server-dashboard.md#firmware-reverse-engineering-in-the-dashboard).
+It does not modify Ghidra or reinject annotations.

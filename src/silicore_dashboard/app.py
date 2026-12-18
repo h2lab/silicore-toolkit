@@ -83,6 +83,7 @@ from .llm.store import ContextStore, StoreError
 from .llm.skills import SkillBrowser
 from .project import load_project, supported_project_types
 from .rpc import JsonRpcClient, RpcError
+from .reverse_screen import ReverseScreen
 from .workspace import download_workspace_file, validate_workspace_filename
 
 _COMMAND_HISTORY_LIMIT = 40
@@ -574,6 +575,7 @@ class SilicoreDashboardApp(App[None]):
                     id="send-dump",
                     disabled=self._agent is None or not available(),
                 )
+                yield Button("Reverse review", id="reverse-open")
         yield Footer()
 
     async def on_mount(self) -> None:
@@ -727,6 +729,9 @@ class SilicoreDashboardApp(App[None]):
         """Send a selected manual dump only after the auditor's explicit action."""
         if event.button.id == "send-dump":
             self.run_worker(self._send_selected_dump(), group="agent")
+        elif event.button.id == "reverse-open":
+            skills = self._agent_settings.skills_directory if self._agent_settings else None
+            self.push_screen(ReverseScreen(self._firmware_workspace, skills))
 
     async def _send_selected_dump(self) -> None:
         selected = self.query_one("#dump-select", Select).value

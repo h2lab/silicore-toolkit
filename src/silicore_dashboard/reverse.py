@@ -1,0 +1,236 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""Local, snapshot-bound firmware review and annotation persistence."""
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+from typing import cast
+from uuid import uuid4
+
+from silicore_analysis import (
+    FirmwareAnalysis,
+    FirmwareHardwareProfile,
+    FunctionHardwareAssessment,
+    IndirectReference,
+    correlate_mmio,
+    load_svd_device,
+    profile_hardware_functions,
+)
+
+from .analysis.indirect import indirect_references, load_indirect_result
+from .firmware import FirmwareImage
+from .llm.contracts import JsonObject, JsonValue
+from .llm.firmware_evidence import load_firmware_analysis
+from .llm.skills import SkillBrowser
+
+
+@dataclass(frozen=True)
+class ReverseSnapshot:
+    """Verified provider result and optional correlation bound to its inputs."""
+
+    image: FirmwareImage
+    analysis: FirmwareAnalysis
+    result_sha256: str
+    svd_path: Path | None
+    svd_sha256: str | None
+    profile: FirmwareHardwareProfile | None
+    assessments: tuple[FunctionHardwareAssessment, ...]
+    include_indirect: bool
+    indirect_sha256: str | None
+
+
+def load_reverse_snapshot(
+    image: FirmwareImage,
+    provider: str,
+    svd_path: Path | None,
+    skills_directory: Path | None,
+    include_indirect: bool = False,
+) -> ReverseSnapshot:
+    """Load verified analysis and, if requested, correlate a local SVD and rules."""
+    analysis, result_digest = load_firmware_analysis(image, provider)
+    if svd_path is None:
+        if include_indirect:
+            raise ValueError("an SVD is required to include indirect correlations")
+        return ReverseSnapshot(image, analysis, result_digest, None, None, None, (), False, None)
+    path = svd_path.expanduser().resolve(strict=True)
+    before = hashlib.sha256(path.read_bytes()).hexdigest()
+    device = load_svd_device(path)
+    after = hashlib.sha256(path.read_bytes()).hexdigest()
+    if before != after:
+        raise ValueError("SVD changed while loading; retry")
+    indirect: tuple[IndirectReference, ...] = ()
+    indirect_digest: str | None = None
+    if include_indirect:
+        document, indirect_digest = load_indirect_result(image, analysis, result_digest)
+        indirect = indirect_references(document)
+    profile = correlate_mmio(analysis, device, indirect)
+    assessments: tuple[FunctionHardwareAssessment, ...] = ()
+    if skills_directory is not None:
+        browser = SkillBrowser(skills_directory)
+        assessments = tuple(
+            assessment
+            for rules in browser.available_hardware_rules()
+            for assessment in profile_hardware_functions(analysis, profile, rules)
+        )
+    return ReverseSnapshot(
+        image,
+        analysis,
+        result_digest,
+        path,
+        before,
+        profile,
+        assessments,
+        include_indirect,
+        indirect_digest,
+    )
+
+
+def _annotation_path(snapshot: ReverseSnapshot) -> Path:
+    return (
+        snapshot.image.directory / "analysis" / f"{snapshot.analysis.provider}-annotations-v1.json"
+    )
+
+
+def _identity(snapshot: ReverseSnapshot) -> JsonObject:
+    return {
+        "image_id": snapshot.analysis.image_id,
+        "provider": snapshot.analysis.provider,
+        "input_sha256": snapshot.analysis.sha256,
+        "analysis_sha256": snapshot.result_sha256,
+        "svd_sha256": snapshot.svd_sha256,
+        "indirect_sha256": snapshot.indirect_sha256,
+    }
+
+
+def read_annotations(snapshot: ReverseSnapshot) -> JsonObject:
+    """Read approved annotations only when their evidence snapshot still matches."""
+    path = _annotation_path(snapshot)
+    if path.is_symlink():
+        raise ValueError("annotations file must not be a symbolic link")
+    if not path.exists():
+        return {"schema_version": 1, "input": _identity(snapshot), "annotations": []}
+    try:
+        value = json.loads(path.read_bytes())
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read annotations: {error}") from error
+    if (
+        not isinstance(value, dict)
+        or type(value.get("schema_version")) is not int
+        or value.get("schema_version") != 1
+        or value.get("input") != _identity(snapshot)
+        or not isinstance(value.get("annotations"), list)
+    ):
+        raise ValueError("annotations are invalid or belong to a different analysis/SVD snapshot")
+    seen: set[int] = set()
+    names = {function.start: function.name for function in snapshot.analysis.functions}
+    for item in value["annotations"]:
+        if not isinstance(item, dict):
+            raise ValueError("invalid annotation record")
+        address = item.get("function_address")
+        if (
+            isinstance(address, bool)
+            or not isinstance(address, int)
+            or address in seen
+            or names.get(address) != item.get("original_name")
+            or not isinstance(item.get("applied_name"), str)
+            or not item["applied_name"]
+            or not isinstance(item.get("proposal"), dict)
+            or item["proposal"].get("suggested_name") != item["applied_name"]
+            or not isinstance(item["proposal"].get("rule_id"), str)
+            or not isinstance(item["proposal"].get("role"), str)
+            or not isinstance(item["proposal"].get("decision"), str)
+            or not isinstance(item["proposal"].get("evidence"), list)
+            or not all(isinstance(evidence, str) for evidence in item["proposal"]["evidence"])
+        ):
+            raise ValueError("invalid annotation record or original function name")
+        seen.add(address)
+    return cast(JsonObject, value)
+
+
+def _verify_snapshot(snapshot: ReverseSnapshot) -> None:
+    current, digest = load_firmware_analysis(snapshot.image, snapshot.analysis.provider)
+    if current != snapshot.analysis or digest != snapshot.result_sha256:
+        raise ValueError("analysis changed; reload the review")
+    if (
+        snapshot.svd_path is not None
+        and hashlib.sha256(snapshot.svd_path.read_bytes()).hexdigest() != snapshot.svd_sha256
+    ):
+        raise ValueError("SVD changed; reload the review")
+    if snapshot.include_indirect:
+        _, digest = load_indirect_result(snapshot.image, snapshot.analysis, snapshot.result_sha256)
+        if digest != snapshot.indirect_sha256:
+            raise ValueError("indirect analysis changed; reload the review")
+
+
+def _write_annotations(snapshot: ReverseSnapshot, document: JsonObject) -> None:
+    path = _annotation_path(snapshot)
+    temporary = path.with_name(f".annotations-{uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as output:
+            json.dump(document, output, indent=2, ensure_ascii=True)
+            output.write("\n")
+        temporary.replace(path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def approve_proposal(
+    snapshot: ReverseSnapshot, assessment: FunctionHardwareAssessment, proposal_index: int
+) -> JsonObject:
+    """Persist one explicitly selected proposal, retaining its original name and evidence."""
+    if assessment not in snapshot.assessments or not 0 <= proposal_index < len(
+        assessment.proposals
+    ):
+        raise ValueError("selected proposal is not part of this snapshot")
+    _verify_snapshot(snapshot)
+    document = read_annotations(snapshot)
+    annotations = cast(list[JsonObject], document["annotations"])
+    if any(item["function_address"] == assessment.function_start for item in annotations):
+        raise ValueError("function already has an approved annotation; remove it first")
+    proposal = assessment.proposals[proposal_index]
+    annotations.append(
+        {
+            "function_address": assessment.function_start,
+            "original_name": assessment.original_name,
+            "applied_name": proposal.suggested_name,
+            "proposal": {
+                "rule_id": proposal.rule_id,
+                "decision": proposal.decision,
+                "suggested_name": proposal.suggested_name,
+                "role": proposal.role,
+                "confidence": proposal.confidence,
+                "evidence": list[JsonValue](proposal.evidence),
+            },
+        }
+    )
+    _write_annotations(snapshot, document)
+    return document
+
+
+def remove_annotation(snapshot: ReverseSnapshot, address: int) -> JsonObject:
+    """Remove an approved annotation without changing the provider's original name."""
+    _verify_snapshot(snapshot)
+    document = read_annotations(snapshot)
+    annotations = cast(list[JsonObject], document["annotations"])
+    remaining: list[JsonValue] = [
+        item for item in annotations if item["function_address"] != address
+    ]
+    if len(remaining) == len(annotations):
+        raise ValueError("selected function has no approved annotation")
+    document["annotations"] = remaining
+    _write_annotations(snapshot, document)
+    return document
+
+
+def export_annotations(snapshot: ReverseSnapshot, destination: Path) -> int:
+    """Export approved annotations without replacing an existing file."""
+    _verify_snapshot(snapshot)
+    document = read_annotations(snapshot)
+    with destination.expanduser().open("x", encoding="utf-8") as output:
+        json.dump(document, output, indent=2, ensure_ascii=True)
+        output.write("\n")
+    return len(cast(list[JsonObject], document["annotations"]))
