@@ -27,6 +27,17 @@ from .model import (
     SnapshotRead,
     import_provider_result,
 )
+from .profiler import (
+    FunctionHardwareAssessment,
+    FunctionNameProposal,
+    HardwareRecognitionRule,
+    HardwareRuleSet,
+    NameAnnotation,
+    NameApplicationError,
+    apply_name_proposals,
+    profile_hardware_functions,
+    restore_name_proposals,
+)
 from .svd import SvdLoadError, load_svd_device
 
 __all__ = [
@@ -37,19 +48,28 @@ __all__ = [
     "FirmwareAnalysis",
     "FirmwareHardwareProfile",
     "FunctionAnalysis",
+    "FunctionHardwareAssessment",
     "FunctionHardwareProfile",
+    "FunctionNameProposal",
+    "HardwareRecognitionRule",
+    "HardwareRuleSet",
     "IndirectArgument",
     "IndirectReference",
     "Instruction",
     "MemoryReference",
     "MmioAccess",
+    "NameAnnotation",
+    "NameApplicationError",
     "PeripheralActivityProfile",
     "ProgramInfo",
     "ReturnCall",
     "SnapshotRead",
     "SvdLoadError",
     "UnmatchedMemoryReference",
+    "apply_name_proposals",
     "correlate_mmio",
     "import_provider_result",
     "load_svd_device",
+    "profile_hardware_functions",
+    "restore_name_proposals",
 ]

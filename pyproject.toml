@@ -117,6 +117,11 @@ silicore_dashboard = [
 "share/silicore-toolkit/skills/rtos-zephyr/references" = [
     "skills/rtos-zephyr/references/*.md",
 ]
+"share/silicore-toolkit/skills/stm32" = [
+    "skills/stm32/SKILL.md",
+    "skills/stm32/hardware-rules.json",
+]
+"share/silicore-toolkit/skills/stm32/references" = ["skills/stm32/references/*.md"]
 
 [tool.black]
 line-length = 100

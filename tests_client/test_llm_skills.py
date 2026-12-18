@@ -10,6 +10,16 @@ from typing import Any
 
 import pytest
 
+from silicore_analysis import (
+    FirmwareAnalysis,
+    FirmwareHardwareProfile,
+    FunctionAnalysis,
+    FunctionHardwareProfile,
+    MmioAccess,
+    PeripheralActivityProfile,
+    ProgramInfo,
+    profile_hardware_functions,
+)
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.confidentiality import Redactor
 from silicore_dashboard.llm.contracts import ToolCall
@@ -255,3 +265,67 @@ def test_repository_skill_is_discovered_and_its_binary_reference_can_be_read() -
     )
     assert reference["total_lines"] > 100
     assert not reference["truncated"]
+
+
+def test_stm32_skill_loads_vendor_rules_through_the_skill_browser() -> None:
+    root = Path(__file__).resolve().parents[1] / "skills"
+    browser = SkillBrowser(root)
+
+    rules = browser.hardware_rules("stm32")
+    discovered = browser.available_hardware_rules()
+
+    assert rules.skill_id == "stm32"
+    assert rules.device_patterns == ("STM32*",)
+    assert tuple(item.skill_id for item in discovered) == ("stm32",)
+    assert {rule.rule_id for rule in rules.rules} == {
+        "clock-enable",
+        "gpio-configuration",
+        "usart-initialization",
+        "spi-initialization",
+        "i2c-initialization",
+        "dma-transfer-setup",
+    }
+    accesses = tuple(
+        MmioAccess(
+            0x08001000 + offset,
+            0x48000000 + offset,
+            "write",
+            "WRITE",
+            "GPIOA",
+            register,
+            0x48000000 + offset,
+            0,
+            (),
+            "high",
+            ("SVD register match",),
+        )
+        for offset, register in ((0, "MODER"), (2, "OTYPER"), (4, "PUPDR"))
+    )
+    analysis = FirmwareAnalysis(
+        "fixture",
+        "stm32-image",
+        "a" * 64,
+        ProgramInfo("firmware", "ELF", "ARM:LE:32:v7", "default", "little", 0x08000000),
+        (FunctionAnalysis(0x08001000, 0x08001008, "sub_08001000", (), (), (), ()),),
+    )
+    profile = FirmwareHardwareProfile(
+        1,
+        analysis.image_id,
+        analysis.sha256,
+        analysis.provider,
+        "STM32Example",
+        (
+            FunctionHardwareProfile(
+                0x08001000,
+                "sub_08001000",
+                accesses,
+                (PeripheralActivityProfile("GPIOA", ("MODER", "OTYPER", "PUPDR"), 0, 3, 0, 0),),
+            ),
+        ),
+        (),
+    )
+
+    assessment = profile_hardware_functions(analysis, profile, rules)[0]
+
+    assert assessment.status == "recognized"
+    assert assessment.proposals[0].suggested_name == "configure_gpioa"

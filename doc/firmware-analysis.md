@@ -430,5 +430,42 @@ an error rather than sending a silently truncated profile.
 The agent is asked to inspect applicable skills and retrieve relevant RAG
 documentation, then distinguish static facts, interpretations, and hypotheses
 with confidence and citations. Device-family knowledge is not hard-coded in
-the correlation engine. Suggestions are display-only: this command does not
-rename functions or modify Ghidra.
+the correlation engine. Local hardware-rule assessments from enabled skills
+are included as separate evidence in the prompt; a rule match is not a runtime
+observation. Suggestions are display-only: this command does not rename
+functions or modify Ghidra.
+
+## Hardware profiler and recognition skills
+
+`silicore_analysis.profile_hardware_functions` consumes a provider-neutral
+analysis, its SVD-correlation profile and a `HardwareRuleSet`. It returns an
+ordered per-function access profile, related function names from observed
+call references, evidence-backed name proposals, confidence, and an explicit
+`recognized`, `suggestion` or `not_identified` status. The engine does not
+load manufacturer data itself; `SkillBrowser.available_hardware_rules`
+discovers bounded `hardware-rules.json` files alongside validated skill
+manifests and supplies their generic rule contracts to the engine.
+
+The initial `stm32` skill applies only when the SVD device name matches
+`STM32*`. Its declarative rules cover RCC enable-register writes, GPIO
+configuration, UART/USART, SPI and I2C initialization, and common DMA setup
+registers. New device families can add a skill and rule file without adding
+vendor branches to the analysis engine. `firmware suggest` includes matching
+rule results in the evidence sent to the configured agent; the existing skill
+tools and pyGdbKnowledge retrieval remain responsible for manufacturer
+documentation and cited, device-specific interpretation.
+
+Rule results use observed operation order and register names, candidate SVD
+fields, related calls, and any snapshot reads used to reconstruct an address.
+Those snapshot values describe address-reconstruction provenance, not values
+written to or read from an MMIO register. The version-1 static-analysis
+contract does not carry direct MMIO data values. Static order and pattern
+matches remain hypotheses, not proof of execution.
+
+`apply_name_proposals` provides an explicit engine-level apply operation that
+returns a new immutable analysis and `NameAnnotation` records retaining the
+original names. `restore_name_proposals` restores those names only if the
+analysis identity and currently applied names still match, preventing a
+rollback from overwriting unrelated edits. These operations do not persist
+annotations or write to Ghidra; dashboard review, persistence, export and
+optional Ghidra reinjection remain in phase 6.

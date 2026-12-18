@@ -25,6 +25,7 @@ from silicore_analysis import (
     CorrelationError,
     FirmwareAnalysis,
     FirmwareHardwareProfile,
+    FunctionHardwareAssessment,
     FunctionAnalysis,
     FunctionHardwareProfile,
     IndirectReference,
@@ -32,6 +33,7 @@ from silicore_analysis import (
     correlate_mmio,
     import_provider_result,
     load_svd_device,
+    profile_hardware_functions,
 )
 
 from .audit import AuditContextManager
@@ -78,6 +80,7 @@ from .llm.rendering import (
     printable,
 )
 from .llm.store import ContextStore, StoreError
+from .llm.skills import SkillBrowser
 from .project import load_project, supported_project_types
 from .rpc import JsonRpcClient, RpcError
 from .workspace import download_workspace_file, validate_workspace_filename
@@ -126,6 +129,7 @@ def _firmware_suggestion_prompt(
     function_profile: FunctionHardwareProfile,
     target_metadata: dict[str, str],
     indirect_summary: JsonObject | None = None,
+    recognition_assessments: tuple[FunctionHardwareAssessment, ...] = (),
 ) -> str:
     """Build a bounded-to-one-function prompt from static evidence."""
     unmatched = [
@@ -251,6 +255,28 @@ def _firmware_suggestion_prompt(
     }
     if indirect_summary is not None:
         evidence["indirect_scan"] = indirect_summary
+    rule_assessments: list[dict[str, object]] = [
+        {
+            "status": assessment.status,
+            "related_functions": list(assessment.related_functions),
+            "proposals": [
+                {
+                    "rule_id": proposal.rule_id,
+                    "decision": proposal.decision,
+                    "suggested_name": proposal.suggested_name,
+                    "role": proposal.role,
+                    "confidence": proposal.confidence,
+                    "evidence": list(proposal.evidence),
+                }
+                for proposal in assessment.proposals
+            ],
+        }
+        for assessment in recognition_assessments
+        if assessment.function_start == function.start
+    ]
+    evidence["hardware_rule_assessments"] = rule_assessments or [
+        {"status": "not_identified", "note": "No local hardware rule set matched this function."}
+    ]
     return (
         "Suggest a hardware-related role and candidate name for this one firmware function. "
         "First inspect available skills with skill_list and load the relevant skill(s). Use "
@@ -1450,6 +1476,18 @@ class SilicoreDashboardApp(App[None]):
                         raise AnalysisError(
                             f"no hardware profile exists for function 0x{suggestion_address:x}"
                         )
+                    current_agent_settings = self._agent_settings
+                    if current_agent_settings is None:
+                        raise AnalysisError("Firmware suggestion agent settings are unavailable")
+                    if current_agent_settings.skills_directory is None:
+                        raise AnalysisError("Firmware suggestions require --llm-skills")
+                    skill_browser = SkillBrowser(current_agent_settings.skills_directory)
+                    rule_sets = await asyncio.to_thread(skill_browser.available_hardware_rules)
+                    assessments = tuple(
+                        assessment
+                        for rule_set in rule_sets
+                        for assessment in profile_hardware_functions(analysis, profile, rule_set)
+                    )
                     prompt = _firmware_suggestion_prompt(
                         analysis,
                         profile,
@@ -1457,10 +1495,8 @@ class SilicoreDashboardApp(App[None]):
                         function_profile,
                         target_metadata,
                         indirect_summary,
+                        assessments,
                     )
-                    current_agent_settings = self._agent_settings
-                    if current_agent_settings is None:
-                        raise AnalysisError("Firmware suggestion agent settings are unavailable")
                     prompt_limit = current_agent_settings.budget.max_prompt_chars
                     if len(prompt) > prompt_limit:
                         raise AnalysisError(
