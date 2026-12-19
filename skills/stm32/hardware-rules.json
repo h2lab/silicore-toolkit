@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "skill_id": "stm32",
+  "device_patterns": ["STM32*"],
+  "rules": [
+    {
+      "id": "clock-enable",
+      "peripheral_patterns": ["RCC"],
+      "required_register_groups": [["*ENR*"]],
+      "required_operation": "write",
+      "minimum_accesses": 1,
+      "name_template": "enable_{peripheral_lower}_clocks",
+      "role": "writes to RCC enable-register candidates; specific clock gates are not inferred"
+    },
+    {
+      "id": "gpio-configuration",
+      "peripheral_patterns": ["GPIO*"],
+      "required_register_groups": [["MODER"], ["OTYPER", "OSPEEDR", "PUPDR", "AFR*"]],
+      "required_operation": "write",
+      "minimum_accesses": 2,
+      "name_template": "configure_{peripheral_lower}",
+      "role": "configures GPIO mode and at least one related output or alternate-function register"
+    },
+    {
+      "id": "usart-initialization",
+      "peripheral_patterns": ["USART*", "UART*"],
+      "required_register_groups": [["CR1"], ["BRR"], ["CR2", "CR3"]],
+      "required_operation": "write",
+      "minimum_accesses": 2,
+      "name_template": "init_{peripheral_lower}",
+      "role": "writes USART/UART control and baud-rate register candidates"
+    },
+    {
+      "id": "spi-initialization",
+      "peripheral_patterns": ["SPI*"],
+      "required_register_groups": [["CR1"], ["CR2"]],
+      "required_operation": "write",
+      "minimum_accesses": 2,
+      "name_template": "init_{peripheral_lower}",
+      "role": "writes SPI control-register candidates"
+    },
+    {
+      "id": "i2c-initialization",
+      "peripheral_patterns": ["I2C*"],
+      "required_register_groups": [["CR1"], ["CR2", "TIMINGR"]],
+      "required_operation": "write",
+      "minimum_accesses": 2,
+      "name_template": "init_{peripheral_lower}",
+      "role": "writes I2C control or timing-register candidates"
+    },
+    {
+      "id": "dma-transfer-setup",
+      "peripheral_patterns": ["DMA*"],
+      "required_register_groups": [["*CR"], ["NDTR", "CNDTR"], ["PAR"], ["M0AR", "CMAR"]],
+      "required_operation": "write",
+      "minimum_accesses": 3,
+      "name_template": "setup_{peripheral_lower}_transfer",
+      "role": "writes DMA control, count, peripheral-address and memory-address candidates"
+    }
+  ]
+}
