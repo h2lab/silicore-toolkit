@@ -91,9 +91,15 @@ panel. This history is local to the client session.
 The firmware workspace is local to the dashboard. Acquisition requires a
 connected, stopped target, but importing an existing image, viewing saved
 analysis and correlating it with a local SVD do not. Open **Reverse review**
-at the bottom of the dashboard, even when the server is disconnected. The
-dashboard reports a connection failure in that case, but local operations
-remain available. `--firmware-workspace DIR` selects the local workspace.
+at the bottom of the dashboard to select the central **Firmware** tab, even
+when the server is disconnected. The central panel retains the **Output** tab
+alongside the reverse views; the target and log panels remain available. On a
+narrow terminal the panels stack vertically. Focus the tab bar and use the
+left and right arrow keys to reach tabs outside the visible width. The
+dashboard reports a connection failure when offline, but local operations
+remain available. Submitting a command or agent request selects **Output** so
+its response remains visible. `--firmware-workspace DIR` selects the local
+workspace.
 
 ### Example: capture a target's declared Flash
 
@@ -165,13 +171,16 @@ not establish that a connected target runs that image.
 
 ### Inspect evidence and approve names
 
-Click **Reverse review**, select the image, enter its provider identifier
+Click **Reverse review**, expand **Image and sources** in the central
+**Firmware** tab if necessary, select the image, enter its provider identifier
 (`ghidra` for the standard provider) and the local SVD path, then click
-**Load**. The SVD and skills path are optional; leave them empty to inspect
-the image manifest and provider-exported functions without hardware
-correlation. To use the supplied STM32 recognition rules without enabling an
-LLM, enter the absolute path to the project's `skills` directory in **Skills
-directory**. With an installed package, use its installed
+**Load**. The settings collapse after a successful load; reopen them to change
+inputs. Use **Refresh** to list newly acquired or imported images. The SVD
+and skills path are optional; leave them empty to inspect the image manifest
+and provider-exported functions without hardware correlation. To use the
+supplied STM32 recognition rules without enabling an LLM, enter the absolute
+path to the project's `skills` directory in **Skills directory**. With an
+installed package, use its installed
 `share/silicore-toolkit/skills` directory, or enable `--llm-skills` to
 prepopulate it. Tick **Indirect** only after `firmware resolve-indirect`
 completed for the same image and analysis.
@@ -179,10 +188,15 @@ completed for the same image and analysis.
 The tabs show:
 
 - **Firmware**: manifest, artifacts, regions, unreadable blocks and hashes.
-- **Functions**: entries, instructions, calls and recovered CFG blocks.
-- **Peripherals** and **Registers**: SVD-correlated activity per function.
+- **Functions**: filter by name or hexadecimal entry address, select a function,
+  and inspect its instructions, calls and recovered CFG blocks. **Show
+  evidence** switches to that function's evidence.
+- **Devices** and **Registers**: SVD-correlated peripheral and register activity
+  per function.
 - **Evidence**: instruction addresses, operations, candidate fields, mapping
-  confidence, reconstruction provenance and unmatched references.
+  confidence, reconstruction provenance and unmatched references. Filter by
+  function, address, peripheral or register; **Previous** and **Next** browse
+  all matching entries, 100 per page.
 - **Proposals**: rule decisions, suggested names, confidence and supporting
   evidence. With no applicable skill there are no automatic proposals.
 - **Approved**: the saved annotations and original names.
@@ -190,11 +204,11 @@ The tabs show:
 For example, if the evidence contains writes to `GPIOA.MODER` and
 `GPIOA.OTYPER`, the STM32 skill may propose `configure_gpioa`. Confirm that
 the SVD matches the device, inspect the function and evidence, then select
-that exact proposal and click **Approve selected**. The button saves a local
-annotation; it does not rename a live function or modify Ghidra. **Remove
-approval** removes the selected function's saved annotation. Enter a new
-filename and click **Export approved** to write JSON; an existing file is
-never overwritten. The workspace copy is retained in
+that exact proposal in **Proposals** and click **Approve**. The button saves a
+local annotation; it does not rename a live function or modify Ghidra.
+**Remove** removes the selected function's saved annotation. In **Approved**,
+enter a new filename and click **Export approved** to write JSON; an existing
+file is never overwritten. The workspace copy is retained in
 `analysis/PROVIDER-annotations-v1.json`, including original names and the
 analysis/SVD digests. A changed image, analysis or SVD requires reloading and
 invalidates annotations tied to the previous snapshot. If the saved
@@ -203,7 +217,7 @@ or move the annotation file elsewhere before reviewing the new snapshot; restore
 it only with its original inputs. Do not edit the recorded digests to bypass
 this check.
 
-The current review screen does not reinject annotations into Ghidra; the
+The current review tabs do not reinject annotations into Ghidra; the
 export is for external review. Static references and field candidates do not
 prove that a register or field is accessed at runtime. Rule matches and
 confidence are interpretations, not proof of a function's role.

@@ -18,7 +18,17 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.events import Key, Resize
-from textual.widgets import Button, Footer, Header, Input, RichLog, Select, Static, Tree
+from textual.widgets import (
+    Button,
+    Footer,
+    Header,
+    Input,
+    RichLog,
+    Select,
+    Static,
+    TabbedContent,
+    Tree,
+)
 
 from silicore_analysis import (
     AnalysisImportError,
@@ -83,7 +93,7 @@ from .llm.store import ContextStore, StoreError
 from .llm.skills import SkillBrowser
 from .project import load_project, supported_project_types
 from .rpc import JsonRpcClient, RpcError
-from .reverse_screen import ReverseScreen
+from .reverse_screen import ReversePanel
 from .workspace import download_workspace_file, validate_workspace_filename
 
 _COMMAND_HISTORY_LIMIT = 40
@@ -406,6 +416,18 @@ class SilicoreDashboardApp(App[None]):
         min-width: 0;
         height: 1fr;
     }
+    Screen.compact #logs-column, Screen.compact #target-column {
+        min-height: 10;
+    }
+    Screen.compact #output-column {
+        min-height: 16;
+    }
+    Screen.compact #command, Screen.compact #agent-command,
+    Screen.compact #reverse-function-filter, Screen.compact #reverse-evidence-filter,
+    Screen.compact #reverse-export-path {
+        height: 1;
+        border: none;
+    }
     """
 
     BINDINGS = [("ctrl+q", "quit", "Quit"), ("ctrl+t", "toggle_dark", "toggle dark mode")]
@@ -545,8 +567,8 @@ class SilicoreDashboardApp(App[None]):
                     markup=False,
                 )
             with Vertical(id="output-column"):
-                yield Static("COMMAND OUTPUT", classes="panel-title")
-                yield RichLog(id="command-output", wrap=True, markup=False, highlight=False)
+                skills = self._agent_settings.skills_directory if self._agent_settings else None
+                yield ReversePanel(self._firmware_workspace, skills)
             with Vertical(id="target-column"):
                 yield Static("CONNECTED TARGET", classes="panel-title")
                 yield RichLog(id="target-summary", wrap=True, markup=False, highlight=False)
@@ -609,9 +631,20 @@ class SilicoreDashboardApp(App[None]):
     def on_resize(self, event: Resize) -> None:
         """Stack dashboard panels when the terminal is too narrow for columns."""
         if event.size.width < 92:
-            self.add_class("compact")
+            self.default_screen.add_class("compact")
         else:
-            self.remove_class("compact")
+            self.default_screen.remove_class("compact")
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        """Keep the central tab visible when panels are stacked."""
+        if (
+            event.tabbed_content.id == "central-tabs"
+            and event.pane.id != "central-output"
+            and self.default_screen.has_class("compact")
+        ):
+            self.query_one("#panels").scroll_to_widget(
+                self.query_one("#output-column"), top=True, force=True, animate=False
+            )
 
     def on_key(self, event: Key) -> None:
         """Use Up/Down for command history while the CLI input is focused."""
@@ -681,10 +714,13 @@ class SilicoreDashboardApp(App[None]):
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         """Submit the entered command to the server in a background worker."""
+        if event.input.id not in {"command", "agent-command"}:
+            return
         command = event.value.strip()
         event.input.value = ""
         if not command:
             return
+        self.query_one("#central-tabs", TabbedContent).active = "central-output"
         if event.input.id == "agent-command":
             self._dispatch_agent_input(command)
             return
@@ -730,8 +766,11 @@ class SilicoreDashboardApp(App[None]):
         if event.button.id == "send-dump":
             self.run_worker(self._send_selected_dump(), group="agent")
         elif event.button.id == "reverse-open":
-            skills = self._agent_settings.skills_directory if self._agent_settings else None
-            self.push_screen(ReverseScreen(self._firmware_workspace, skills))
+            self.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            if self.default_screen.has_class("compact"):
+                self.query_one("#panels").scroll_to_widget(
+                    self.query_one("#output-column"), top=True, force=True, animate=False
+                )
 
     async def _send_selected_dump(self) -> None:
         selected = self.query_one("#dump-select", Select).value
