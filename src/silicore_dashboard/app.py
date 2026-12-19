@@ -18,13 +18,24 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.events import Key, Resize
-from textual.widgets import Button, Footer, Header, Input, RichLog, Select, Static, Tree
+from textual.widgets import (
+    Button,
+    Footer,
+    Header,
+    Input,
+    RichLog,
+    Select,
+    Static,
+    TabbedContent,
+    Tree,
+)
 
 from silicore_analysis import (
     AnalysisImportError,
     CorrelationError,
     FirmwareAnalysis,
     FirmwareHardwareProfile,
+    FunctionHardwareAssessment,
     FunctionAnalysis,
     FunctionHardwareProfile,
     IndirectReference,
@@ -32,6 +43,7 @@ from silicore_analysis import (
     correlate_mmio,
     import_provider_result,
     load_svd_device,
+    profile_hardware_functions,
 )
 
 from .audit import AuditContextManager
@@ -62,7 +74,7 @@ from .llm.controller import AgentController, AgentSettings, OpenedSession
 from .llm.disassembly import MAX_THUMB_BYTES, DisassemblyError, available, disassemble_thumb
 from .llm.firmware_evidence import load_firmware_analysis
 from .llm.memory import memory_bytes
-from .llm.orchestrator import AgentEvent, AgentGeneration, RunOutcome
+from .llm.orchestrator import AgentEvent, AgentGeneration, AgentPlan, AgentToolResults, RunOutcome
 from .llm.rendering import (
     AgentTranscript,
     describe_audit,
@@ -78,8 +90,10 @@ from .llm.rendering import (
     printable,
 )
 from .llm.store import ContextStore, StoreError
+from .llm.skills import SkillBrowser
 from .project import load_project, supported_project_types
 from .rpc import JsonRpcClient, RpcError
+from .reverse_screen import ReversePanel
 from .workspace import download_workspace_file, validate_workspace_filename
 
 _COMMAND_HISTORY_LIMIT = 40
@@ -126,6 +140,7 @@ def _firmware_suggestion_prompt(
     function_profile: FunctionHardwareProfile,
     target_metadata: dict[str, str],
     indirect_summary: JsonObject | None = None,
+    recognition_assessments: tuple[FunctionHardwareAssessment, ...] = (),
 ) -> str:
     """Build a bounded-to-one-function prompt from static evidence."""
     unmatched = [
@@ -251,6 +266,28 @@ def _firmware_suggestion_prompt(
     }
     if indirect_summary is not None:
         evidence["indirect_scan"] = indirect_summary
+    rule_assessments: list[dict[str, object]] = [
+        {
+            "status": assessment.status,
+            "related_functions": list(assessment.related_functions),
+            "proposals": [
+                {
+                    "rule_id": proposal.rule_id,
+                    "decision": proposal.decision,
+                    "suggested_name": proposal.suggested_name,
+                    "role": proposal.role,
+                    "confidence": proposal.confidence,
+                    "evidence": list(proposal.evidence),
+                }
+                for proposal in assessment.proposals
+            ],
+        }
+        for assessment in recognition_assessments
+        if assessment.function_start == function.start
+    ]
+    evidence["hardware_rule_assessments"] = rule_assessments or [
+        {"status": "not_identified", "note": "No local hardware rule set matched this function."}
+    ]
     return (
         "Suggest a hardware-related role and candidate name for this one firmware function. "
         "First inspect available skills with skill_list and load the relevant skill(s). Use "
@@ -379,6 +416,18 @@ class SilicoreDashboardApp(App[None]):
         min-width: 0;
         height: 1fr;
     }
+    Screen.compact #logs-column, Screen.compact #target-column {
+        min-height: 10;
+    }
+    Screen.compact #output-column {
+        min-height: 16;
+    }
+    Screen.compact #command, Screen.compact #agent-command,
+    Screen.compact #reverse-function-filter, Screen.compact #reverse-evidence-filter,
+    Screen.compact #reverse-export-path {
+        height: 1;
+        border: none;
+    }
     """
 
     BINDINGS = [("ctrl+q", "quit", "Quit"), ("ctrl+t", "toggle_dark", "toggle dark mode")]
@@ -399,6 +448,7 @@ class SilicoreDashboardApp(App[None]):
         self._analysis_provider = analysis_provider
         self._firmware_candidates: dict[int, tuple[str, dict[str, object], dict[str, Any]]] = {}
         self._transcript = AgentTranscript()
+        self._firmware_agent_calls: dict[str, str] = {}
         self._audit = AuditContextManager()
         self._agent_settings = agent
         self._audit_journal: ContextStore | None = None
@@ -518,8 +568,14 @@ class SilicoreDashboardApp(App[None]):
                     markup=False,
                 )
             with Vertical(id="output-column"):
-                yield Static("COMMAND OUTPUT", classes="panel-title")
-                yield RichLog(id="command-output", wrap=True, markup=False, highlight=False)
+                skills = self._agent_settings.skills_directory if self._agent_settings else None
+                journal = self._agent.conversation_store if self._agent is not None else None
+                persistent = (
+                    self._agent_settings is not None and self._agent_settings.store_path is not None
+                )
+                yield ReversePanel(
+                    self._firmware_workspace, skills, self.client, journal, persistent
+                )
             with Vertical(id="target-column"):
                 yield Static("CONNECTED TARGET", classes="panel-title")
                 yield RichLog(id="target-summary", wrap=True, markup=False, highlight=False)
@@ -548,6 +604,7 @@ class SilicoreDashboardApp(App[None]):
                     id="send-dump",
                     disabled=self._agent is None or not available(),
                 )
+                yield Button("Reverse review", id="reverse-open")
         yield Footer()
 
     async def on_mount(self) -> None:
@@ -555,6 +612,11 @@ class SilicoreDashboardApp(App[None]):
         self.query_one("#command", Input).focus()
         self.run_worker(self._connect_and_initialize(), group="connection")
         if self._agent is not None:
+            if self._agent_settings is not None and self._agent_settings.store_path is None:
+                self._append_output(
+                    "Agent conversations and local symbol names are in memory only; "
+                    "configure --llm-store FILE to keep them."
+                )
             self.refresh_credits()
             self.set_interval(_CREDITS_REFRESH_SECONDS, self.refresh_credits)
 
@@ -581,9 +643,20 @@ class SilicoreDashboardApp(App[None]):
     def on_resize(self, event: Resize) -> None:
         """Stack dashboard panels when the terminal is too narrow for columns."""
         if event.size.width < 92:
-            self.add_class("compact")
+            self.default_screen.add_class("compact")
         else:
-            self.remove_class("compact")
+            self.default_screen.remove_class("compact")
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        """Keep the central tab visible when panels are stacked."""
+        if (
+            event.tabbed_content.id == "central-tabs"
+            and event.pane.id != "central-output"
+            and self.default_screen.has_class("compact")
+        ):
+            self.query_one("#panels").scroll_to_widget(
+                self.query_one("#output-column"), top=True, force=True, animate=False
+            )
 
     def on_key(self, event: Key) -> None:
         """Use Up/Down for command history while the CLI input is focused."""
@@ -653,10 +726,13 @@ class SilicoreDashboardApp(App[None]):
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         """Submit the entered command to the server in a background worker."""
+        if event.input.id not in {"command", "agent-command"}:
+            return
         command = event.value.strip()
         event.input.value = ""
         if not command:
             return
+        self.query_one("#central-tabs", TabbedContent).active = "central-output"
         if event.input.id == "agent-command":
             self._dispatch_agent_input(command)
             return
@@ -701,6 +777,17 @@ class SilicoreDashboardApp(App[None]):
         """Send a selected manual dump only after the auditor's explicit action."""
         if event.button.id == "send-dump":
             self.run_worker(self._send_selected_dump(), group="agent")
+        elif event.button.id == "reverse-open":
+            self.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            self.run_worker(
+                self.query_one(ReversePanel).refresh_images(),
+                group="reverse-refresh",
+                exclusive=True,
+            )
+            if self.default_screen.has_class("compact"):
+                self.query_one("#panels").scroll_to_widget(
+                    self.query_one("#output-column"), top=True, force=True, animate=False
+                )
 
     async def _send_selected_dump(self) -> None:
         selected = self.query_one("#dump-select", Select).value
@@ -835,6 +922,41 @@ class SilicoreDashboardApp(App[None]):
 
     def _show_agent_event(self, event: AgentEvent) -> None:
         self._write_output(self._transcript.feed(event))
+        if isinstance(event, AgentPlan):
+            self._firmware_agent_calls = {
+                step.call.call_id: step.call.name
+                for step in event.plan.steps
+                if step.call.name
+                in {"firmware_dump_region", "firmware_analyze", "firmware_record_conclusion"}
+            }
+        elif isinstance(event, AgentToolResults):
+            for result in event.results:
+                if result.call_id in self._firmware_agent_calls and not result.is_error:
+                    try:
+                        envelope = json.loads(result.content)
+                        response = envelope.get("result") if isinstance(envelope, dict) else None
+                        image_id = response.get("image_id") if isinstance(response, dict) else None
+                    except json.JSONDecodeError as error:
+                        self._append_output(
+                            f"Cannot decode firmware operation result: {error}", error=True
+                        )
+                        image_id = None
+                    operation = self._firmware_agent_calls[result.call_id]
+                    if operation == "firmware_record_conclusion":
+                        if isinstance(image_id, str):
+                            self.query_one(ReversePanel).refresh_conclusions(image_id)
+                        else:
+                            self._append_output("Conclusion result has no image ID", error=True)
+                    else:
+                        self.run_worker(
+                            self.query_one(ReversePanel).refresh_images(
+                                image_id if isinstance(image_id, str) else None,
+                                analysis_ready=operation == "firmware_analyze",
+                            ),
+                            group="reverse-refresh",
+                            exclusive=True,
+                        )
+            self._firmware_agent_calls.clear()
         if isinstance(event, AgentGeneration):
             self._update_llm_usage()
 
@@ -1450,6 +1572,18 @@ class SilicoreDashboardApp(App[None]):
                         raise AnalysisError(
                             f"no hardware profile exists for function 0x{suggestion_address:x}"
                         )
+                    current_agent_settings = self._agent_settings
+                    if current_agent_settings is None:
+                        raise AnalysisError("Firmware suggestion agent settings are unavailable")
+                    if current_agent_settings.skills_directory is None:
+                        raise AnalysisError("Firmware suggestions require --llm-skills")
+                    skill_browser = SkillBrowser(current_agent_settings.skills_directory)
+                    rule_sets = await asyncio.to_thread(skill_browser.available_hardware_rules)
+                    assessments = tuple(
+                        assessment
+                        for rule_set in rule_sets
+                        for assessment in profile_hardware_functions(analysis, profile, rule_set)
+                    )
                     prompt = _firmware_suggestion_prompt(
                         analysis,
                         profile,
@@ -1457,10 +1591,8 @@ class SilicoreDashboardApp(App[None]):
                         function_profile,
                         target_metadata,
                         indirect_summary,
+                        assessments,
                     )
-                    current_agent_settings = self._agent_settings
-                    if current_agent_settings is None:
-                        raise AnalysisError("Firmware suggestion agent settings are unavailable")
                     prompt_limit = current_agent_settings.budget.max_prompt_chars
                     if len(prompt) > prompt_limit:
                         raise AnalysisError(

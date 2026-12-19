@@ -656,6 +656,59 @@ _TOOLS = (
 
 _FIRMWARE_TOOLS = (
     _Tool(
+        "firmware_record_conclusion",
+        "Record one unapproved model interpretation for an exact function entry or SVD "
+        "peripheral. Obtain the analysis_result_sha256 and, when relevant, svd_sha256 from "
+        "firmware_hardware_evidence first. Evidence must describe the observations supporting "
+        "the interpretation. This appends to the local journal; it never renames Ghidra or "
+        "approves an auditor annotation. Failed or omitted calls are not recorded.",
+        "local.firmware.record_conclusion",
+        (ActionEffect.PERSISTENT_CHANGE,),
+        (
+            _Parameter("image_id", "string", "Local firmware image ID.", max_length=36),
+            _Parameter("provider", "string", "Analysis provider ID.", max_length=64),
+            _Parameter("analysis_sha256", "string", "Exact analysis_result_sha256.", max_length=64),
+            _Parameter(
+                "entity_kind",
+                "string",
+                "Kind of interpreted item.",
+                choices=("function", "peripheral"),
+            ),
+            _Parameter(
+                "entity_id",
+                "string",
+                "Exact function entry in hexadecimal or exact SVD name.",
+                max_length=128,
+            ),
+            _Parameter(
+                "summary", "string", "Interpretation, explicitly qualified.", max_length=4000
+            ),
+            _Parameter(
+                "confidence",
+                "string",
+                "Model-assessed confidence.",
+                choices=("low", "medium", "high", "unknown"),
+            ),
+            _Parameter(
+                "evidence", "string", "Supporting observations and citations.", max_length=4000
+            ),
+            _Parameter(
+                "svd_sha256",
+                "string",
+                "Exact SVD digest from evidence, required for peripherals.",
+                False,
+                max_length=64,
+            ),
+            _Parameter(
+                "suggested_name",
+                "string",
+                "Optional unapproved function name suggestion.",
+                False,
+                max_length=256,
+            ),
+        ),
+    ),
+    _Tool(
         "firmware_list",
         "List up to 100 local firmware image IDs and address ranges. Use next_offset to "
         "fetch subsequent pages; does not return firmware bytes.",

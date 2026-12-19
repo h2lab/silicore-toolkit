@@ -430,5 +430,61 @@ an error rather than sending a silently truncated profile.
 The agent is asked to inspect applicable skills and retrieve relevant RAG
 documentation, then distinguish static facts, interpretations, and hypotheses
 with confidence and citations. Device-family knowledge is not hard-coded in
-the correlation engine. Suggestions are display-only: this command does not
-rename functions or modify Ghidra.
+the correlation engine. Local hardware-rule assessments from enabled skills
+are included as separate evidence in the prompt; a rule match is not a runtime
+observation. Suggestions are display-only: this command does not rename
+functions or modify Ghidra.
+
+For an agent-led investigation, the native `firmware_record_conclusion` tool
+can also append a model interpretation for an exact function entry or SVD
+peripheral to the dashboard journal. It requires the saved analysis digest
+from `firmware_hardware_evidence` and, for SVD-dependent interpretations, its
+SVD digest. The dashboard checks identities and displays the interpretations
+and their history in **Functions** and **Devices**. These are unapproved
+hypotheses, not changes to Ghidra or auditor-approved names. Free-text agent
+replies are not attributed retroactively; a model that does not call the tool
+does not populate the views. See [the dashboard workflow](server-dashboard.md#inspect-evidence-and-approve-names)
+for persistence and review instructions.
+
+## Hardware profiler and recognition skills
+
+`silicore_analysis.profile_hardware_functions` consumes a provider-neutral
+analysis, its SVD-correlation profile and a `HardwareRuleSet`. It returns an
+ordered per-function access profile, related function names from observed
+call references, evidence-backed name proposals, confidence, and an explicit
+`recognized`, `suggestion` or `not_identified` status. The engine does not
+load manufacturer data itself; `SkillBrowser.available_hardware_rules`
+discovers bounded `hardware-rules.json` files alongside validated skill
+manifests and supplies their generic rule contracts to the engine.
+
+The initial `stm32` skill applies only when the SVD device name matches
+`STM32*`. Its declarative rules cover RCC enable-register writes, GPIO
+configuration, UART/USART, SPI and I2C initialization, and common DMA setup
+registers. New device families can add a skill and rule file without adding
+vendor branches to the analysis engine. `firmware suggest` includes matching
+rule results in the evidence sent to the configured agent; the existing skill
+tools and pyGdbKnowledge retrieval remain responsible for manufacturer
+documentation and cited, device-specific interpretation.
+
+Rule results use observed operation order and register names, candidate SVD
+fields, related calls, and any snapshot reads used to reconstruct an address.
+Those snapshot values describe address-reconstruction provenance, not values
+written to or read from an MMIO register. The version-1 static-analysis
+contract does not carry direct MMIO data values. Static order and pattern
+matches remain hypotheses, not proof of execution.
+
+`apply_name_proposals` provides an explicit engine-level apply operation that
+returns a new immutable analysis and `NameAnnotation` records retaining the
+original names. `restore_name_proposals` restores those names only if the
+analysis identity and currently applied names still match, preventing a
+rollback from overwriting unrelated edits. These operations do not persist
+annotations or write to Ghidra. The dashboard's central reverse review tabs
+provide a separate, explicitly approved local annotation file and export.
+They can also show image-linked agent conversation history and store an
+auditor-entered name and note per function in the agent journal. That journal
+is persistent only when `--llm-store` is configured; the SQLite schema is
+migrated when an existing supported journal is opened. Session-level agent text
+is not automatically interpreted as a function-specific proposal. These local
+names are separate from the rule-annotation export. See
+[dashboard reverse workflows](server-dashboard.md#firmware-reverse-engineering-in-the-dashboard).
+It does not modify Ghidra or reinject annotations.

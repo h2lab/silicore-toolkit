@@ -10,6 +10,8 @@ from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
+import re
+import sqlite3
 from tempfile import mkdtemp
 import time
 from typing import Any
@@ -59,6 +61,7 @@ from .firmware_evidence import (
     firmware_evidence_page,
     firmware_indirect_page,
     load_firmware_analysis,
+    validate_svd_snapshot,
 )
 from .knowledge import KnowledgeClient, KnowledgeError
 from .memory import MemoryResultError, memory_bytes
@@ -66,6 +69,7 @@ from .project.elf import ElfError, ElfInspector
 from .skills import SkillBrowser, SkillError
 from .tools import PreparedCall, ToolCatalogue
 from .sources import SourceBrowser, SourceError
+from .store import ContextStore, FirmwareConclusionDraft, StoreError
 
 MAX_RESULT_BYTES = 64 * 1024
 _TRUNCATED = '"truncated": true}'
@@ -373,6 +377,7 @@ class ToolGateway:
         metrics: MetricsRecorder | None = None,
         firmware_workspace: FirmwareWorkspace | None = None,
         analysis_provider: AnalysisProvider | None = None,
+        store: ContextStore | None = None,
     ) -> None:
         """Bind transport, policy and an optional auditor UI with a finite deadline.
 
@@ -400,6 +405,7 @@ class ToolGateway:
         self._skills = skills
         self._firmware_workspace = firmware_workspace
         self._analysis_provider = analysis_provider
+        self._store = store
         self._firmware_candidates: _FirmwareCandidates | None = None
         self._catalogue = ToolCatalogue(
             include_knowledge=knowledge is not None,
@@ -425,7 +431,7 @@ class ToolGateway:
         Failures during dispatch yield an error result and stop the chain without
         retry. Context/policy blocks raise GatewayError with earlier results.
         Cancellation propagates and never implies rollback of target operations.
-        ``session`` and ``round_index`` only label the recorded metrics.
+        ``session`` also identifies the journal owner of a recorded interpretation.
         """
         trace = _Trace(self._metrics, session, round_index)
         with trace.span("gateway.execute", steps=len(plan.steps)) as span:
@@ -847,6 +853,7 @@ class ToolGateway:
                     }
                     if call.name in (
                         "firmware_list",
+                        "firmware_record_conclusion",
                         "firmware_hardware_evidence",
                         "firmware_dump_candidates",
                         "firmware_dump_region",
@@ -859,7 +866,7 @@ class ToolGateway:
                         try:
                             with trace.span("gateway.call", kind="firmware", **labels):
                                 firmware_result = await self._firmware_operation(
-                                    call, context, target_epoch
+                                    call, context, target_epoch, trace.session
                                 )
                         except TimeoutError:
                             detail = (
@@ -881,6 +888,8 @@ class ToolGateway:
                             OSError,
                             ConnectionClosed,
                             ValueError,
+                            StoreError,
+                            sqlite3.Error,
                         ) as error:
                             results.append(
                                 _failure(call.call_id, f"firmware operation failed: {error}")
@@ -1339,11 +1348,16 @@ class ToolGateway:
         return bound_sheet(evidence)
 
     async def _firmware_operation(
-        self, call: PreparedCall, context: TargetContext, target_epoch: int
+        self, call: PreparedCall, context: TargetContext, target_epoch: int, session: str | None
     ) -> JsonObject:
         workspace = self._firmware_workspace
         if workspace is None:
             raise ValueError("firmware workspace is unavailable")
+        if call.name == "firmware_record_conclusion":
+            return await asyncio.wait_for(
+                self._record_firmware_conclusion(call, workspace, context, session),
+                timeout=call.timeout,
+            )
         if call.name == "firmware_hardware_evidence":
             return await asyncio.wait_for(
                 self._firmware_hardware_evidence(call, workspace, context), timeout=call.timeout
@@ -1432,6 +1446,99 @@ class ToolGateway:
             "status": acquired["status"],
             "readable_segments": len(acquired["segments"]),
             "unreadable_blocks": acquired["unreadable"],
+        }
+
+    async def _record_firmware_conclusion(
+        self,
+        call: PreparedCall,
+        workspace: FirmwareWorkspace,
+        context: TargetContext,
+        session: str | None,
+    ) -> JsonObject:
+        if self._store is None or session is None:
+            raise ValueError("an active conversation journal is required to record conclusions")
+        arguments = call.tool_call().arguments
+        image_id = arguments["image_id"]
+        provider = arguments["provider"]
+        digest = arguments["analysis_sha256"]
+        kind = arguments["entity_kind"]
+        entity_id = arguments["entity_id"]
+        summary = arguments["summary"]
+        confidence = arguments["confidence"]
+        evidence = arguments["evidence"]
+        svd_digest = arguments.get("svd_sha256", "")
+        suggested_name = arguments.get("suggested_name", "")
+        if (
+            not isinstance(image_id, str)
+            or not isinstance(provider, str)
+            or not isinstance(digest, str)
+            or not isinstance(kind, str)
+            or not isinstance(entity_id, str)
+            or not isinstance(summary, str)
+            or not isinstance(confidence, str)
+            or not isinstance(evidence, str)
+            or not isinstance(svd_digest, str)
+            or not isinstance(suggested_name, str)
+        ):
+            raise ValueError("invalid conclusion arguments")
+        if kind == "peripheral" and (not svd_digest or suggested_name):
+            raise ValueError("peripherals require an SVD digest and cannot have a suggested name")
+        images = await asyncio.to_thread(workspace.list_images)
+        image = next((item for item in images if item.image_id == image_id), None)
+        if image is None:
+            raise ValueError(f"firmware image not found: {image_id}")
+        analysis, actual_digest = await asyncio.to_thread(load_firmware_analysis, image, provider)
+        if digest != actual_digest:
+            raise ValueError("analysis digest changed; request fresh evidence")
+        if kind == "function":
+            if re.fullmatch(r"0[xX][0-9a-fA-F]{1,16}", entity_id) is None:
+                raise ValueError("function identity must be an exact hexadecimal entry address")
+            address = int(entity_id, 16)
+            if not any(function.start == address for function in analysis.functions):
+                raise ValueError("function entry is not present in the analysis")
+            entity_id = f"0x{address:x}"
+        if svd_digest:
+            response = await self._client.request(
+                "svd.correlation_snapshot", {"timeout": call.timeout}, timeout=call.timeout + 5
+            )
+            device, actual_svd = validate_svd_snapshot(response)
+            if actual_svd != svd_digest:
+                raise ValueError("SVD digest changed; request fresh evidence")
+            peripherals = device.get("peripherals")
+            if kind == "peripheral" and (
+                not isinstance(peripherals, dict) or entity_id not in peripherals
+            ):
+                raise ValueError("peripheral is not present in the SVD")
+        _, final_digest = await asyncio.to_thread(load_firmware_analysis, image, provider)
+        if final_digest != digest:
+            raise ValueError("analysis changed while recording; request fresh evidence")
+        if svd_digest:
+            response = await self._client.request(
+                "svd.correlation_snapshot", {"timeout": call.timeout}, timeout=call.timeout + 5
+            )
+            _, final_svd = validate_svd_snapshot(response)
+            if final_svd != svd_digest:
+                raise ValueError("SVD changed while recording; request fresh evidence")
+        if await fetch_target_context(self._client) != context:
+            raise ValueError("target context changed while recording; request fresh evidence")
+        conclusion = FirmwareConclusionDraft(
+            image_id,
+            digest,
+            svd_digest,
+            kind,
+            entity_id,
+            summary,
+            confidence,
+            evidence,
+            suggested_name,
+        )
+        record_id = self._store.save_firmware_conclusion(session, context.context_id, conclusion)
+        return {
+            "image_id": image_id,
+            "conclusion_id": record_id,
+            "entity_kind": kind,
+            "entity_id": entity_id,
+            "status": "recorded_unapproved",
         }
 
     async def _firmware_hardware_evidence(

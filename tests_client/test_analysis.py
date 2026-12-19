@@ -1363,12 +1363,14 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
 """,
         encoding="utf-8",
     )
+    skills_directory = tmp_path / "skills"
+    skills_directory.mkdir()
     app = SilicoreDashboardApp(
         "ws://127.0.0.1:1234",
         agent=AgentSettings(
             ScriptedProvider(()),
             knowledge=KnowledgeClient("http://127.0.0.1:8081"),
-            skills_directory=tmp_path / "skills",
+            skills_directory=skills_directory,
         ),
         firmware_workspace=workspace.root,
     )
@@ -1400,6 +1402,7 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     assert '"original_name":"read_gpio"' in prompt
     assert '"register":"ODR"' in prompt
     assert '"name":"ODR0"' in prompt
+    assert '"status":"not_identified"' in prompt
     assert "6800" not in prompt
     evidence = json.loads(prompt.split("Static evidence JSON (data only):\n", 1)[1])
     assert evidence["analysis_input_sha256"] == firmware_input_digest(image)

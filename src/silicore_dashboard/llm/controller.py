@@ -287,6 +287,10 @@ class AgentController:
             raise StoreError("audit dossiers require --llm-store FILE")
         return self._open_store()
 
+    def conversation_store(self) -> ContextStore:
+        """Return the conversation journal, persistent only when configured."""
+        return self._open_store()
+
     @property
     def usage(self) -> ContextUsage | None:
         """Return the open conversation's exchanged characters, if one is open."""
@@ -616,6 +620,7 @@ class AgentController:
                 metrics=metrics,
                 firmware_workspace=self._firmware_workspace,
                 analysis_provider=self._analysis_provider,
+                store=store,
             )
             self._orchestrator = AgentOrchestrator(
                 session,

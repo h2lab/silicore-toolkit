@@ -86,6 +86,207 @@ The command prompt retains the last 40 submitted commands. Use `Up` and `Down`
 to browse them; enter `history` to list the retained commands in the output
 panel. This history is local to the client session.
 
+## Firmware reverse engineering in the dashboard
+
+The firmware workspace is local to the dashboard. Acquisition requires a
+connected, stopped target, but importing an existing image, viewing saved
+analysis and correlating it with a local SVD do not. Open **Reverse review**
+at the bottom of the dashboard to select the central **Firmware** tab, even
+when the server is disconnected. The central panel retains the **Output** tab
+alongside the reverse views; the target and log panels remain available. On a
+narrow terminal the panels stack vertically. Focus the tab bar and use the
+left and right arrow keys to reach tabs outside the visible width. The
+dashboard reports a connection failure when offline, but local operations
+remain available. Submitting a command or agent request selects **Output** so
+its response remains visible. `--firmware-workspace DIR` selects the local
+workspace.
+
+### Example: capture a target's declared Flash
+
+Start the dashboard with a compatible local Ghidra installation:
+
+```console
+silicore-dashboard ws://localhost:1234 \
+  --firmware-workspace ./firmware-workspace \
+  --enable-ghidra --ghidra-home /opt/ghidra
+```
+
+In the dashboard command prompt, with the target halted:
+
+```text
+memmap discover --verify
+memmap show
+firmware candidates
+firmware dump 0
+firmware list
+firmware analyze IMAGE_ID
+firmware correlate IMAGE_ID ghidra-v1.json ./stm32u5.svd
+```
+
+Replace `0` with an index actually reported as **qualified**, `IMAGE_ID` with
+the identifier printed by `firmware dump`, and the SVD path with the correct
+local device file. Endpoint verification is not proof that the entire Flash
+range exists. Dumping is explicitly requested, block reads may fail, and the
+manifest records missing ranges rather than inventing bytes. Analysis cannot
+recover code from unreadable regions. For a dump lacking sufficient
+architecture metadata, restart with the correct `--ghidra-language`, for
+example `--ghidra-language ARM:LE:32:v8-m` only when appropriate for the
+actual target.
+
+### Example: analyze an ELF or BIN without a target
+
+For an ELF, start the dashboard with `--enable-ghidra` as above, then enter:
+
+```text
+firmware import ./build/firmware.elf
+firmware list
+firmware analyze IMAGE_ID
+firmware functions IMAGE_ID Reset
+firmware decompile IMAGE_ID 0x08001000
+```
+
+Use the address of an actual listed function in place of `0x08001000`.
+For a raw binary, provide its actual load address and a Ghidra language
+appropriate to the binary:
+
+```console
+silicore-dashboard --enable-ghidra --ghidra-home /opt/ghidra \
+  --ghidra-language ARM:LE:32:v7 --firmware-workspace ./firmware-workspace
+```
+
+```text
+firmware import ./firmware.bin --address 0x08000000
+firmware list
+firmware analyze IMAGE_ID
+firmware resolve-indirect IMAGE_ID
+firmware correlate IMAGE_ID ghidra-v1.json ./stm32u5.svd --include-indirect
+```
+
+The address and language above are examples, not defaults to assume. The
+optional indirect scan reconstructs addresses from static data and snapshot
+values; it is bounded and may miss accesses. ELF, BIN and dump identities
+are checked against saved analysis before review. Existing saved results can
+be reviewed without enabling Ghidra. Importing and inspecting an image does
+not establish that a connected target runs that image.
+
+### Inspect evidence and approve names
+
+Click **Reverse review**, expand **Image and sources** in the central
+**Firmware** tab if necessary, select the image and enter its provider identifier
+(`ghidra` for the standard provider). Enter a local SVD path or tick **Use
+connected target SVD**, then click **Load**. Do not select both SVD sources.
+The target SVD is retrieved from the server, not from its filesystem path.
+The settings collapse after a successful load; reopen them to change inputs.
+Opening the review refreshes the image list, as do successful agent dump and
+analysis operations. A new image is selected when no image is selected; an
+existing review is not replaced. If the selected image has no saved analysis
+yet, **Load** displays its manifest and says that analysis is still needed.
+**Refresh** also lists images created outside this dashboard. The SVD and
+skills path are optional; leave them empty to inspect the image manifest
+and provider-exported functions without hardware correlation. To use the
+supplied STM32 recognition rules without enabling an LLM, enter the absolute
+path to the project's `skills` directory in **Skills directory**. With an
+installed package, use its installed
+`share/silicore-toolkit/skills` directory, or enable `--llm-skills` to
+prepopulate it. Tick **Indirect** only after `firmware resolve-indirect`
+completed for the same image and analysis.
+
+The tabs show:
+
+- **Firmware**: manifest, artifacts, regions, unreadable blocks and hashes.
+- **Functions**: filter by name or hexadecimal entry address, select a function,
+  and inspect its instructions, calls, recovered CFG blocks and recorded LLM
+  interpretations. **Show evidence** switches to that function's evidence.
+- **Devices** and **Registers**: SVD-correlated peripheral and register activity
+  per function; **Devices** also shows recorded LLM interpretations of peripherals.
+- **Evidence**: instruction addresses, operations, candidate fields, mapping
+  confidence, reconstruction provenance and unmatched references. Filter by
+  function, address, peripheral or register; **Previous** and **Next** browse
+  all matching entries, 100 per page.
+- **Proposals**: rule decisions, suggested names, confidence and supporting
+  evidence. With no applicable skill there are no automatic proposals.
+- **Approved**: the saved annotations and original names.
+- **Agent**: paginated journal entries from conversations with successful
+  observations of this image. A conversation may also discuss other images;
+  arbitrary conversation text is not automatically attributed to individual functions.
+- **Symbols**: save an auditor-selected local name and a note for the function
+  selected in **Functions**. The original Ghidra name remains visible, and the
+  local name can also be used in the function filter.
+
+For example, ask the agent to analyze the dumped image, correlate it with the
+loaded target SVD, and explain functions that configure `GPIOA`. After approval
+of evidence disclosure, the agent can use `firmware_record_conclusion` to record
+each interpretation against an exact function entry or peripheral. Load the same
+image and SVD in **Firmware**: **Functions** and **Devices** refresh as
+conclusions arrive. Each entry is explicitly an unapproved LLM interpretation,
+with its evidence, confidence, date, provider, session and context. The newest
+entry and prior, potentially contradictory entries are retained. A different or
+unloaded SVD is marked historical, not treated as the loaded snapshot. Function
+name suggestions are not applied automatically. Inspect the register evidence
+and linked **Agent** conversation; if a suggestion is supported, enter the
+chosen name and rationale in **Symbols**.
+
+The agent must actually call the recording tool: ordinary responses and older
+conversation text are not mined for conclusions. The views state when no
+structured conclusion is recorded; failed tool calls are reported in the agent
+transcript. The model may omit a call, so the views are not guaranteed to contain
+every conclusion from the conversation. The journal, conclusions and local names
+persist only when the dashboard was started with `--llm-store FILE`; otherwise
+they are lost when it closes. Protect that SQLite
+file: it contains conversation data, including potentially sensitive evidence.
+Names and notes are bound to the exact saved analysis, SVD and indirect-scan
+digests; changed inputs require a new review. Recorded LLM conclusions are
+bound to the saved analysis digest and, when used, the canonical SVD model digest;
+they never modify Ghidra, approved annotations or local auditor names.
+
+For example, if the evidence contains writes to `GPIOA.MODER` and
+`GPIOA.OTYPER`, the STM32 skill may propose `configure_gpioa`. Confirm that
+the SVD matches the device, inspect the function and evidence, then select
+that exact proposal in **Proposals** and click **Approve**. The button saves a
+local annotation; it does not rename a live function or modify Ghidra.
+**Remove** removes the selected function's saved annotation. In **Approved**,
+enter a new filename and click **Export approved** to write JSON; an existing
+file is never overwritten. The workspace copy is retained in
+`analysis/PROVIDER-annotations-v1.json`, including original names and the
+analysis/SVD digests. A changed image, analysis or SVD requires reloading and
+invalidates annotations tied to the previous snapshot. If the saved
+annotations belong to a different snapshot, loading reports an error. Preserve
+or move the annotation file elsewhere before reviewing the new snapshot; restore
+it only with its original inputs. Do not edit the recorded digests to bypass
+this check.
+
+The current review tabs do not reinject annotations into Ghidra; the
+export is for external review. **Symbols** entries are kept separately in the
+SQLite journal and are not included in the rule-annotation JSON export.
+Before saving a rule approval or local symbol against a target SVD, the
+dashboard rechecks the target context and SVD digest. Static references and field candidates do not
+prove that a register or field is accessed at runtime. Rule matches and
+confidence are interpretations, not proof of a function's role.
+
+### Optional documentation-assisted interpretation
+
+To ask an enabled agent for an interpretation with local skills and
+pyGdbKnowledge, start with the appropriate provider and knowledge service:
+
+```console
+silicore-dashboard ws://localhost:1234 --llm openai --llm-skills \
+  --knowledge-url http://127.0.0.1:8081
+```
+
+Configure the provider as described in [LLM usage](llm-usage.md), then, with
+the dashboard connected, request a single function:
+
+```text
+firmware suggest IMAGE_ID ghidra-v1.json ./stm32u5.svd 0x08001000
+```
+
+The command discloses the selected function's static evidence to the
+configured model and asks it to consult the skills and relevant documentation.
+Review its citations and distinguish facts, interpretations and hypotheses;
+LLM suggestions are display-only and are not automatically approved. See
+[firmware acquisition and analysis](firmware-analysis.md) for precise
+prerequisites, privacy implications, supported formats and limitations.
+
 ## Workspace file transfers
 
 Enter `upload <file>` to copy a local file into the server workspace,
