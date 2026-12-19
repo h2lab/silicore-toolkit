@@ -351,6 +351,18 @@ class ProtectionPolicy:
                 PolicyOutcome.ALLOW,
                 ("local firmware image identifiers and metadata are disclosed to the provider",),
             )
+        if call.name == "firmware_record_conclusion":
+            if (
+                "svd_sha256" in call.tool_call().arguments
+                and "svd_peripherals" in self._denied_tools
+            ):
+                return PolicyDecision(
+                    PolicyOutcome.DENY, ("underlying SVD metadata is prohibited",)
+                )
+            return PolicyDecision(
+                PolicyOutcome.ALLOW,
+                ("appends an unapproved interpretation to the local conversation journal",),
+            )
         if call.name == "firmware_hardware_evidence":
             view = call.tool_call().arguments["view"]
             if (

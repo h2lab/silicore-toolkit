@@ -9,6 +9,7 @@ from enum import StrEnum, auto
 import json
 import math
 from pathlib import Path
+import re
 import sqlite3
 from types import TracebackType
 from typing import Self
@@ -18,7 +19,7 @@ from .context import parse_target_context
 from .contracts import ContextFact, JsonObject, JsonValue, TargetContext
 
 _APPLICATION_ID = 0x5047444C
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 4
 _SCHEMA = (
     """CREATE TABLE sessions (
         session_id TEXT PRIMARY KEY,
@@ -57,6 +58,29 @@ _AUDIT_SCHEMA = (
         PRIMARY KEY (audit_id, sequence), UNIQUE (audit_id, context_key)
     )""",
 )
+_REVERSE_SCHEMA = (
+    """CREATE TABLE reverse_symbols (
+        image_id TEXT NOT NULL, analysis_sha256 TEXT NOT NULL,
+        svd_sha256 TEXT NOT NULL, indirect_sha256 TEXT NOT NULL,
+        address TEXT NOT NULL, original_name TEXT NOT NULL,
+        label TEXT NOT NULL, note TEXT NOT NULL, updated_at TEXT NOT NULL,
+        PRIMARY KEY (image_id, analysis_sha256, svd_sha256, indirect_sha256, address)
+    )""",
+)
+_CONCLUSION_SCHEMA = (
+    """CREATE TABLE firmware_conclusions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL, context_id TEXT NOT NULL,
+        image_id TEXT NOT NULL, analysis_sha256 TEXT NOT NULL, svd_sha256 TEXT NOT NULL,
+        entity_kind TEXT NOT NULL, entity_id TEXT NOT NULL,
+        summary TEXT NOT NULL, confidence TEXT NOT NULL, evidence TEXT NOT NULL,
+        suggested_name TEXT NOT NULL, created_at TEXT NOT NULL,
+        FOREIGN KEY (session_id, context_id)
+            REFERENCES contexts(session_id, context_id) ON DELETE CASCADE
+    )""",
+    """CREATE INDEX firmware_conclusions_image
+       ON firmware_conclusions(image_id, analysis_sha256, entity_kind, entity_id, id)""",
+)
 
 
 class StoreError(RuntimeError):
@@ -93,6 +117,52 @@ class HistoryEntry:
     context_id: str
     kind: EntryKind
     payload: JsonObject
+    created_at: str
+
+
+@dataclass(frozen=True)
+class ReverseSymbol:
+    """Auditor-owned name and notes tied to an exact analysis snapshot."""
+
+    address: str
+    original_name: str
+    label: str
+    note: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class FirmwareConclusionDraft:
+    """Model-produced interpretation bound to verified firmware identities."""
+
+    image_id: str
+    analysis_sha256: str
+    svd_sha256: str
+    entity_kind: str
+    entity_id: str
+    summary: str
+    confidence: str
+    evidence: str
+    suggested_name: str
+
+
+@dataclass(frozen=True)
+class FirmwareConclusion:
+    """One retained interpretation with its session and context provenance."""
+
+    id: int
+    session_id: str
+    context_id: str
+    provider_id: str
+    image_id: str
+    analysis_sha256: str
+    svd_sha256: str
+    entity_kind: str
+    entity_id: str
+    summary: str
+    confidence: str
+    evidence: str
+    suggested_name: str
     created_at: str
 
 
@@ -170,8 +240,13 @@ class ContextStore:
             application = self._connection.execute("PRAGMA application_id").fetchone()[0]
             if version == _SCHEMA_VERSION and application == _APPLICATION_ID:
                 return
-            if version == 1 and application == _APPLICATION_ID:
-                for statement in _AUDIT_SCHEMA:
+            if version in (1, 2, 3) and application == _APPLICATION_ID:
+                statements: tuple[str, ...] = _CONCLUSION_SCHEMA
+                if version <= 2:
+                    statements = (*_REVERSE_SCHEMA, *statements)
+                if version == 1:
+                    statements = (*_AUDIT_SCHEMA, *statements)
+                for statement in statements:
                     self._connection.execute(statement)
                 self._connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 return
@@ -182,7 +257,7 @@ class ContextStore:
                 raise StoreError(
                     f"unsupported conversation database: application={application}, version={version}"
                 )
-            for statement in (*_SCHEMA, *_AUDIT_SCHEMA):
+            for statement in (*_SCHEMA, *_AUDIT_SCHEMA, *_REVERSE_SCHEMA, *_CONCLUSION_SCHEMA):
                 self._connection.execute(statement)
             self._connection.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
             self._connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
@@ -341,6 +416,156 @@ class ContextStore:
             (limit, offset),
         )
         return tuple(StoredSession(**dict(row)) for row in rows)
+
+    def firmware_sessions(self, image_id: str) -> tuple[StoredSession, ...]:
+        """Find conversations with successful tool observations about an image."""
+        _identifier(image_id, "image_id")
+        rows = self._connection.execute(
+            """SELECT DISTINCT s.* FROM sessions s JOIN entries e ON e.session_id = s.session_id
+               WHERE (
+                   e.kind = 'tool_result'
+                   AND json_extract(e.payload, '$.is_error') = 0
+                   AND CASE WHEN json_valid(json_extract(e.payload, '$.content'))
+                       THEN json_extract(json_extract(e.payload, '$.content'), '$.result.image_id')
+                       END = ?
+               ) OR (
+                   e.kind = 'tool_call'
+                   AND json_extract(e.payload, '$.arguments.image_id') = ?
+                   AND EXISTS (
+                       SELECT 1 FROM entries r
+                       WHERE r.session_id = e.session_id AND r.kind = 'tool_result'
+                       AND json_extract(r.payload, '$.call_id') = json_extract(e.payload, '$.call_id')
+                       AND json_extract(r.payload, '$.is_error') = 0
+                       AND r.sequence > e.sequence
+                       AND NOT EXISTS (
+                           SELECT 1 FROM entries n WHERE n.session_id = e.session_id
+                           AND n.kind = 'tool_call' AND n.sequence > e.sequence
+                           AND n.sequence < r.sequence
+                           AND json_extract(n.payload, '$.call_id') = json_extract(e.payload, '$.call_id')
+                       )
+                   )
+               ) ORDER BY s.created_at, s.session_id""",
+            (image_id, image_id),
+        )
+        return tuple(StoredSession(**dict(row)) for row in rows)
+
+    def save_firmware_conclusion(
+        self, session_id: str, context_id: str, conclusion: FirmwareConclusionDraft
+    ) -> int:
+        """Append a model interpretation without modifying an approved symbol."""
+        self.get_context(session_id, context_id)
+        if (
+            not conclusion.image_id.strip()
+            or re.fullmatch(r"[0-9a-f]{64}", conclusion.analysis_sha256) is None
+            or conclusion.svd_sha256
+            and re.fullmatch(r"[0-9a-f]{64}", conclusion.svd_sha256) is None
+            or conclusion.entity_kind not in {"function", "peripheral"}
+            or not conclusion.entity_id.strip()
+            or not conclusion.summary.strip()
+            or not conclusion.evidence.strip()
+            or conclusion.confidence not in {"low", "medium", "high", "unknown"}
+            or len(conclusion.entity_id) > 128
+            or len(conclusion.summary) > 4000
+            or len(conclusion.evidence) > 4000
+            or len(conclusion.suggested_name) > 256
+        ):
+            raise ValueError("invalid firmware conclusion")
+        with self._connection:
+            cursor = self._connection.execute(
+                """INSERT INTO firmware_conclusions (
+                    session_id, context_id, image_id, analysis_sha256, svd_sha256,
+                    entity_kind, entity_id, summary, confidence, evidence, suggested_name,
+                    created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    context_id,
+                    conclusion.image_id,
+                    conclusion.analysis_sha256,
+                    conclusion.svd_sha256,
+                    conclusion.entity_kind,
+                    conclusion.entity_id,
+                    conclusion.summary,
+                    conclusion.confidence,
+                    conclusion.evidence,
+                    conclusion.suggested_name,
+                    _now(),
+                ),
+            )
+            if cursor.lastrowid is None:
+                raise StoreError("firmware conclusion was not saved")
+            return cursor.lastrowid
+
+    def firmware_conclusions(
+        self, image_id: str, analysis_sha256: str
+    ) -> tuple[FirmwareConclusion, ...]:
+        """Read all model interpretations for one verified saved analysis."""
+        _identifier(image_id, "image_id")
+        _identifier(analysis_sha256, "analysis_sha256")
+        rows = self._connection.execute(
+            """SELECT c.*, s.provider_id FROM firmware_conclusions c
+               JOIN sessions s ON s.session_id = c.session_id
+               WHERE c.image_id = ? AND c.analysis_sha256 = ? ORDER BY c.id DESC LIMIT 10001""",
+            (image_id, analysis_sha256),
+        ).fetchall()
+        if len(rows) > 10000:
+            raise StoreError("too many firmware conclusions to display; archive the journal")
+        return tuple(FirmwareConclusion(**dict(row)) for row in rows)
+
+    def reverse_symbols(
+        self, image_id: str, analysis_sha256: str, svd_sha256: str, indirect_sha256: str
+    ) -> tuple[ReverseSymbol, ...]:
+        """Read auditor symbols for one exact image and evidence snapshot."""
+        _identifier(image_id, "image_id")
+        _identifier(analysis_sha256, "analysis_sha256")
+        rows = self._connection.execute(
+            """SELECT address, original_name, label, note, updated_at FROM reverse_symbols
+               WHERE image_id = ? AND analysis_sha256 = ? AND svd_sha256 = ?
+               AND indirect_sha256 = ? ORDER BY address""",
+            (image_id, analysis_sha256, svd_sha256, indirect_sha256),
+        )
+        return tuple(ReverseSymbol(**dict(row)) for row in rows)
+
+    def save_reverse_symbol(
+        self,
+        image_id: str,
+        analysis_sha256: str,
+        svd_sha256: str,
+        indirect_sha256: str,
+        address: str,
+        original_name: str,
+        label: str,
+        note: str,
+    ) -> None:
+        """Store an auditor label and note without modifying the firmware or Ghidra."""
+        for value, name in (
+            (image_id, "image_id"),
+            (analysis_sha256, "analysis_sha256"),
+            (address, "address"),
+            (original_name, "original_name"),
+            (label, "label"),
+        ):
+            _identifier(value, name)
+        if not isinstance(note, str) or len(label) > 256 or len(note) > 16_000:
+            raise ValueError("symbol label or note exceeds its allowed size")
+        with self._connection:
+            self._connection.execute(
+                """INSERT INTO reverse_symbols VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(image_id, analysis_sha256, svd_sha256, indirect_sha256, address)
+                   DO UPDATE SET original_name = excluded.original_name, label = excluded.label,
+                       note = excluded.note, updated_at = excluded.updated_at""",
+                (
+                    image_id,
+                    analysis_sha256,
+                    svd_sha256,
+                    indirect_sha256,
+                    address,
+                    original_name,
+                    label,
+                    note,
+                    _now(),
+                ),
+            )
 
     def save_context(self, session_id: str, context: TargetContext) -> None:
         """Register and select a snapshot, rejecting reuse of an ID for different facts."""

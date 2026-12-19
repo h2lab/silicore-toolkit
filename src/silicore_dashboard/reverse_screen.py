@@ -4,9 +4,12 @@
 """Dashboard tabs for local firmware-analysis evidence."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import asdict
 import json
 from pathlib import Path
+import re
+import sqlite3
 
 from rich.text import Text
 from textual.app import ComposeResult
@@ -27,17 +30,24 @@ from silicore_analysis import FunctionHardwareAssessment
 
 from .analysis import AnalysisError
 from .firmware import FirmwareImage, FirmwareWorkspace
+from .llm.context import RpcRequester, fetch_target_context
 from .llm.contracts import JsonObject
+from .llm.firmware_evidence import validate_svd_snapshot
+from .llm.store import ContextStore, FirmwareConclusion, HistoryEntry, ReverseSymbol, StoreError
 from .reverse import (
     ReverseSnapshot,
+    TargetSvd,
     approve_proposal,
     export_annotations,
     load_reverse_snapshot,
     read_annotations,
     remove_annotation,
+    verify_reverse_snapshot,
 )
+from .rpc import RpcError
 
 _EVIDENCE_PAGE_SIZE = 100
+_JOURNAL_PAGE_SIZE = 20
 
 
 class ReversePanel(Vertical):
@@ -55,11 +65,26 @@ class ReversePanel(Vertical):
     ReversePanel #reverse-settings { height: auto; }
     """
 
-    def __init__(self, workspace: FirmwareWorkspace, skills_directory: Path | None) -> None:
+    def __init__(
+        self,
+        workspace: FirmwareWorkspace,
+        skills_directory: Path | None,
+        client: RpcRequester | None = None,
+        journal: Callable[[], ContextStore] | None = None,
+        journal_persistent: bool = False,
+    ) -> None:
         super().__init__()
         self._workspace = workspace
         self._skills_directory = skills_directory
+        self._client = client
+        self._journal = journal
+        self._journal_persistent = journal_persistent
+        self._journal_cursors = [0]
+        self._journal_entries: tuple[HistoryEntry, ...] = ()
+        self._symbols: dict[str, ReverseSymbol] = {}
+        self._conclusions: tuple[FirmwareConclusion, ...] = ()
         self._images: tuple[FirmwareImage, ...] = ()
+        self._image: FirmwareImage | None = None
         self._snapshot: ReverseSnapshot | None = None
         self._proposals: list[tuple[FunctionHardwareAssessment, int]] = []
         self._evidence: list[tuple[str, str]] = []
@@ -77,6 +102,7 @@ class ReversePanel(Vertical):
                         value="ghidra", placeholder="Analysis provider", id="reverse-provider"
                     )
                     yield Input(placeholder="Local SVD path (optional)", id="reverse-svd")
+                    yield Checkbox("Use connected target SVD", id="reverse-target-svd")
                     yield Input(
                         value=str(self._skills_directory) if self._skills_directory else "",
                         placeholder="Skills directory (optional)",
@@ -157,6 +183,26 @@ class ReversePanel(Vertical):
                     min_width=1,
                     auto_scroll=False,
                 )
+            with TabPane("Agent", id="reverse-tab-agent"):
+                yield Static(
+                    "Session-level observations may concern multiple images; verify provenance.",
+                    classes="reverse-count",
+                )
+                yield Select[str]([], prompt="Select an agent session", id="reverse-agent-session")
+                with Horizontal(classes="reverse-row"):
+                    yield Button("Refresh", id="reverse-agent-refresh")
+                    yield Button("Previous", id="reverse-agent-previous")
+                    yield Button("Next", id="reverse-agent-next")
+                yield Static("", id="reverse-agent-count", classes="reverse-count")
+                yield RichLog(
+                    id="reverse-agent-view", wrap=True, markup=False, min_width=1, auto_scroll=False
+                )
+            with TabPane("Symbols", id="reverse-tab-symbols"):
+                yield Static("Select a function in Functions.", id="reverse-symbol-current")
+                yield Input(placeholder="Local name", id="reverse-symbol-name")
+                yield Input(placeholder="Note / source (optional)", id="reverse-symbol-note")
+                yield Button("Save local name", id="reverse-symbol-save")
+                yield Static("Names are local to the journal; Ghidra is not modified.")
         yield Static("Select an image in Firmware.", id="reverse-status", markup=False)
 
     async def on_mount(self) -> None:
@@ -166,15 +212,53 @@ class ReversePanel(Vertical):
     def _status(self, message: str) -> None:
         self.query_one("#reverse-status", Static).update(message)
 
-    async def _refresh_images(self) -> None:
-        self._clear_review()
+    async def _refresh_images(self) -> bool:
+        selector = self.query_one("#reverse-image", Select)
+        selected = selector.value
         try:
-            self._images = tuple(await asyncio.to_thread(self._workspace.list_images))
-            selector = self.query_one("#reverse-image", Select)
-            selector.set_options([(item.image_id, item.image_id) for item in self._images])
-            self._status(f"{len(self._images)} image(s) in {self._workspace.root}")
+            images = tuple(await asyncio.to_thread(self._workspace.list_images))
         except (OSError, ValueError) as error:
             self._status(f"Cannot list images: {error}")
+            return False
+        self._images = images
+        selector.set_options([(item.image_id, item.image_id) for item in images])
+        if any(item.image_id == selected for item in images):
+            selector.value = selected
+        elif self._snapshot is not None:
+            self._clear_review()
+        self._status(f"{len(images)} image(s) in {self._workspace.root}")
+        return True
+
+    async def refresh_images(
+        self, image_id: str | None = None, analysis_ready: bool = False
+    ) -> None:
+        """Refresh images and select a newly acquired image if none is selected."""
+        if not await self._refresh_images():
+            return
+        selector = self.query_one("#reverse-image", Select)
+        if (
+            image_id is not None
+            and selector.value is Select.NULL
+            and any(image.image_id == image_id for image in self._images)
+        ):
+            selector.value = image_id
+        if analysis_ready and image_id is not None and selector.value == image_id:
+            if self._snapshot is not None:
+                self._status("Analysis updated; reload the review to use the new result.")
+            else:
+                try:
+                    await self._load()
+                except (
+                    OSError,
+                    ValueError,
+                    AnalysisError,
+                    RpcError,
+                    ConnectionError,
+                    TimeoutError,
+                    StoreError,
+                    sqlite3.Error,
+                ) as error:
+                    self._status(f"Cannot load completed analysis: {error}")
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle explicit local review actions."""
@@ -198,8 +282,40 @@ class ReversePanel(Vertical):
             elif event.button.id == "reverse-evidence-next":
                 self._evidence_page += 1
                 self._render_evidence()
-        except (OSError, ValueError, AnalysisError) as error:
+            elif event.button.id == "reverse-agent-refresh":
+                self._refresh_journal()
+            elif event.button.id == "reverse-agent-previous":
+                if len(self._journal_cursors) > 1:
+                    self._journal_cursors.pop()
+                self._render_journal()
+            elif event.button.id == "reverse-agent-next":
+                self._journal_next()
+            elif event.button.id == "reverse-symbol-save":
+                await self._save_symbol()
+        except (
+            OSError,
+            ValueError,
+            AnalysisError,
+            RpcError,
+            ConnectionError,
+            TimeoutError,
+            StoreError,
+            sqlite3.Error,
+        ) as error:
             self._status(f"Error: {error}")
+
+    async def _target_svd(self) -> TargetSvd:
+        if self._client is None:
+            raise ValueError("target SVD requires a server connection")
+        context = await fetch_target_context(self._client)
+        response = await self._client.request("svd.correlation_snapshot", {"timeout": 60.0})
+        if await fetch_target_context(self._client) != context:
+            raise ValueError("target context changed during SVD capture; retry")
+        device, digest = validate_svd_snapshot(response)
+        return TargetSvd(device, digest, context.context_id)
+
+    async def _current_target_svd(self, snapshot: ReverseSnapshot) -> TargetSvd | None:
+        return await self._target_svd() if snapshot.target_context_id is not None else None
 
     async def _load(self) -> None:
         self._clear_review()
@@ -207,10 +323,24 @@ class ReversePanel(Vertical):
         image = next((item for item in self._images if item.image_id == selected), None)
         if image is None:
             raise ValueError("select an image")
+        self._image = image
         provider = self.query_one("#reverse-provider", Input).value.strip()
+        if re.fullmatch(r"[a-z][a-z0-9-]*", provider) is None:
+            raise ValueError("invalid analysis provider identifier")
         svd = self.query_one("#reverse-svd", Input).value.strip()
         skills = self.query_one("#reverse-skills", Input).value.strip()
         include_indirect = self.query_one("#reverse-indirect", Checkbox).value
+        use_target_svd = self.query_one("#reverse-target-svd", Checkbox).value
+        if use_target_svd and svd:
+            raise ValueError("choose either a local SVD or the target SVD")
+        try:
+            await asyncio.to_thread((image.directory / "analysis" / f"{provider}-v1.json").stat)
+        except FileNotFoundError:
+            self._write("#reverse-image-view", json.dumps(image.manifest, indent=2))
+            self._refresh_journal()
+            self._status(f"Loaded {image.image_id}; no analysis yet. Run firmware analyze first.")
+            return
+        target_svd = await self._target_svd() if use_target_svd else None
         snapshot = await asyncio.to_thread(
             load_reverse_snapshot,
             image,
@@ -218,10 +348,14 @@ class ReversePanel(Vertical):
             Path(svd) if svd else None,
             Path(skills) if skills else None,
             include_indirect,
+            target_svd,
         )
         annotations = await asyncio.to_thread(read_annotations, snapshot)
         self._snapshot = snapshot
+        self._refresh_symbols()
+        self._refresh_conclusions()
         self._render_review(snapshot, annotations)
+        self._refresh_journal()
         self.query_one("#reverse-settings", Collapsible).collapsed = True
         self._status(
             f"Loaded {image.image_id}; {len(snapshot.analysis.functions)} function(s). "
@@ -232,7 +366,10 @@ class ReversePanel(Vertical):
         self.query_one(selector, RichLog).write(Text(text))
 
     def _clear_review(self) -> None:
+        self._image = None
         self._snapshot = None
+        self._symbols.clear()
+        self._conclusions = ()
         self._proposals.clear()
         self._evidence.clear()
         self._evidence_page = 0
@@ -240,6 +377,11 @@ class ReversePanel(Vertical):
         self.query_one("#reverse-function", Select).set_options([])
         self.query_one("#reverse-function-count", Static).update("")
         self.query_one("#reverse-evidence-count", Static).update("")
+        self.query_one("#reverse-agent-session", Select).set_options([])
+        self.query_one("#reverse-agent-count", Static).update("")
+        self._journal_cursors = [0]
+        self._journal_entries = ()
+        self.query_one("#reverse-agent-view", RichLog).clear()
         self._clear_views()
 
     def _clear_views(self) -> None:
@@ -263,16 +405,11 @@ class ReversePanel(Vertical):
         profile = snapshot.profile
         if profile is None:
             for view in ("peripherals", "registers", "proposals"):
-                self._write(f"#reverse-{view}-view", "Load a local SVD to correlate evidence.")
+                self._write(
+                    f"#reverse-{view}-view", "Load a local or target SVD to correlate evidence."
+                )
         else:
             for function_profile in profile.functions:
-                for activity in function_profile.peripheral_activity:
-                    self._write(
-                        "#reverse-peripherals-view",
-                        f"{activity.peripheral_name}  function=0x{function_profile.function_start:x} "
-                        f"reads={activity.read_count} writes={activity.write_count} "
-                        f"read/write={activity.read_write_count} unknown={activity.unknown_count}",
-                    )
                 for access in function_profile.accesses:
                     self._write(
                         "#reverse-registers-view",
@@ -293,6 +430,7 @@ class ReversePanel(Vertical):
                 text = f"Unmatched: {json.dumps(asdict(item))}"
                 search = f"{text} 0x{item.address:x} 0x{item.function_start:x}".casefold()
                 self._evidence.append((search, text))
+        self._render_peripherals()
         self._render_evidence()
         self._proposals = [
             (assessment, index)
@@ -318,6 +456,194 @@ class ReversePanel(Vertical):
             self._write("#reverse-proposals-view", "No proposals; no matching enabled rules.")
         self._write("#reverse-approved-view", json.dumps(annotations, indent=2))
 
+    def _refresh_conclusions(self) -> None:
+        snapshot = self._snapshot
+        self._conclusions = (
+            self._journal().firmware_conclusions(snapshot.image.image_id, snapshot.result_sha256)
+            if self._journal is not None and snapshot is not None
+            else ()
+        )
+
+    def refresh_conclusions(self, image_id: str) -> None:
+        """Refresh model interpretations without changing the selected review or editor."""
+        snapshot = self._snapshot
+        if snapshot is None or snapshot.image.image_id != image_id:
+            return
+        try:
+            self._refresh_conclusions()
+            self._render_function(sync_editor=False)
+            self._render_peripherals()
+        except (StoreError, sqlite3.Error, ValueError) as error:
+            self._status(f"Cannot refresh agent conclusions: {error}")
+
+    def _conclusion_text(self, conclusion: FirmwareConclusion, latest: bool) -> str:
+        snapshot = self._snapshot
+        compatible = (
+            not conclusion.svd_sha256
+            or snapshot is not None
+            and conclusion.svd_sha256 == snapshot.svd_model_sha256
+        )
+        state = "loaded snapshot" if compatible else "different or unloaded SVD; historical only"
+        suggested = (
+            f"\nSuggested name (unapproved): {conclusion.suggested_name}"
+            if conclusion.suggested_name
+            else ""
+        )
+        return (
+            f"LLM interpretation {'[latest]' if latest else '[history]'} "
+            f"[{state}] confidence={conclusion.confidence}\n"
+            f"{conclusion.summary}\nEvidence: {conclusion.evidence}{suggested}\n"
+            f"{conclusion.created_at} provider={conclusion.provider_id} "
+            f"session={conclusion.session_id} context={conclusion.context_id} "
+            f"analysis={conclusion.analysis_sha256} "
+            f"svd={conclusion.svd_sha256 or '(not used)'}"
+        )
+
+    def _render_peripherals(self) -> None:
+        view = self.query_one("#reverse-peripherals-view", RichLog)
+        view.clear()
+        snapshot = self._snapshot
+        if snapshot is None:
+            return
+        if snapshot.profile is None:
+            view.write("Load a local or target SVD to correlate evidence.")
+        else:
+            for function in snapshot.profile.functions:
+                for activity in function.peripheral_activity:
+                    view.write(
+                        Text(
+                            f"{activity.peripheral_name}  function=0x{function.function_start:x} "
+                            f"reads={activity.read_count} writes={activity.write_count} "
+                            f"read/write={activity.read_write_count} unknown={activity.unknown_count}"
+                        )
+                    )
+        seen: set[str] = set()
+        for conclusion in self._conclusions:
+            if conclusion.entity_kind == "peripheral":
+                view.write(
+                    Text(
+                        f"\nPeripheral: {conclusion.entity_id}\n"
+                        + self._conclusion_text(conclusion, conclusion.entity_id not in seen)
+                    )
+                )
+                seen.add(conclusion.entity_id)
+        if not seen:
+            view.write(
+                "No structured LLM peripheral conclusions recorded for this analysis; "
+                "free-text conversation is not automatically attributed."
+            )
+
+    def _refresh_journal(self) -> None:
+        selector = self.query_one("#reverse-agent-session", Select)
+        selected = selector.value
+        image = self._image
+        if self._journal is None or image is None:
+            selector.set_options([])
+            self._journal_cursors = [0]
+            self._render_journal()
+            return
+        sessions = self._journal().firmware_sessions(image.image_id)
+        with self.prevent(Select.Changed):
+            selector.set_options(
+                [
+                    (
+                        f"{session.created_at} {session.provider_id} {session.session_id}",
+                        session.session_id,
+                    )
+                    for session in sessions
+                ]
+            )
+            selector.value = (
+                selected
+                if any(session.session_id == selected for session in sessions)
+                else sessions[-1].session_id if sessions else Select.NULL
+            )
+        self._journal_cursors = [0]
+        self._render_journal()
+
+    def _refresh_symbols(self) -> None:
+        snapshot = self._snapshot
+        if self._journal is None or snapshot is None:
+            self._symbols = {}
+            return
+        symbols = self._journal().reverse_symbols(
+            snapshot.image.image_id,
+            snapshot.result_sha256,
+            snapshot.svd_sha256 or "",
+            snapshot.indirect_sha256 or "",
+        )
+        names = {f"0x{function.start:x}": function.name for function in snapshot.analysis.functions}
+        if any(names.get(symbol.address) != symbol.original_name for symbol in symbols):
+            raise ValueError("saved symbol original name does not match the analysis")
+        self._symbols = {symbol.address: symbol for symbol in symbols}
+
+    async def _save_symbol(self) -> None:
+        snapshot = self._snapshot
+        selected = self.query_one("#reverse-function", Select).value
+        if snapshot is None or not isinstance(selected, int):
+            raise ValueError("load analysis and select a function")
+        if self._journal is None:
+            raise ValueError("local names require an enabled agent journal")
+        function = next(
+            (item for item in snapshot.analysis.functions if item.start == selected), None
+        )
+        if function is None:
+            raise ValueError("selected function is not part of this analysis")
+        label = self.query_one("#reverse-symbol-name", Input).value.strip()
+        note = self.query_one("#reverse-symbol-note", Input).value.strip()
+        target_svd = await self._current_target_svd(snapshot)
+        await asyncio.to_thread(verify_reverse_snapshot, snapshot, target_svd)
+        self._journal().save_reverse_symbol(
+            snapshot.image.image_id,
+            snapshot.result_sha256,
+            snapshot.svd_sha256 or "",
+            snapshot.indirect_sha256 or "",
+            f"0x{function.start:x}",
+            function.name,
+            label,
+            note,
+        )
+        self._refresh_symbols()
+        self._update_functions()
+        suffix = "" if self._journal_persistent else " Memory only; configure --llm-store."
+        self._status(f"Local name saved; Ghidra was not modified.{suffix}")
+
+    def _render_journal(self) -> None:
+        view = self.query_one("#reverse-agent-view", RichLog)
+        view.clear()
+        selected = self.query_one("#reverse-agent-session", Select).value
+        self._journal_entries = ()
+        if self._journal is None:
+            view.write("Agent unavailable; no conversation journal.")
+        elif not isinstance(selected, str):
+            view.write("No agent conversation linked to this image.")
+        else:
+            entries = self._journal().history(
+                selected, self._journal_cursors[-1], _JOURNAL_PAGE_SIZE + 1
+            )
+            self._journal_entries = entries
+            for entry in entries[:_JOURNAL_PAGE_SIZE]:
+                view.write(
+                    Text(
+                        f"#{entry.sequence} {entry.created_at} {entry.kind.value} "
+                        f"context={entry.context_id}\n"
+                        + json.dumps(entry.payload, indent=2, ensure_ascii=False)
+                    )
+                )
+        self.query_one("#reverse-agent-previous", Button).disabled = len(self._journal_cursors) == 1
+        self.query_one("#reverse-agent-next", Button).disabled = (
+            len(self._journal_entries) <= _JOURNAL_PAGE_SIZE
+        )
+        persistence = "persistent" if self._journal_persistent else "memory only; use --llm-store"
+        self.query_one("#reverse-agent-count", Static).update(
+            f"Page {len(self._journal_cursors)} · {persistence}"
+        )
+
+    def _journal_next(self) -> None:
+        if len(self._journal_entries) > _JOURNAL_PAGE_SIZE:
+            self._journal_cursors.append(self._journal_entries[_JOURNAL_PAGE_SIZE - 1].sequence)
+            self._render_journal()
+
     def on_input_changed(self, event: Input.Changed) -> None:
         """Filter functions or evidence without changing the saved analysis."""
         if event.input.id == "reverse-function-filter":
@@ -330,32 +656,42 @@ class ReversePanel(Vertical):
         """Display details for the selected function."""
         if event.select.id == "reverse-function":
             self._render_function()
+        elif event.select.id == "reverse-agent-session":
+            self._journal_cursors = [0]
+            try:
+                self._render_journal()
+            except (StoreError, sqlite3.Error, ValueError, KeyError) as error:
+                self._status(f"Cannot read agent journal: {error}")
 
     def _update_functions(self) -> None:
         selector = self.query_one("#reverse-function", Select)
         selected = selector.value
         query = self.query_one("#reverse-function-filter", Input).value.strip().casefold()
         functions = () if self._snapshot is None else self._snapshot.analysis.functions
-        matches = [
-            function
-            for function in functions
-            if query in f"{function.name} 0x{function.start:x}".casefold()
-        ]
+        matches = []
+        options = []
+        for function in functions:
+            address = f"0x{function.start:x}"
+            symbol = self._symbols.get(address)
+            label = f"{address} {function.name}"
+            if symbol is not None:
+                label += f" → {symbol.label}"
+            if query in label.casefold():
+                matches.append(function)
+                options.append((label, function.start))
         with self.prevent(Select.Changed):
-            selector.set_options(
-                [(f"0x{function.start:x} {function.name}", function.start) for function in matches]
-            )
+            selector.set_options(options)
             selector.value = (
                 selected
                 if any(function.start == selected for function in matches)
-                else matches[0].start if matches else Select.BLANK
+                else matches[0].start if matches else Select.NULL
             )
         self.query_one("#reverse-function-count", Static).update(
             f"{len(matches)} / {len(functions)} functions"
         )
         self._render_function()
 
-    def _render_function(self) -> None:
+    def _render_function(self, *, sync_editor: bool = True) -> None:
         view = self.query_one("#reverse-functions-view", RichLog)
         view.clear()
         snapshot = self._snapshot
@@ -366,8 +702,39 @@ class ReversePanel(Vertical):
             else None
         )
         if function is None:
+            self.query_one("#reverse-symbol-current", Static).update(
+                "Select a function in Functions."
+            )
+            if sync_editor:
+                self.query_one("#reverse-symbol-name", Input).value = ""
+                self.query_one("#reverse-symbol-note", Input).value = ""
             view.write("Select a matching function.")
             return
+        symbol = self._symbols.get(f"0x{function.start:x}")
+        if sync_editor:
+            self.query_one("#reverse-symbol-name", Input).value = symbol.label if symbol else ""
+            self.query_one("#reverse-symbol-note", Input).value = symbol.note if symbol else ""
+        self.query_one("#reverse-symbol-current", Static).update(
+            f"0x{function.start:x} {function.name}"
+        )
+        if symbol is not None:
+            self._write(
+                "#reverse-functions-view",
+                f"Auditor name: {symbol.label}\nNote: {symbol.note}\nSaved: {symbol.updated_at}",
+            )
+        conclusions = [
+            item
+            for item in self._conclusions
+            if item.entity_kind == "function" and item.entity_id == f"0x{function.start:x}"
+        ]
+        for index, conclusion in enumerate(conclusions):
+            self._write("#reverse-functions-view", self._conclusion_text(conclusion, index == 0))
+        if not conclusions:
+            self._write(
+                "#reverse-functions-view",
+                "No structured LLM conclusion recorded for this function; "
+                "free-text conversation is not automatically attributed.",
+            )
         self._write(
             "#reverse-functions-view",
             f"0x{function.start:x}-0x{function.end:x}  {function.name}  "
@@ -405,7 +772,7 @@ class ReversePanel(Vertical):
         view = self.query_one("#reverse-evidence-view", RichLog)
         view.clear()
         if self._snapshot is None or self._snapshot.profile is None:
-            view.write("Load a local SVD to correlate evidence.")
+            view.write("Load a local or target SVD to correlate evidence.")
         elif not matches:
             view.write("No matching evidence.")
         start = self._evidence_page * _EVIDENCE_PAGE_SIZE
@@ -433,7 +800,10 @@ class ReversePanel(Vertical):
         ):
             raise ValueError("load analysis and select a proposal")
         assessment, index = self._proposals[selected]
-        document = await asyncio.to_thread(approve_proposal, snapshot, assessment, index)
+        target_svd = await self._current_target_svd(snapshot)
+        document = await asyncio.to_thread(
+            approve_proposal, snapshot, assessment, index, target_svd
+        )
         self._render_review(snapshot, document)
         self._status("Proposal approved and saved locally. Ghidra was not modified.")
 
@@ -443,7 +813,8 @@ class ReversePanel(Vertical):
         value = self.query_one("#reverse-export-path", Input).value.strip()
         if not value:
             raise ValueError("enter a new export filename")
-        count = await asyncio.to_thread(export_annotations, self._snapshot, Path(value))
+        target_svd = await self._current_target_svd(self._snapshot)
+        count = await asyncio.to_thread(export_annotations, self._snapshot, Path(value), target_svd)
         self._status(f"Exported {count} approved annotation(s) to {value}")
 
     async def _remove(self) -> None:
@@ -456,6 +827,9 @@ class ReversePanel(Vertical):
         ):
             raise ValueError("load analysis and select a proposal")
         assessment, _ = self._proposals[selected]
-        document = await asyncio.to_thread(remove_annotation, snapshot, assessment.function_start)
+        target_svd = await self._current_target_svd(snapshot)
+        document = await asyncio.to_thread(
+            remove_annotation, snapshot, assessment.function_start, target_svd
+        )
         self._render_review(snapshot, document)
         self._status("Approval removed. Ghidra was not modified.")

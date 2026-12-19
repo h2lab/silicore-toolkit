@@ -21,7 +21,12 @@ from silicore_dashboard.llm.contracts import (
     MemoryRegion,
     TargetContext,
 )
-from silicore_dashboard.llm.store import ContextStore, EntryKind, StoreError
+from silicore_dashboard.llm.store import (
+    ContextStore,
+    EntryKind,
+    FirmwareConclusionDraft,
+    StoreError,
+)
 
 
 def _context(context_id: str = "ctx-target-1") -> TargetContext:
@@ -73,6 +78,90 @@ def test_session_and_all_history_kinds_survive_reopening(tmp_path: Path) -> None
             for entry in history
         )
         assert datetime.fromisoformat(session.created_at).tzinfo is not None
+
+
+def test_firmware_sessions_and_symbol_notes_survive_reopening(tmp_path: Path) -> None:
+    path = tmp_path / "history.sqlite"
+    with ContextStore(path) as store:
+        store.create_session("linked", "scripted", _context())
+        store.create_session("denied", "scripted", _context())
+        for session, failed in (("linked", False), ("denied", True)):
+            store.append(
+                session,
+                EntryKind.TOOL_CALL,
+                {"call_id": "c", "name": "firmware_analyze", "arguments": {"image_id": "img"}},
+            )
+            store.append(
+                session,
+                EntryKind.TOOL_RESULT,
+                {"call_id": "c", "content": "{}", "is_error": failed},
+            )
+        store.append("linked", EntryKind.ASSISTANT, {"text": "Potential GPIO initializer"})
+        store.save_reverse_symbol(
+            "img", "digest", "svd", "", "0x1000", "FUN_1000", "gpio_init", "Review"
+        )
+
+    with ContextStore(path) as store:
+        assert [session.session_id for session in store.firmware_sessions("img")] == ["linked"]
+        assert store.firmware_sessions("other") == ()
+        assert store.history("linked")[-1].payload["text"] == "Potential GPIO initializer"
+        symbol = store.reverse_symbols("img", "digest", "svd", "")[0]
+        assert (symbol.label, symbol.note, symbol.original_name) == (
+            "gpio_init",
+            "Review",
+            "FUN_1000",
+        )
+        assert store.reverse_symbols("img", "digest2", "svd", "") == ()
+
+
+def test_version_two_journal_migrates_with_existing_history(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite"
+    with ContextStore(path) as store:
+        store.create_session("existing", "scripted", _context())
+        store.append("existing", EntryKind.ASSISTANT, {"text": "preserved"})
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TABLE firmware_conclusions")
+        connection.execute("DROP TABLE reverse_symbols")
+        connection.execute("PRAGMA user_version = 2")
+    with ContextStore(path) as store:
+        assert store.history("existing")[0].payload["text"] == "preserved"
+        store.save_reverse_symbol("img", "digest", "", "", "0x1", "original", "name", "")
+        assert store.reverse_symbols("img", "digest", "", "")[0].label == "name"
+
+
+def test_version_three_migration_preserves_symbols_and_conclusion_history(tmp_path: Path) -> None:
+    path = tmp_path / "v3.sqlite"
+    with ContextStore(path) as store:
+        store.create_session("session", "local-model", _context())
+        store.save_reverse_symbol("img", "digest", "", "", "0x1", "original", "auditor", "")
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TABLE firmware_conclusions")
+        connection.execute("PRAGMA user_version = 3")
+    draft = FirmwareConclusionDraft(
+        "img",
+        "a" * 64,
+        "",
+        "function",
+        "0x1",
+        "possibly enables",
+        "low",
+        "write at 0x1",
+        "init_device",
+    )
+    with ContextStore(path) as store:
+        store.save_firmware_conclusion("session", _context().context_id, draft)
+        store.save_firmware_conclusion(
+            "session", _context().context_id, replace(draft, summary="possibly disables")
+        )
+    with ContextStore(path) as store:
+        conclusions = store.firmware_conclusions("img", "a" * 64)
+        assert [item.summary for item in conclusions] == ["possibly disables", "possibly enables"]
+        assert all(
+            item.provider_id == "local-model" and item.session_id == "session"
+            for item in conclusions
+        )
+        assert store.firmware_conclusions("img", "b" * 64) == ()
+        assert store.reverse_symbols("img", "digest", "", "")[0].label == "auditor"
 
 
 def test_context_changes_keep_old_entries_bound_to_old_snapshots(tmp_path: Path) -> None:
@@ -308,7 +397,7 @@ def test_invalid_session_metadata_and_entry_kind_are_rejected(tmp_path: Path) ->
 @pytest.mark.parametrize(
     "version,application,foreign_table",
     [
-        (3, 0x5047444C, False),
+        (5, 0x5047444C, False),
         (1, 0, False),
         (0, 42, False),
         (0, 0, True),
@@ -340,6 +429,8 @@ def test_v1_journal_migration_preserves_conversation_and_enables_audit(tmp_path:
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("DROP TABLE audit_events")
         connection.execute("DROP TABLE audits")
+        connection.execute("DROP TABLE reverse_symbols")
+        connection.execute("DROP TABLE firmware_conclusions")
         connection.execute("PRAGMA user_version = 1")
     with ContextStore(path) as store:
         assert store.history("existing")[0].payload == {"text": "old observation"}

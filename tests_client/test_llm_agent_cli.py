@@ -446,6 +446,67 @@ def test_agent_can_analyze_and_decompile_without_project(tmp_path: Path) -> None
     asyncio.run(exercise())
 
 
+def test_agent_records_conclusion_in_persistent_journal(tmp_path: Path) -> None:
+    from test_llm_gateway import _static_analysis
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        analysis = directory / "fixture-v1.json"
+        analysis.write_text(
+            json.dumps(_static_analysis(image.image_id, firmware_input_digest(image)))
+        )
+        digest = hashlib.sha256(analysis.read_bytes()).hexdigest()
+        call = ToolCall(
+            "record",
+            "firmware_record_conclusion",
+            {
+                "image_id": image.image_id,
+                "provider": "fixture",
+                "analysis_sha256": digest,
+                "entity_kind": "function",
+                "entity_id": "0x8000000",
+                "summary": "May initialize",
+                "confidence": "low",
+                "evidence": "static write reference",
+            },
+        )
+        provider = TrackedProvider(_calls(call), _answer("Interpretation recorded."))
+        recorder = Recorder()
+        path = tmp_path / "journal.sqlite"
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider, store_path=path),
+                client,
+                firmware_workspace=workspace,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+            )
+            try:
+                outcome = await controller.submit("Inspect this function")
+                assert outcome.reason == "completed"
+                assert "firmware_record_conclusion" in {
+                    tool.name for tool in provider.sessions[0].tools
+                }
+                results = [
+                    item for item in provider.sessions[0].inputs if isinstance(item, ToolResults)
+                ]
+                assert len(results) == 1 and not results[0].results[0].is_error
+            finally:
+                await controller.close()
+        with ContextStore(path) as journal:
+            (conclusion,) = journal.firmware_conclusions(image.image_id, digest)
+            assert (conclusion.summary, conclusion.provider_id) == ("May initialize", "scripted")
+
+    asyncio.run(exercise())
+
+
 def test_dashboard_approves_agent_firmware_analysis(tmp_path: Path) -> None:
     class FakeAnalysis:
         provider_id = "ghidra"

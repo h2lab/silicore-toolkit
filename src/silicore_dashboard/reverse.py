@@ -4,6 +4,7 @@
 """Local, snapshot-bound firmware review and annotation persistence."""
 
 from dataclasses import dataclass
+from collections.abc import Mapping
 import hashlib
 import json
 from pathlib import Path
@@ -40,6 +41,17 @@ class ReverseSnapshot:
     assessments: tuple[FunctionHardwareAssessment, ...]
     include_indirect: bool
     indirect_sha256: str | None
+    target_context_id: str | None = None
+    svd_model_sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class TargetSvd:
+    """Validated server SVD and its target-context identity."""
+
+    device: Mapping[str, object]
+    sha256: str
+    context_id: str
 
 
 def load_reverse_snapshot(
@@ -48,19 +60,31 @@ def load_reverse_snapshot(
     svd_path: Path | None,
     skills_directory: Path | None,
     include_indirect: bool = False,
+    target_svd: TargetSvd | None = None,
 ) -> ReverseSnapshot:
     """Load verified analysis and, if requested, correlate a local SVD and rules."""
     analysis, result_digest = load_firmware_analysis(image, provider)
-    if svd_path is None:
+    if svd_path is not None and target_svd is not None:
+        raise ValueError("choose either a local SVD or the target SVD")
+    if svd_path is None and target_svd is None:
         if include_indirect:
             raise ValueError("an SVD is required to include indirect correlations")
         return ReverseSnapshot(image, analysis, result_digest, None, None, None, (), False, None)
-    path = svd_path.expanduser().resolve(strict=True)
-    before = hashlib.sha256(path.read_bytes()).hexdigest()
-    device = load_svd_device(path)
-    after = hashlib.sha256(path.read_bytes()).hexdigest()
-    if before != after:
-        raise ValueError("SVD changed while loading; retry")
+    path: Path | None = None
+    if target_svd is not None:
+        device = target_svd.device
+        before = target_svd.sha256
+        model_digest = target_svd.sha256
+    else:
+        assert svd_path is not None
+        path = svd_path.expanduser().resolve(strict=True)
+        before = hashlib.sha256(path.read_bytes()).hexdigest()
+        device = load_svd_device(path)
+        encoded = json.dumps(device, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        model_digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()
+        after = hashlib.sha256(path.read_bytes()).hexdigest()
+        if before != after:
+            raise ValueError("SVD changed while loading; retry")
     indirect: tuple[IndirectReference, ...] = ()
     indirect_digest: str | None = None
     if include_indirect:
@@ -85,6 +109,8 @@ def load_reverse_snapshot(
         assessments,
         include_indirect,
         indirect_digest,
+        target_svd.context_id if target_svd is not None else None,
+        model_digest,
     )
 
 
@@ -150,7 +176,8 @@ def read_annotations(snapshot: ReverseSnapshot) -> JsonObject:
     return cast(JsonObject, value)
 
 
-def _verify_snapshot(snapshot: ReverseSnapshot) -> None:
+def verify_reverse_snapshot(snapshot: ReverseSnapshot, target_svd: TargetSvd | None = None) -> None:
+    """Reject changed firmware, analysis, SVD or indirect evidence."""
     current, digest = load_firmware_analysis(snapshot.image, snapshot.analysis.provider)
     if current != snapshot.analysis or digest != snapshot.result_sha256:
         raise ValueError("analysis changed; reload the review")
@@ -159,6 +186,12 @@ def _verify_snapshot(snapshot: ReverseSnapshot) -> None:
         and hashlib.sha256(snapshot.svd_path.read_bytes()).hexdigest() != snapshot.svd_sha256
     ):
         raise ValueError("SVD changed; reload the review")
+    if snapshot.target_context_id is not None and (
+        target_svd is None
+        or target_svd.context_id != snapshot.target_context_id
+        or target_svd.sha256 != snapshot.svd_sha256
+    ):
+        raise ValueError("target context or SVD changed; reload the review")
     if snapshot.include_indirect:
         _, digest = load_indirect_result(snapshot.image, snapshot.analysis, snapshot.result_sha256)
         if digest != snapshot.indirect_sha256:
@@ -179,14 +212,17 @@ def _write_annotations(snapshot: ReverseSnapshot, document: JsonObject) -> None:
 
 
 def approve_proposal(
-    snapshot: ReverseSnapshot, assessment: FunctionHardwareAssessment, proposal_index: int
+    snapshot: ReverseSnapshot,
+    assessment: FunctionHardwareAssessment,
+    proposal_index: int,
+    target_svd: TargetSvd | None = None,
 ) -> JsonObject:
     """Persist one explicitly selected proposal, retaining its original name and evidence."""
     if assessment not in snapshot.assessments or not 0 <= proposal_index < len(
         assessment.proposals
     ):
         raise ValueError("selected proposal is not part of this snapshot")
-    _verify_snapshot(snapshot)
+    verify_reverse_snapshot(snapshot, target_svd)
     document = read_annotations(snapshot)
     annotations = cast(list[JsonObject], document["annotations"])
     if any(item["function_address"] == assessment.function_start for item in annotations):
@@ -211,9 +247,11 @@ def approve_proposal(
     return document
 
 
-def remove_annotation(snapshot: ReverseSnapshot, address: int) -> JsonObject:
+def remove_annotation(
+    snapshot: ReverseSnapshot, address: int, target_svd: TargetSvd | None = None
+) -> JsonObject:
     """Remove an approved annotation without changing the provider's original name."""
-    _verify_snapshot(snapshot)
+    verify_reverse_snapshot(snapshot, target_svd)
     document = read_annotations(snapshot)
     annotations = cast(list[JsonObject], document["annotations"])
     remaining: list[JsonValue] = [
@@ -226,9 +264,11 @@ def remove_annotation(snapshot: ReverseSnapshot, address: int) -> JsonObject:
     return document
 
 
-def export_annotations(snapshot: ReverseSnapshot, destination: Path) -> int:
+def export_annotations(
+    snapshot: ReverseSnapshot, destination: Path, target_svd: TargetSvd | None = None
+) -> int:
     """Export approved annotations without replacing an existing file."""
-    _verify_snapshot(snapshot)
+    verify_reverse_snapshot(snapshot, target_svd)
     document = read_annotations(snapshot)
     with destination.expanduser().open("x", encoding="utf-8") as output:
         json.dump(document, output, indent=2, ensure_ascii=True)

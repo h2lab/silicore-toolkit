@@ -172,11 +172,17 @@ not establish that a connected target runs that image.
 ### Inspect evidence and approve names
 
 Click **Reverse review**, expand **Image and sources** in the central
-**Firmware** tab if necessary, select the image, enter its provider identifier
-(`ghidra` for the standard provider) and the local SVD path, then click
-**Load**. The settings collapse after a successful load; reopen them to change
-inputs. Use **Refresh** to list newly acquired or imported images. The SVD
-and skills path are optional; leave them empty to inspect the image manifest
+**Firmware** tab if necessary, select the image and enter its provider identifier
+(`ghidra` for the standard provider). Enter a local SVD path or tick **Use
+connected target SVD**, then click **Load**. Do not select both SVD sources.
+The target SVD is retrieved from the server, not from its filesystem path.
+The settings collapse after a successful load; reopen them to change inputs.
+Opening the review refreshes the image list, as do successful agent dump and
+analysis operations. A new image is selected when no image is selected; an
+existing review is not replaced. If the selected image has no saved analysis
+yet, **Load** displays its manifest and says that analysis is still needed.
+**Refresh** also lists images created outside this dashboard. The SVD and
+skills path are optional; leave them empty to inspect the image manifest
 and provider-exported functions without hardware correlation. To use the
 supplied STM32 recognition rules without enabling an LLM, enter the absolute
 path to the project's `skills` directory in **Skills directory**. With an
@@ -189,10 +195,10 @@ The tabs show:
 
 - **Firmware**: manifest, artifacts, regions, unreadable blocks and hashes.
 - **Functions**: filter by name or hexadecimal entry address, select a function,
-  and inspect its instructions, calls and recovered CFG blocks. **Show
-  evidence** switches to that function's evidence.
+  and inspect its instructions, calls, recovered CFG blocks and recorded LLM
+  interpretations. **Show evidence** switches to that function's evidence.
 - **Devices** and **Registers**: SVD-correlated peripheral and register activity
-  per function.
+  per function; **Devices** also shows recorded LLM interpretations of peripherals.
 - **Evidence**: instruction addresses, operations, candidate fields, mapping
   confidence, reconstruction provenance and unmatched references. Filter by
   function, address, peripheral or register; **Previous** and **Next** browse
@@ -200,6 +206,38 @@ The tabs show:
 - **Proposals**: rule decisions, suggested names, confidence and supporting
   evidence. With no applicable skill there are no automatic proposals.
 - **Approved**: the saved annotations and original names.
+- **Agent**: paginated journal entries from conversations with successful
+  observations of this image. A conversation may also discuss other images;
+  arbitrary conversation text is not automatically attributed to individual functions.
+- **Symbols**: save an auditor-selected local name and a note for the function
+  selected in **Functions**. The original Ghidra name remains visible, and the
+  local name can also be used in the function filter.
+
+For example, ask the agent to analyze the dumped image, correlate it with the
+loaded target SVD, and explain functions that configure `GPIOA`. After approval
+of evidence disclosure, the agent can use `firmware_record_conclusion` to record
+each interpretation against an exact function entry or peripheral. Load the same
+image and SVD in **Firmware**: **Functions** and **Devices** refresh as
+conclusions arrive. Each entry is explicitly an unapproved LLM interpretation,
+with its evidence, confidence, date, provider, session and context. The newest
+entry and prior, potentially contradictory entries are retained. A different or
+unloaded SVD is marked historical, not treated as the loaded snapshot. Function
+name suggestions are not applied automatically. Inspect the register evidence
+and linked **Agent** conversation; if a suggestion is supported, enter the
+chosen name and rationale in **Symbols**.
+
+The agent must actually call the recording tool: ordinary responses and older
+conversation text are not mined for conclusions. The views state when no
+structured conclusion is recorded; failed tool calls are reported in the agent
+transcript. The model may omit a call, so the views are not guaranteed to contain
+every conclusion from the conversation. The journal, conclusions and local names
+persist only when the dashboard was started with `--llm-store FILE`; otherwise
+they are lost when it closes. Protect that SQLite
+file: it contains conversation data, including potentially sensitive evidence.
+Names and notes are bound to the exact saved analysis, SVD and indirect-scan
+digests; changed inputs require a new review. Recorded LLM conclusions are
+bound to the saved analysis digest and, when used, the canonical SVD model digest;
+they never modify Ghidra, approved annotations or local auditor names.
 
 For example, if the evidence contains writes to `GPIOA.MODER` and
 `GPIOA.OTYPER`, the STM32 skill may propose `configure_gpioa`. Confirm that
@@ -218,7 +256,10 @@ it only with its original inputs. Do not edit the recorded digests to bypass
 this check.
 
 The current review tabs do not reinject annotations into Ghidra; the
-export is for external review. Static references and field candidates do not
+export is for external review. **Symbols** entries are kept separately in the
+SQLite journal and are not included in the rule-annotation JSON export.
+Before saving a rule approval or local symbol against a target SVD, the
+dashboard rechecks the target context and SVD digest. Static references and field candidates do not
 prove that a register or field is accessed at runtime. Rule matches and
 confidence are interpretations, not proof of a function's role.
 

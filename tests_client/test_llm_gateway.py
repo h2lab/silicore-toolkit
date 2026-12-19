@@ -37,6 +37,7 @@ from silicore_dashboard.llm.gateway import (
     _prepare_plan,
 )
 from silicore_dashboard.llm.policy import ProtectionPolicy
+from silicore_dashboard.llm.store import ContextStore
 from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
 from silicore_dashboard.analysis import AnalysisError
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
@@ -716,6 +717,128 @@ def _svd_snapshot() -> dict[str, Any]:
         "device": device,
         "sha256": hashlib.sha256(encoded.encode()).hexdigest(),
     }
+
+
+def test_agent_records_only_verified_conclusions(tmp_path: Path) -> None:
+    class EvidenceRequester(RecordingRequester):
+        def __init__(self) -> None:
+            super().__init__()
+            self.svd = _svd_snapshot()
+            self.change_svd = False
+            self.change_context = False
+            self.context_changed = False
+            self.svd_reads = 0
+
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "svd.correlation_snapshot":
+                self.svd_reads += 1
+                if self.change_context:
+                    self.context_changed = True
+                if self.change_svd and self.svd_reads == 2:
+                    changed = _svd_snapshot()
+                    changed["device"]["name"] = "different"
+                    encoded = json.dumps(
+                        changed["device"], sort_keys=True, separators=(",", ":"), ensure_ascii=True
+                    )
+                    changed["sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
+                    return changed
+                return self.svd
+            if method == "target.context" and self.context_changed:
+                return _snapshot(replace(_context(), context_id="different"))
+            return await super().request(method, params, timeout)
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        path = directory / "fixture-v1.json"
+        path.write_text(json.dumps(_static_analysis(image.image_id, firmware_input_digest(image))))
+        requester = EvidenceRequester()
+        with ContextStore(tmp_path / "journal.sqlite") as store:
+            store.create_session("session", "scripted", _context())
+            gateway = ToolGateway(
+                requester,
+                ProtectionPolicy(firmware_enabled=True),
+                firmware_workspace=workspace,
+                store=store,
+            )
+            arguments = {
+                "image_id": image.image_id,
+                "provider": "fixture",
+                "analysis_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "entity_kind": "function",
+                "entity_id": "0x08000000",
+                "summary": "May configure UART",
+                "confidence": "medium",
+                "evidence": "write to UART CTRL at 0x40000000",
+                "svd_sha256": requester.svd["sha256"],
+                "suggested_name": "uart_init",
+            }
+
+            async def record(args: dict[str, Any], session: str | None = "session") -> Any:
+                (result,) = await gateway.execute(
+                    _plan(ToolCall("conclusion", "firmware_record_conclusion", args)),
+                    _context(),
+                    session=session,
+                )
+                return result
+
+            result = await record(arguments)
+            assert not result.is_error
+            assert json.loads(result.content)["result"]["status"] == "recorded_unapproved"
+            saved = store.firmware_conclusions(image.image_id, arguments["analysis_sha256"])
+            assert len(saved) == 1 and saved[0].entity_id == "0x8000000"
+            assert saved[0].suggested_name == "uart_init"
+            peripheral = {
+                **arguments,
+                "entity_kind": "peripheral",
+                "entity_id": "UART",
+            }
+            del peripheral["suggested_name"]
+            denied_policy = ProtectionPolicy(
+                denied_tools=("svd_peripherals",), firmware_enabled=True
+            )
+            denied = denied_policy.evaluate(
+                _plan(ToolCall("blocked", "firmware_record_conclusion", peripheral)), _context()
+            )
+            assert denied.outcome is PolicyOutcome.DENY
+            assert not (await record(peripheral)).is_error
+            for changes, expected in (
+                ({"analysis_sha256": "0" * 64}, "analysis digest changed"),
+                ({"entity_id": "0x08000002"}, "function entry"),
+                ({"entity_id": "setup"}, "hexadecimal"),
+                ({"image_id": "missing"}, "image not found"),
+                ({"svd_sha256": "0" * 64}, "SVD digest changed"),
+            ):
+                failed = await record({**arguments, **changes})
+                assert failed.is_error and expected in failed.content
+            failed = await record({**peripheral, "entity_id": "UNKNOWN"})
+            assert failed.is_error and "not present" in failed.content
+            failed = await record(
+                {key: value for key, value in peripheral.items() if key != "svd_sha256"}
+            )
+            assert failed.is_error and "require an SVD" in failed.content
+            failed = await record(arguments, None)
+            assert failed.is_error and "active conversation journal" in failed.content
+            requester.change_svd = True
+            requester.svd_reads = 0
+            failed = await record(peripheral)
+            assert failed.is_error and "SVD changed while recording" in failed.content
+            requester.change_svd = False
+            requester.change_context = True
+            requester.svd_reads = 0
+            failed = await record(peripheral)
+            assert failed.is_error and "target context changed" in failed.content
+            assert (
+                len(store.firmware_conclusions(image.image_id, arguments["analysis_sha256"])) == 2
+            )
+
+    asyncio.run(exercise())
 
 
 def test_agent_resolves_and_pages_indirect_svd_evidence_with_approval(tmp_path: Path) -> None:

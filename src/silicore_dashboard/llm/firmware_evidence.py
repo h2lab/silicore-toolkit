@@ -62,7 +62,8 @@ def load_firmware_analysis(image: FirmwareImage, provider: str) -> tuple[Firmwar
     return analysis, hashlib.sha256(data).hexdigest()
 
 
-def _svd_snapshot(value: object) -> tuple[dict[str, Any], str]:
+def validate_svd_snapshot(value: object) -> tuple[dict[str, Any], str]:
+    """Validate a server correlation snapshot and its canonical digest."""
     if (
         not isinstance(value, dict)
         or isinstance(value.get("schema_version"), bool)
@@ -126,7 +127,7 @@ def firmware_evidence_page(
                 }
             )
     else:
-        device, svd_digest = _svd_snapshot(svd_response)
+        device, svd_digest = validate_svd_snapshot(svd_response)
         profile = correlate_mmio(analysis, device, reconstructed)
         device_name = profile.svd_device
         matched_count = sum(len(function.accesses) for function in profile.functions)
@@ -271,7 +272,7 @@ def firmware_indirect_page(
     elif view == "indirect_failures":
         records = cast(list[JsonObject], indirect["failures"])
     elif view == "indirect_matches":
-        device, svd_digest = _svd_snapshot(svd_response)
+        device, svd_digest = validate_svd_snapshot(svd_response)
         by_reference: dict[tuple[int, int, int, str], list[JsonObject]] = {}
         by_function: dict[int, list[MemoryReference]] = {}
         for item in references:

@@ -435,6 +435,17 @@ are included as separate evidence in the prompt; a rule match is not a runtime
 observation. Suggestions are display-only: this command does not rename
 functions or modify Ghidra.
 
+For an agent-led investigation, the native `firmware_record_conclusion` tool
+can also append a model interpretation for an exact function entry or SVD
+peripheral to the dashboard journal. It requires the saved analysis digest
+from `firmware_hardware_evidence` and, for SVD-dependent interpretations, its
+SVD digest. The dashboard checks identities and displays the interpretations
+and their history in **Functions** and **Devices**. These are unapproved
+hypotheses, not changes to Ghidra or auditor-approved names. Free-text agent
+replies are not attributed retroactively; a model that does not call the tool
+does not populate the views. See [the dashboard workflow](server-dashboard.md#inspect-evidence-and-approve-names)
+for persistence and review instructions.
+
 ## Hardware profiler and recognition skills
 
 `silicore_analysis.profile_hardware_functions` consumes a provider-neutral
@@ -468,6 +479,12 @@ original names. `restore_name_proposals` restores those names only if the
 analysis identity and currently applied names still match, preventing a
 rollback from overwriting unrelated edits. These operations do not persist
 annotations or write to Ghidra. The dashboard's central reverse review tabs
-provide a separate, explicitly approved local annotation file and export;
-see [dashboard reverse workflows](server-dashboard.md#firmware-reverse-engineering-in-the-dashboard).
+provide a separate, explicitly approved local annotation file and export.
+They can also show image-linked agent conversation history and store an
+auditor-entered name and note per function in the agent journal. That journal
+is persistent only when `--llm-store` is configured; the SQLite schema is
+migrated when an existing supported journal is opened. Session-level agent text
+is not automatically interpreted as a function-specific proposal. These local
+names are separate from the rule-annotation export. See
+[dashboard reverse workflows](server-dashboard.md#firmware-reverse-engineering-in-the-dashboard).
 It does not modify Ghidra or reinject annotations.

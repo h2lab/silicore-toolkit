@@ -74,7 +74,7 @@ from .llm.controller import AgentController, AgentSettings, OpenedSession
 from .llm.disassembly import MAX_THUMB_BYTES, DisassemblyError, available, disassemble_thumb
 from .llm.firmware_evidence import load_firmware_analysis
 from .llm.memory import memory_bytes
-from .llm.orchestrator import AgentEvent, AgentGeneration, RunOutcome
+from .llm.orchestrator import AgentEvent, AgentGeneration, AgentPlan, AgentToolResults, RunOutcome
 from .llm.rendering import (
     AgentTranscript,
     describe_audit,
@@ -448,6 +448,7 @@ class SilicoreDashboardApp(App[None]):
         self._analysis_provider = analysis_provider
         self._firmware_candidates: dict[int, tuple[str, dict[str, object], dict[str, Any]]] = {}
         self._transcript = AgentTranscript()
+        self._firmware_agent_calls: dict[str, str] = {}
         self._audit = AuditContextManager()
         self._agent_settings = agent
         self._audit_journal: ContextStore | None = None
@@ -568,7 +569,13 @@ class SilicoreDashboardApp(App[None]):
                 )
             with Vertical(id="output-column"):
                 skills = self._agent_settings.skills_directory if self._agent_settings else None
-                yield ReversePanel(self._firmware_workspace, skills)
+                journal = self._agent.conversation_store if self._agent is not None else None
+                persistent = (
+                    self._agent_settings is not None and self._agent_settings.store_path is not None
+                )
+                yield ReversePanel(
+                    self._firmware_workspace, skills, self.client, journal, persistent
+                )
             with Vertical(id="target-column"):
                 yield Static("CONNECTED TARGET", classes="panel-title")
                 yield RichLog(id="target-summary", wrap=True, markup=False, highlight=False)
@@ -605,6 +612,11 @@ class SilicoreDashboardApp(App[None]):
         self.query_one("#command", Input).focus()
         self.run_worker(self._connect_and_initialize(), group="connection")
         if self._agent is not None:
+            if self._agent_settings is not None and self._agent_settings.store_path is None:
+                self._append_output(
+                    "Agent conversations and local symbol names are in memory only; "
+                    "configure --llm-store FILE to keep them."
+                )
             self.refresh_credits()
             self.set_interval(_CREDITS_REFRESH_SECONDS, self.refresh_credits)
 
@@ -767,6 +779,11 @@ class SilicoreDashboardApp(App[None]):
             self.run_worker(self._send_selected_dump(), group="agent")
         elif event.button.id == "reverse-open":
             self.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            self.run_worker(
+                self.query_one(ReversePanel).refresh_images(),
+                group="reverse-refresh",
+                exclusive=True,
+            )
             if self.default_screen.has_class("compact"):
                 self.query_one("#panels").scroll_to_widget(
                     self.query_one("#output-column"), top=True, force=True, animate=False
@@ -905,6 +922,41 @@ class SilicoreDashboardApp(App[None]):
 
     def _show_agent_event(self, event: AgentEvent) -> None:
         self._write_output(self._transcript.feed(event))
+        if isinstance(event, AgentPlan):
+            self._firmware_agent_calls = {
+                step.call.call_id: step.call.name
+                for step in event.plan.steps
+                if step.call.name
+                in {"firmware_dump_region", "firmware_analyze", "firmware_record_conclusion"}
+            }
+        elif isinstance(event, AgentToolResults):
+            for result in event.results:
+                if result.call_id in self._firmware_agent_calls and not result.is_error:
+                    try:
+                        envelope = json.loads(result.content)
+                        response = envelope.get("result") if isinstance(envelope, dict) else None
+                        image_id = response.get("image_id") if isinstance(response, dict) else None
+                    except json.JSONDecodeError as error:
+                        self._append_output(
+                            f"Cannot decode firmware operation result: {error}", error=True
+                        )
+                        image_id = None
+                    operation = self._firmware_agent_calls[result.call_id]
+                    if operation == "firmware_record_conclusion":
+                        if isinstance(image_id, str):
+                            self.query_one(ReversePanel).refresh_conclusions(image_id)
+                        else:
+                            self._append_output("Conclusion result has no image ID", error=True)
+                    else:
+                        self.run_worker(
+                            self.query_one(ReversePanel).refresh_images(
+                                image_id if isinstance(image_id, str) else None,
+                                analysis_ready=operation == "firmware_analyze",
+                            ),
+                            group="reverse-refresh",
+                            exclusive=True,
+                        )
+            self._firmware_agent_calls.clear()
         if isinstance(event, AgentGeneration):
             self._update_llm_usage()
 

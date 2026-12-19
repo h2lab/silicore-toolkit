@@ -4,15 +4,32 @@
 """Offline firmware reverse review and annotation workflow."""
 
 import asyncio
+import hashlib
 import json
+from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
-from textual.widgets import Button, Collapsible, Input, RichLog, Select, Static, TabbedContent
+from textual.widgets import (
+    Button,
+    Checkbox,
+    Collapsible,
+    Input,
+    RichLog,
+    Select,
+    Static,
+    TabbedContent,
+)
 
+from silicore_analysis import load_svd_device
 from silicore_dashboard.analysis import save_analysis_result
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
+from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, ToolCall, ToolResult
+from silicore_dashboard.llm.orchestrator import AgentPlan, AgentToolResults
+from silicore_dashboard.llm.store import ContextStore, EntryKind, FirmwareConclusionDraft
 from silicore_dashboard.reverse import (
     approve_proposal,
     export_annotations,
@@ -20,7 +37,10 @@ from silicore_dashboard.reverse import (
     read_annotations,
     remove_annotation,
 )
+from silicore_dashboard.reverse_screen import ReversePanel
 from test_analysis import _analysis_result, _raw_image
+from test_llm_gateway import _snapshot
+from test_llm_store import _context
 
 
 @pytest.fixture
@@ -123,6 +143,299 @@ def test_review_rejects_changed_result_and_symlinked_annotations(
     with pytest.raises(ValueError, match="symbolic link"):
         read_annotations(snapshot)
     assert external.read_text() == "{}"
+
+
+def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            image = _raw_image(workspace, tmp_path)
+            call = ToolCall("dump", "firmware_dump_region", {})
+            app._show_agent_event(
+                AgentPlan(ActionPlan("plan", "context", "", (PlannedAction(call, ""),)))
+            )
+            app._show_agent_event(
+                AgentToolResults(
+                    (ToolResult("dump", json.dumps({"result": {"image_id": image.image_id}})),)
+                )
+            )
+            await pilot.pause(0.3)
+            selector = app.query_one("#reverse-image", Select)
+            assert selector.value == image.image_id
+            await pilot.click("#reverse-open")
+            await pilot.pause()
+            assert selector.value == image.image_id
+            await pilot.click("#reverse-load")
+            await pilot.pause()
+            assert "no analysis yet" in str(app.query_one("#reverse-status", Static).render())
+            text = "\n".join(
+                line.text for line in app.query_one("#reverse-image-view", RichLog).lines
+            )
+            assert image.image_id in text
+            result = _analysis_result(image, firmware_input_digest(image))
+            result["provider"] = "fixture"
+            save_analysis_result(image, "fixture", result)
+            app.query_one("#reverse-provider", Input).value = "fixture"
+            call = ToolCall("analyze", "firmware_analyze", {"image_id": image.image_id})
+            app._show_agent_event(
+                AgentPlan(ActionPlan("plan2", "context", "", (PlannedAction(call, ""),)))
+            )
+            app._show_agent_event(
+                AgentToolResults(
+                    (ToolResult("analyze", json.dumps({"result": {"image_id": image.image_id}})),)
+                )
+            )
+            await pilot.pause(0.3)
+            assert "Loaded" in str(app.query_one("#reverse-status", Static).render())
+
+    asyncio.run(exercise())
+
+
+def test_target_svd_review_rejects_changed_snapshot(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+) -> None:
+    workspace, image, svd, skills = review
+
+    class Requester:
+        def __init__(self) -> None:
+            self.device = load_svd_device(svd)
+
+        async def request(
+            self, method: str, params: Mapping[str, Any] | None = None, timeout: float = 60.0
+        ) -> Any:
+            if method == "target.context":
+                return _snapshot()
+            assert method == "svd.correlation_snapshot"
+            encoded = json.dumps(
+                self.device, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+            )
+            return {
+                "schema_version": 1,
+                "device": self.device,
+                "sha256": hashlib.sha256(encoded.encode("ascii")).hexdigest(),
+            }
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+        requester = Requester()
+        async with app.run_test(size=(160, 55)) as pilot:
+            app.query_one(ReversePanel)._client = requester
+            await pilot.click("#reverse-open")
+            await pilot.pause()
+            app.query_one("#reverse-image", Select).value = image.image_id
+            app.query_one("#reverse-provider", Input).value = "fixture"
+            app.query_one("#reverse-skills", Input).value = str(skills)
+            app.query_one("#reverse-target-svd", Checkbox).value = True
+            await pilot.click("#reverse-load")
+            await pilot.pause()
+            tabs = app.query_one("#central-tabs", TabbedContent)
+            tabs.active = "reverse-tab-registers"
+            await pilot.pause()
+            text = "\n".join(
+                line.text for line in app.query_one("#reverse-registers-view", RichLog).lines
+            )
+            assert "GPIOA.MODER" in text
+            tabs.active = "reverse-tab-proposals"
+            await pilot.pause()
+            app.query_one("#reverse-proposal", Select).value = 0
+            requester.device["name"] = "ChangedDevice"
+            await pilot.click("#reverse-approve")
+            await pilot.pause()
+            assert "target context or SVD changed" in str(
+                app.query_one("#reverse-status", Static).render()
+            )
+            assert not (image.directory / "analysis" / "fixture-annotations-v1.json").exists()
+
+    asyncio.run(exercise())
+
+
+def test_reverse_journal_and_local_names_reopen(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path], tmp_path: Path
+) -> None:
+    workspace, image, _, _ = review
+    database = tmp_path / "journal.sqlite"
+    with ContextStore(database) as journal:
+        journal.create_session("session", "scripted", _context())
+        journal.append(
+            "session",
+            EntryKind.TOOL_RESULT,
+            {
+                "call_id": "dump",
+                "content": json.dumps({"result": {"image_id": image.image_id}}),
+                "is_error": False,
+            },
+        )
+        journal.append("session", EntryKind.ASSISTANT, {"text": "Possible GPIO setup"})
+
+    async def exercise() -> None:
+        with ContextStore(database) as journal:
+            app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+            async with app.run_test(size=(160, 55)) as pilot:
+                panel = app.query_one(ReversePanel)
+                panel._journal = lambda: journal
+                panel._journal_persistent = True
+                await pilot.click("#reverse-open")
+                await pilot.pause()
+                app.query_one("#reverse-image", Select).value = image.image_id
+                app.query_one("#reverse-provider", Input).value = "fixture"
+                await pilot.click("#reverse-load")
+                await pilot.pause()
+                tabs = app.query_one("#central-tabs", TabbedContent)
+                tabs.active = "reverse-tab-agent"
+                await pilot.pause()
+                text = "\n".join(
+                    line.text for line in app.query_one("#reverse-agent-view", RichLog).lines
+                )
+                assert "Possible GPIO setup" in text
+                tabs.active = "reverse-tab-symbols"
+                await pilot.pause()
+                app.query_one("#reverse-symbol-name", Input).value = "gpio_setup"
+                app.query_one("#reverse-symbol-note", Input).value = "Auditor reviewed agent output"
+                await pilot.click("#reverse-symbol-save")
+                await pilot.pause()
+                assert "Ghidra was not modified" in str(
+                    app.query_one("#reverse-status", Static).render()
+                )
+            reopened = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+            async with reopened.run_test(size=(160, 55)) as pilot:
+                panel = reopened.query_one(ReversePanel)
+                panel._journal = lambda: journal
+                panel._journal_persistent = True
+                await pilot.click("#reverse-open")
+                await pilot.pause()
+                reopened.query_one("#reverse-image", Select).value = image.image_id
+                reopened.query_one("#reverse-provider", Input).value = "fixture"
+                await pilot.click("#reverse-load")
+                await pilot.pause()
+                reopened.query_one("#central-tabs", TabbedContent).active = "reverse-tab-functions"
+                await pilot.pause()
+                reopened.query_one("#reverse-function-filter", Input).value = "gpio_setup"
+                await pilot.pause()
+                assert reopened.query_one("#reverse-function", Select).value == 0x08001000
+                text = "\n".join(
+                    line.text
+                    for line in reopened.query_one("#reverse-functions-view", RichLog).lines
+                )
+                assert "Auditor name: gpio_setup" in text
+
+    asyncio.run(exercise())
+    with ContextStore(database) as journal:
+        from silicore_dashboard.llm.firmware_evidence import load_firmware_analysis
+
+        _, digest = load_firmware_analysis(image, "fixture")
+        symbol = journal.reverse_symbols(image.image_id, digest, "", "")[0]
+        assert (symbol.label, symbol.note) == ("gpio_setup", "Auditor reviewed agent output")
+
+
+def test_agent_conclusions_refresh_without_overwriting_auditor_work(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path], tmp_path: Path
+) -> None:
+    workspace, image, svd, _ = review
+    snapshot = load_reverse_snapshot(image, "fixture", svd, None)
+    assert snapshot.svd_model_sha256
+    database = tmp_path / "conclusions.sqlite"
+
+    async def exercise() -> None:
+        with ContextStore(database) as journal:
+            journal.create_session("session", "local-model", _context())
+            app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+            async with app.run_test(size=(160, 55)) as pilot:
+                panel = app.query_one(ReversePanel)
+                panel._journal = lambda: journal
+                await pilot.click("#reverse-open")
+                await pilot.pause()
+                app.query_one("#reverse-image", Select).value = image.image_id
+                app.query_one("#reverse-provider", Input).value = "fixture"
+                app.query_one("#reverse-svd", Input).value = str(svd)
+                await pilot.click("#reverse-load")
+                await pilot.pause()
+                tabs = app.query_one("#central-tabs", TabbedContent)
+                tabs.active = "reverse-tab-functions"
+                app.query_one("#reverse-symbol-name", Input).value = "unfinished auditor name"
+                base = FirmwareConclusionDraft(
+                    image.image_id,
+                    snapshot.result_sha256,
+                    snapshot.svd_model_sha256 or "",
+                    "function",
+                    "0x8001000",
+                    "Possibly sets output",
+                    "medium",
+                    "Two writes to GPIOA",
+                    "gpio_setup",
+                )
+                journal.save_firmware_conclusion("session", _context().context_id, base)
+                journal.save_firmware_conclusion(
+                    "session",
+                    _context().context_id,
+                    replace(base, summary="Possibly clears output", confidence="low"),
+                )
+                journal.save_firmware_conclusion(
+                    "session",
+                    _context().context_id,
+                    replace(
+                        base,
+                        entity_kind="peripheral",
+                        entity_id="GPIOA",
+                        summary="GPIOA might be configured",
+                        suggested_name="",
+                    ),
+                )
+                journal.save_firmware_conclusion(
+                    "session",
+                    _context().context_id,
+                    replace(
+                        base,
+                        entity_kind="peripheral",
+                        entity_id="GPIOA",
+                        summary="From another SVD",
+                        suggested_name="",
+                        svd_sha256="b" * 64,
+                    ),
+                )
+                call = ToolCall("record", "firmware_record_conclusion", {})
+                app._show_agent_event(
+                    AgentPlan(ActionPlan("plan", "context", "", (PlannedAction(call, ""),)))
+                )
+                app._show_agent_event(
+                    AgentToolResults(
+                        (
+                            ToolResult(
+                                "record", json.dumps({"result": {"image_id": image.image_id}})
+                            ),
+                        )
+                    )
+                )
+                await pilot.pause()
+                assert tabs.active == "reverse-tab-functions"
+                assert (
+                    app.query_one("#reverse-symbol-name", Input).value == "unfinished auditor name"
+                )
+                text = "\n".join(
+                    line.text for line in app.query_one("#reverse-functions-view", RichLog).lines
+                )
+                assert "Possibly sets output" in text and "Possibly clears output" in text
+                assert "[latest]" in text and "[history]" in text
+                assert "Suggested name (unapproved): gpio_setup" in text
+                assert "loaded snapshot" in text and "provider=local-model" in text
+                tabs.active = "reverse-tab-peripherals"
+                await pilot.pause()
+                text = "\n".join(
+                    line.text for line in app.query_one("#reverse-peripherals-view", RichLog).lines
+                )
+                assert "GPIOA might be configured" in text and "loaded snapshot" in text
+                assert "From another SVD" in text and "different or unloaded SVD" in text
+            assert (
+                journal.reverse_symbols(
+                    image.image_id, snapshot.result_sha256, snapshot.svd_sha256 or "", ""
+                )
+                == ()
+            )
+        with ContextStore(database) as journal:
+            assert len(journal.firmware_conclusions(image.image_id, snapshot.result_sha256)) == 4
+
+    asyncio.run(exercise())
 
 
 def test_dashboard_reverse_tabs_filter_and_approve_offline(
