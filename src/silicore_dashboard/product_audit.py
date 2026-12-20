@@ -7,10 +7,16 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import asdict
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
+import stat
 
+from elftools.common.exceptions import ELFError
+from elftools.elf.elffile import ELFFile
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY
+from silicore_analysis.elf import correlate_elf_address
 from silicore_audit import (
     AnalysisEvidence,
     AnalysisLocation,
@@ -24,12 +30,13 @@ from silicore_audit import (
     store,
 )
 from silicore_audit.report import export
-from silicore_audit.model import CONTROLS, CONTROLS_VERSION
+from silicore_audit.model import CONTROLS, CONTROLS_VERSION, ElfAnalysisEvidence
 
 from .audit import AuditContext, AuditContextManager, ProjectContext
 from .firmware import FirmwareWorkspace, firmware_input_digest
 from .llm.contracts import JsonObject, JsonValue
 from .llm.firmware_evidence import load_firmware_analysis
+from .llm.sources import SourceBrowser
 from .project import RpcRequester
 from .reverse import load_reverse_snapshot, verify_reverse_snapshot
 
@@ -38,6 +45,8 @@ audit product attach project | sources | target LABEL
 audit product attach manifest RTOS ROOT
 audit product attach firmware IMAGE_ID COMPONENT | analysis IMAGE_ID COMPONENT PROVIDER
 audit product attach instruction IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [SVD_FILE]
+audit product attach correlate IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [--svd FILE] [--source PROJECT_PATH]
+audit product attach identity IMAGE_ID COMPONENT RESULT_EVENT
 audit product attach document COMPONENT FILE | test COMPONENT FILE
 audit product scope | requirements | evidence | assess | coverage | findings
 audit product review REQUIREMENT satisfied|not_satisfied|not_applicable ID REVIEWER REASON
@@ -104,6 +113,8 @@ def _tools(project: AuditProject) -> Callable[[str, JsonObject], JsonObject]:
                         ],
                         "unmatched": list(location.unmatched),
                     }
+                    if isinstance(evidence, ElfAnalysisEvidence):
+                        item["elf"] = json.loads(json.dumps(asdict(evidence.elf)))
                 items.append(item)
             return {
                 **revision,
@@ -251,8 +262,81 @@ def _instruction(
     )
 
 
-def _local(args: list[str], workspace: FirmwareWorkspace) -> Evidence:
+def _correlate(
+    args: list[str], workspace: FirmwareWorkspace, project: ProjectContext | None
+) -> ElfAnalysisEvidence:
+    if len(args) < 5:
+        raise ValueError(HELP)
+    image_id, component, provider, function, instruction, *options = args
+    flags: dict[str, str] = {}
+    while options:
+        if len(options) < 2 or options[0] not in ("--svd", "--source") or options[0] in flags:
+            raise ValueError(HELP)
+        flags[options[0]] = options[1]
+        options = options[2:]
+    original = _instruction(
+        workspace, image_id, component, provider, function, instruction, flags.get("--svd")
+    )
+    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    if image is None:
+        raise ValueError("unknown firmware image")
+    artifacts = image.manifest["artifacts"]
+    if len(artifacts) != 1 or artifacts[0]["format"] != "elf":
+        raise ValueError("ELF correlation requires an imported ELF image")
+    artifact = artifacts[0]
+    if artifact["size"] > 64 * 1024 * 1024:
+        raise ValueError("ELF exceeds the 64 MiB correlation limit")
+    fd = os.open(image.directory / artifact["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("ELF artifact must be a regular file")
+        data = stream.read(64 * 1024 * 1024 + 1)
+    if (
+        len(data) != artifact["size"]
+        or hashlib.sha256(data).hexdigest() != original.artifacts[0].sha256
+    ):
+        raise ValueError("ELF changed while correlating; retry")
+    try:
+        correlation = correlate_elf_address(
+            ELFFile(io.BytesIO(data)), original.location.instruction_address
+        )
+    except (ELFError, KeyError, TypeError, IndexError) as error:
+        raise ValueError(f"cannot correlate ELF debug information: {error}") from error
+    references = list(original.artifacts)
+    if "--source" in flags:
+        if project is None:
+            raise ValueError("load a project before selecting a source")
+        source = flags["--source"]
+        if not any(
+            Path(location.file).name == Path(source).name for location in correlation.locations
+        ):
+            raise ValueError("selected source name does not match an instruction DWARF location")
+        browser = (
+            SourceBrowser.for_workspace(project.source_workspace)
+            if project.source_workspace is not None
+            else SourceBrowser(Path(project.local_root))
+        )
+        contents = browser.read_bytes(source)
+        references.append(AuditArtifact(component, source, hashlib.sha256(contents).hexdigest()))
+    if firmware_input_digest(image) != original.artifacts[0].sha256:
+        raise ValueError("ELF changed while correlating; retry")
+    return ElfAnalysisEvidence(
+        original.kind,
+        original.source,
+        tuple(references),
+        original.limitation
+        + "; DWARF paths and operator-selected source names do not prove build identity",
+        original.location,
+        correlation,
+    )
+
+
+def _local(
+    args: list[str], workspace: FirmwareWorkspace, project: ProjectContext | None
+) -> Evidence:
     match args:
+        case ["correlate", *params]:
+            return _correlate(params, workspace, project)
         case ["instruction", image_id, component, provider, function, instruction]:
             return _instruction(
                 workspace, image_id, component, provider, function, instruction, None
@@ -310,6 +394,128 @@ def _local(args: list[str], workspace: FirmwareWorkspace) -> Evidence:
             raise ValueError(HELP)
 
 
+def _identity(
+    image_id: str,
+    component: str,
+    sequence: int,
+    workspace: FirmwareWorkspace,
+    dossier: tuple[JsonObject, list[JsonObject]] | None,
+) -> Evidence:
+    if dossier is None:
+        raise ValueError("start an audit dossier before attaching an identity result")
+    metadata, events = dossier
+    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    if image is None:
+        raise ValueError("unknown firmware image")
+    if len(image.manifest["artifacts"]) != 1 or image.manifest["artifacts"][0]["format"] != "elf":
+        raise ValueError("identity correlation requires an imported ELF")
+    digest = firmware_input_digest(image)
+    matches = [event for event in events if event.get("sequence") == sequence]
+    if len(matches) != 1 or matches[0].get("kind") != "llm_tool_result":
+        raise ValueError("expected an identity tool result event in the active dossier")
+    event = matches[0]
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        raise ValueError("invalid result event")
+    result = payload.get("data")
+    if not isinstance(result, dict):
+        raise ValueError("invalid result event")
+    call_id = result.get("call_id")
+    session = payload.get("session_id")
+    context = payload.get("context_id")
+    if not all(isinstance(value, str) and value for value in (call_id, session, context)):
+        raise ValueError("identity result lacks session provenance")
+    calls: list[tuple[int, JsonObject, JsonObject]] = []
+    for prior in events:
+        prior_payload = prior.get("payload")
+        prior_sequence = prior.get("sequence")
+        if (
+            prior.get("kind") != "llm_tool_call"
+            or not isinstance(prior_payload, dict)
+            or type(prior_sequence) is not int
+            or prior_payload.get("session_id") != session
+        ):
+            continue
+        prior_data = prior_payload.get("data")
+        if isinstance(prior_data, dict) and prior_data.get("call_id") == call_id:
+            calls.append((prior_sequence, prior_payload, prior_data))
+    content = result.get("content")
+    if (
+        len(calls) != 1
+        or calls[0][0] >= sequence
+        or calls[0][1].get("context_id") != context
+        or calls[0][2].get("name") != "firmware_identity_check"
+        or result.get("is_error") is not False
+        or not isinstance(content, str)
+    ):
+        raise ValueError("identity result is failed, ambiguous or does not match its call")
+    if "[REDACTED:" in content:
+        raise ValueError("identity result is redacted")
+    try:
+        envelope = json.loads(content)
+    except json.JSONDecodeError as error:
+        raise ValueError("identity result is unavailable or redacted") from error
+    if not isinstance(envelope, dict) or envelope.get("truncated") is not False:
+        raise ValueError("identity result is unavailable or truncated")
+    measurement = envelope.get("result")
+    if not isinstance(measurement, dict):
+        raise ValueError("identity measurement is unavailable")
+    executables = measurement.get("executables")
+    compared = measurement.get("compared_bytes")
+    total = measurement.get("total_loadable_bytes")
+    reasons = measurement.get("verdict_reasons")
+    if (
+        measurement.get("verdict") not in ("confirmed", "partial", "divergent", "unverifiable")
+        or not isinstance(executables, list)
+        or not isinstance(reasons, list)
+        or not all(isinstance(reason, str) for reason in reasons)
+        or type(measurement.get("executables_truncated")) is not bool
+        or not isinstance(measurement.get("target_read"), dict)
+        or type(compared) is not int
+        or type(total) is not int
+    ):
+        raise ValueError("identity measurement does not uniquely match the ELF or is incomplete")
+    matching = [
+        entry for entry in executables if isinstance(entry, dict) and entry.get("sha256") == digest
+    ]
+    if (
+        len(matching) != 1
+        or not isinstance(matching[0].get("regions"), list)
+        or type(matching[0].get("regions_truncated")) is not bool
+    ):
+        raise ValueError("identity measurement does not uniquely match the ELF or is incomplete")
+    if not 0 <= compared <= total:
+        raise ValueError("identity measurement contains inconsistent coverage")
+    retained = json.dumps(
+        {
+            "dossier": metadata.get("id"),
+            "event": sequence,
+            "at": event.get("created_at"),
+            "session": session,
+            "context": context,
+            "call": call_id,
+            "measurement": measurement,
+        },
+        sort_keys=True,
+        ensure_ascii=True,
+    )
+    return Evidence(
+        "firmware",
+        f"{component}/identity/{session}/{call_id}",
+        (
+            AuditArtifact(component, image_id, digest),
+            AuditArtifact(
+                component,
+                f"dossier event {sequence}",
+                hashlib.sha256(content.encode()).hexdigest(),
+            ),
+        ),
+        f"Verdict {measurement['verdict']}; {compared}/{total} loadable bytes compared. "
+        "Measurement covers only compared regions at the recorded time; verdict applies to all loaded ELFs. "
+        + retained,
+    )
+
+
 class ProductSession:
     """Hold the currently selected product separately from the conversation journal."""
 
@@ -345,10 +551,11 @@ class ProductSession:
         audit: AuditContextManager,
         workspace: FirmwareWorkspace,
         client: RpcRequester,
+        dossier: tuple[JsonObject, list[JsonObject]] | None = None,
     ) -> str:
         """Serialize operator commands and prevent cross-product writes."""
         async with self._lock:
-            return await self._execute(args, audit, workspace, client)
+            return await self._execute(args, audit, workspace, client, dossier)
 
     async def _execute(
         self,
@@ -356,6 +563,7 @@ class ProductSession:
         audit: AuditContextManager,
         workspace: FirmwareWorkspace,
         client: RpcRequester,
+        dossier: tuple[JsonObject, list[JsonObject]] | None,
     ) -> str:
         match args:
             case [] | ["help"]:
@@ -385,8 +593,12 @@ class ProductSession:
                 action = _target(await audit.refresh(client), label)
             case ["attach", "project" | "sources" as kind]:
                 action = _project(audit.project, kind)
+            case ["attach", "identity", image_id, component, sequence]:
+                action = await asyncio.to_thread(
+                    _identity, image_id, component, int(sequence), workspace, dossier
+                )
             case ["attach", *params]:
-                action = await asyncio.to_thread(_local, params, workspace)
+                action = await asyncio.to_thread(_local, params, workspace, audit.project)
             case ["review", key, status, index, reviewer, reason]:
                 action = Review(key, status, int(index), reviewer, reason)
             case [

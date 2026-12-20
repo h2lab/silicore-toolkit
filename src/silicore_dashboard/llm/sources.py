@@ -130,6 +130,12 @@ class SourceBrowser:
     def read_bytes(self, path: str) -> bytes:
         """Read a bounded regular metadata file using the same no-link boundary as tools."""
         try:
+            if self._roots is not None:
+                parts = _parts(path)
+                if len(parts) < 2 or parts[0] not in self._roots:
+                    raise SourceError("path must start with an authorized source alias")
+                self.directory_identity(".")
+                return self._roots[parts[0]].read_bytes("/".join(parts[1:]))
             return self._file(_parts(path))
         except OSError as error:
             raise SourceError(f"cannot read source metadata: {error.strerror}") from error

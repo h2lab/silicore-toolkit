@@ -57,6 +57,17 @@ artifacts. Choose a route **per component**: a product may mix all three.
 3. Operator: `audit product attach project` for the transferred build.
    A matching local ELF establishes artifact identity, not deployment.
    Keep inconsistent versions separate until the operator reconciles them.
+4. For a verified reverse instruction from that imported ELF, suggest
+   `audit product attach correlate IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION`,
+   optionally `--svd FILE` and `--source PROJECT_PATH`. Cite the instruction,
+   ELF/DWARF locations, MMIO matches, available artifact identities and limitations separately.
+   The selected source is only a name match, not proof it was compiled.
+5. If target policy allows, an auditor may approve `firmware_identity_check`.
+   Compare the exact ELF SHA-256; do not extend its verdict beyond the
+   measured regions or past later reprogramming. The operator can export the
+   active dossier and attach its `llm_tool_result` sequence using
+   `audit product attach identity IMAGE_ID COMPONENT RESULT_EVENT`. Treat
+   partial, divergent, unavailable or redacted results explicitly.
 
 ## C. Sources or build declaration available
 

@@ -11,15 +11,18 @@ import importlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+from elftools.elf.elffile import ELFFile
 import pytest
 
 from silicore_analysis import import_provider_result
+from silicore_analysis.elf import correlate_elf_address
 import silicore_dashboard.analysis.ghidra as ghidra_module
 from silicore_dashboard.analysis import AnalysisError, save_analysis_result
 from silicore_dashboard.analysis.ghidra import GhidraProvider
@@ -34,12 +37,15 @@ from silicore_dashboard.firmware import (
 )
 from silicore_dashboard.llm.contracts import JsonObject
 from silicore_dashboard.llm.controller import AgentSettings
-from silicore_dashboard.product_audit import _tools
+from silicore_dashboard.product_audit import _identity, _tools
 from silicore_audit import store as product_store
 from silicore_dashboard.llm.knowledge import KnowledgeClient
 from silicore_dashboard.llm.orchestrator import AgentBudget, RunOutcome
 from silicore_dashboard.llm.registry import default_registry
 from silicore_dashboard.llm.scripted import ScriptedProvider
+from silicore_dashboard.llm.store import ContextStore, EntryKind
+from test_audit import _loaded
+from test_llm_agent_cli import _context
 
 _LANGUAGE_ID = "ARM:LE:32:v7"
 
@@ -252,6 +258,85 @@ def test_product_instruction_evidence_reopens_with_svd_and_finding(tmp_path: Pat
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("version", [4, 5])
+def test_product_correlates_instruction_with_dwarf_and_authorized_source(
+    tmp_path: Path, version: int
+) -> None:
+    """Keep actual DWARF interval matches and source identity across replay."""
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc is required")
+    source = tmp_path / "example.c"
+    source.write_text("int answer(int n) { return n + 3; }\nint main(void) { return answer(1); }\n")
+    binary = tmp_path / "example.elf"
+    subprocess.run(
+        ["gcc", f"-gdwarf-{version}", "-O0", "-no-pie", str(source), "-o", str(binary)],
+        check=True,
+    )
+    with binary.open("rb") as stream:
+        symbol = ELFFile(stream).get_section_by_name(".symtab").get_symbol_by_name("answer")[0]
+        start, size = symbol["st_value"], symbol["st_size"]
+    address = start + 1
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(binary)
+    result = _analysis_result(image, firmware_input_digest(image))
+    result["functions"] = [
+        {
+            "start": start,
+            "end": start + size,
+            "name": "answer",
+            "instructions": [
+                {"address": address, "bytes": "90", "mnemonic": "nop", "operands": []}
+            ],
+            "memory_references": [{"source": address, "target": 0x40000014, "kind": "READ"}],
+            "calls": [],
+            "basic_blocks": [],
+        }
+    ]
+    save_analysis_result(image, "ghidra", result)
+    app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+    app._append_output = Mock()
+    app._audit.set_project(_loaded(tmp_path))
+    db = tmp_path / "product.sqlite"
+    original_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    (tmp_path / "links").mkdir()
+    (tmp_path / "links" / "example.c").symlink_to(source)
+    svd = tmp_path / "board.svd"
+    svd.write_text("""<device><name>ExampleDevice</name><addressUnitBits>8</addressUnitBits>
+        <peripherals><peripheral><name>GPIOA</name><baseAddress>0x40000000</baseAddress>
+        <registers><register><name>ODR</name><addressOffset>0x14</addressOffset>
+        <size>32</size></register></registers></peripheral></peripherals></device>""")
+
+    async def run() -> None:
+        await app._execute_audit_command(f'audit product create "{db}" device v1')
+        command = (
+            f"audit product attach correlate {image.image_id} app ghidra {start:#x} {address:#x}"
+        )
+        with pytest.raises(ValueError):
+            await app._execute_audit_command(f"{command} --source ../example.c")
+        with pytest.raises(ValueError):
+            await app._execute_audit_command(f"{command} --source links/example.c")
+        await app._execute_audit_command(f'{command} --source example.c --svd "{svd}"')
+        source.write_text("changed source; correspondence with the ELF is not proven\n")
+        await app._execute_audit_command(f'{command} --source example.c --svd "{svd}"')
+        await app._execute_audit_command("audit product close")
+        await app._execute_audit_command(f'audit product open "{db}"')
+        project = product_store.load(db)
+        evidence = project.report()["history"][0]["action"]
+        assert "answer" in evidence["elf"]["symbols"]
+        assert evidence["elf"]["locations"][0]["file"] == "example.c"
+        assert evidence["elf"]["locations"][0]["line"] == 1
+        assert evidence["location"]["registers"][0]["register"] == "ODR"
+        assert evidence["artifacts"][-1]["sha256"] == original_digest
+        assert (
+            project.report()["history"][1]["action"]["artifacts"][-1]["sha256"]
+            == hashlib.sha256(source.read_bytes()).hexdigest()
+        )
+        shared = _tools(project)("audit_evidence", {"requirement": "analysis", "offset": 0})
+        assert shared["items"][0]["elf"]["locations"][0]["line"] == 1
+
+    asyncio.run(run())
+
+
 def _minimal_elf() -> bytes:
     entry = 0x08001001
     header = (
@@ -277,6 +362,132 @@ def _minimal_elf() -> bytes:
     )
     segment = struct.pack("<8I", 1, 84, 0x08001000, 0x08001000, 4, 8, 5, 4)
     return header + segment + b"CODE"
+
+
+def test_elf_correlation_explicitly_reports_missing_dwarf(tmp_path: Path) -> None:
+    """An ELF without debug data cannot establish a source location."""
+    path = tmp_path / "stripped.elf"
+    path.write_bytes(_minimal_elf())
+    with path.open("rb") as stream:
+        result = correlate_elf_address(ELFFile(stream), 0x08001000)
+    assert not result.locations
+    assert any("no embedded DWARF" in reason for reason in result.limitations)
+
+
+@pytest.mark.parametrize("verdict", ["confirmed", "partial", "divergent", "unverifiable"])
+def test_product_identity_requires_matching_untruncated_recorded_result(
+    tmp_path: Path, verdict: str
+) -> None:
+    """Keep the original verdict and coverage, rejecting ambiguous or unrelated results."""
+    binary = tmp_path / "image.elf"
+    binary.write_bytes(_minimal_elf())
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(binary)
+    measurement = {
+        "verdict": verdict,
+        "verdict_reasons": ["test"],
+        "executables_truncated": False,
+        "target_read": {"available": True, "unavailable_reason": None},
+        "executables": [
+            {"sha256": firmware_input_digest(image), "regions": [], "regions_truncated": False}
+        ],
+        "compared_bytes": 4,
+        "total_loadable_bytes": 4,
+    }
+    data = {
+        "call_id": "id",
+        "content": json.dumps({"result": measurement, "truncated": False}),
+        "is_error": False,
+    }
+    call = {
+        "session_id": "session",
+        "context_id": "context",
+        "data": {"call_id": "id", "name": "firmware_identity_check", "arguments": {}},
+    }
+    reply = {"session_id": "session", "context_id": "context", "data": data}
+    dossier = (
+        {"id": "dossier"},
+        [
+            {"sequence": 1, "kind": "llm_tool_call", "payload": call},
+            {
+                "sequence": 2,
+                "kind": "llm_tool_result",
+                "payload": reply,
+                "created_at": "2026-01-01",
+            },
+        ],
+    )
+    evidence = _identity(image.image_id, "app", 2, workspace, dossier)
+    assert f'"verdict": "{verdict}"' in evidence.limitation
+    data["content"] = json.dumps({"truncated": True})
+    with pytest.raises(ValueError, match="truncated"):
+        _identity(image.image_id, "app", 2, workspace, dossier)
+    data["content"] = json.dumps({"result": {**measurement, "executables": []}, "truncated": False})
+    with pytest.raises(ValueError, match="match"):
+        _identity(image.image_id, "app", 2, workspace, dossier)
+    data["content"] = "[REDACTED:test]"
+    with pytest.raises(ValueError, match="redacted"):
+        _identity(image.image_id, "app", 2, workspace, dossier)
+
+
+def test_product_identity_attachment_from_real_session_journal(tmp_path: Path) -> None:
+    """A session result is attached without making a target RPC."""
+    binary = tmp_path / "image.elf"
+    binary.write_bytes(_minimal_elf())
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(binary)
+    app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+    app._append_output = Mock()
+    app.client.request = AsyncMock()
+    journal = ContextStore(tmp_path / "session.sqlite")
+    app._audit_journal = journal
+    journal.start_audit("test", {})
+    journal.create_session("session", "test", _context())
+    journal.append(
+        "session",
+        EntryKind.TOOL_CALL,
+        {"call_id": "id", "name": "firmware_identity_check", "arguments": {}},
+    )
+    measurement = {
+        "verdict": "partial",
+        "verdict_reasons": ["test"],
+        "executables_truncated": False,
+        "target_read": {"available": True, "unavailable_reason": None},
+        "executables": [
+            {"sha256": firmware_input_digest(image), "regions": [], "regions_truncated": False}
+        ],
+        "compared_bytes": 2,
+        "total_loadable_bytes": 4,
+    }
+    journal.append(
+        "session",
+        EntryKind.TOOL_RESULT,
+        {
+            "call_id": "id",
+            "is_error": False,
+            "content": json.dumps({"result": measurement, "truncated": False}),
+        },
+    )
+    _, events = journal.read_audit()
+    sequence = next(e["sequence"] for e in events if e["kind"] == "llm_tool_result")
+    db = tmp_path / "product.sqlite"
+
+    async def run() -> None:
+        await app._execute_audit_command(f'audit product create "{db}" device v1')
+        await app._execute_audit_command(
+            f"audit product attach identity {image.image_id} app {sequence}"
+        )
+        await app._execute_audit_command("audit product close")
+        await app._execute_audit_command(f'audit product open "{db}"')
+
+    try:
+        asyncio.run(run())
+        evidence = product_store.load(db).records[0].action
+        assert '"verdict": "partial"' in evidence.limitation
+        assert '"compared_bytes": 2' in evidence.limitation
+        app.client.request.assert_not_awaited()
+    finally:
+        journal.close()
 
 
 def test_ghidra_provider_runs_headless_with_explicit_raw_binary_metadata(

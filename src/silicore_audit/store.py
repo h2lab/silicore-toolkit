@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import sqlite3
 
+from silicore_analysis.elf import ElfAddressEvidence, ElfLocation
+
 from .model import (
     AnalysisEvidence,
     AnalysisLocation,
@@ -17,6 +19,7 @@ from .model import (
     AuditArtifact,
     AuditProject,
     Evidence,
+    ElfAnalysisEvidence,
     RegisterReference,
     Review,
     SecurityFinding,
@@ -54,7 +57,10 @@ def _read(db: sqlite3.Connection) -> AuditProject:
                 if not isinstance(artifacts, list):
                     raise ValueError("invalid audit artifacts")
                 location = data.pop("location", None)
+                elf = data.pop("elf", None)
                 if location is None:
+                    if elf is not None:
+                        raise ValueError("ELF evidence requires an analysis location")
                     action = Evidence(
                         artifacts=tuple(AuditArtifact(**a) for a in artifacts), **data
                     )
@@ -66,11 +72,24 @@ def _read(db: sqlite3.Connection) -> AuditProject:
                     location["registers"] = tuple(
                         RegisterReference(**item) for item in location["registers"]
                     )
-                    action = AnalysisEvidence(
-                        artifacts=tuple(AuditArtifact(**a) for a in artifacts),
-                        location=AnalysisLocation(**location),
-                        **data,
-                    )
+                    artifact_items = tuple(AuditArtifact(**a) for a in artifacts)
+                    parsed_location = AnalysisLocation(**location)
+                    if elf is None:
+                        action = AnalysisEvidence(
+                            artifacts=artifact_items, location=parsed_location, **data
+                        )
+                    else:
+                        if not isinstance(elf, dict):
+                            raise ValueError("invalid ELF correlation")
+                        elf["symbols"] = tuple(elf["symbols"])
+                        elf["locations"] = tuple(ElfLocation(**item) for item in elf["locations"])
+                        elf["limitations"] = tuple(elf["limitations"])
+                        action = ElfAnalysisEvidence(
+                            artifacts=artifact_items,
+                            location=parsed_location,
+                            elf=ElfAddressEvidence(**elf),
+                            **data,
+                        )
             elif "classification" in data:
                 action = SecurityFinding(**data)
             else:

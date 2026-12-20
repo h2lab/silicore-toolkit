@@ -1860,8 +1860,13 @@ class SilicoreDashboardApp(App[None]):
         try:
             if args == ["share", "tools"] and not recording:
                 raise StoreError("start or resume an audit dossier before sharing product tools")
+            dossier = (
+                journal.read_audit()
+                if recording and journal is not None and args[:2] == ["attach", "identity"]
+                else None
+            )
             result = await self._product.execute(
-                args, self._audit, self._firmware_workspace, self.client
+                args, self._audit, self._firmware_workspace, self.client, dossier
             )
         except asyncio.CancelledError:
             self._finish_manual(operation, "cancelled", {})

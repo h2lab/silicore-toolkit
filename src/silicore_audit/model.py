@@ -10,6 +10,7 @@ import re
 from typing import Self
 
 from silicore_analysis import FirmwareAnalysis
+from silicore_analysis.elf import ElfAddressEvidence
 
 
 def _text(*values: str) -> None:
@@ -187,6 +188,19 @@ class AnalysisEvidence(Evidence):
         super().__post_init__()
         if self.kind != "analysis" or not isinstance(self.location, AnalysisLocation):
             raise ValueError("analysis evidence requires an analysis location")
+
+
+@dataclass(frozen=True)
+class ElfAnalysisEvidence(AnalysisEvidence):
+    """Instruction evidence enriched with bounded ELF and DWARF metadata."""
+
+    elf: ElfAddressEvidence
+
+    def __post_init__(self) -> None:
+        """Require a validated correlation."""
+        super().__post_init__()
+        if not isinstance(self.elf, ElfAddressEvidence):
+            raise ValueError("ELF evidence requires an address correlation")
 
 
 @dataclass(frozen=True)

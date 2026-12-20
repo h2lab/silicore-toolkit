@@ -468,6 +468,36 @@ product and inspect `audit product evidence` to retrieve record IDs.
 As with all product inputs, changes are not watched: reattach a changed
 analysis or SVD and review stale findings.
 
+For an imported ELF, use the same verified reverse snapshot to retain symbol
+and DWARF line-interval evidence, optionally together with MMIO references and
+an explicitly selected source from the loaded project's authorized roots:
+
+```text
+audit product attach correlate IMAGE_ID COMPONENT ghidra 0x8001000 0x8001002 --svd device.svd --source src/example.c
+```
+
+The source path is project-relative (or starts with an authorized source alias).
+DWARF filenames and directories are untrusted metadata, never file permissions.
+The source file's SHA-256 records its contents at attachment time; matching a
+name does not establish that it was used to build the ELF. DWARF and symbol
+results are bounded and may be absent, ambiguous or truncated; inspect their
+limitations. This is static evidence, not proof of execution or target identity.
+
+To retain an already approved `firmware_identity_check` result, export the active
+dossier with `audit --export report.json`, find the sequence number of its
+`llm_tool_result` event, then enter:
+
+```text
+audit product attach identity IMAGE_ID COMPONENT RESULT_EVENT
+```
+
+The attachment requires an unredacted, untruncated result and its matching call
+in the active dossier. It matches the complete imported ELF SHA-256, preserves
+the measurement, event, context, timestamp and verdict, and performs no new
+target read. A verdict applies only to the compared regions at that time and
+can cover multiple loaded ELFs; later reprogramming invalidates the observation.
+Neither it nor the DWARF correlation makes a security decision for the auditor.
+
 ### Recording an observation
 
 An observation is distinct from a compliance decision. For example, after
