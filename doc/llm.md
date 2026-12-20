@@ -757,15 +757,6 @@ regions it reads are determined by the loaded artifacts; it requires auditor
 approval and is denied when `memory_read` is prohibited or denied address
 ranges are configured.
 
-The manual `capture-thumb ADDRESS BYTES` dashboard command performs a bounded
-read as an explicit auditor action, not through the agent policy or its
-approval workflow; like other manual debugger commands, it can have target
-side effects. Captures remain in the dashboard until the
-auditor selects one and chooses **Send dump to agent**, which disassembles it
-locally and sends the result as a potentially stale snapshot. Captures may
-contain sensitive firmware; selecting and sending one discloses it to the
-configured provider. At most ten captures are retained in memory.
-
 All tools have an
 optional `timeout` in seconds (0.001-300, default 30); the client waits five
 additional seconds for the response. The parameter is forwarded to existing

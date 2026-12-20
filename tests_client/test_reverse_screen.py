@@ -164,7 +164,9 @@ def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
             await pilot.pause(0.3)
             selector = app.query_one("#reverse-image", Select)
             assert selector.value == image.image_id
-            await pilot.click("#reverse-open")
+            tabs = app.query_one("#central-tabs", TabbedContent)
+            tabs.query_one("ContentTabs").focus()
+            await pilot.press("right")
             await pilot.pause()
             assert selector.value == image.image_id
             await pilot.click("#reverse-load")
@@ -222,7 +224,9 @@ def test_target_svd_review_rejects_changed_snapshot(
         requester = Requester()
         async with app.run_test(size=(160, 55)) as pilot:
             app.query_one(ReversePanel)._client = requester
-            await pilot.click("#reverse-open")
+            tabs = app.query_one("#central-tabs", TabbedContent)
+            tabs.query_one("ContentTabs").focus()
+            await pilot.press("right")
             await pilot.pause()
             app.query_one("#reverse-image", Select).value = image.image_id
             app.query_one("#reverse-provider", Input).value = "fixture"
@@ -276,7 +280,9 @@ def test_reverse_journal_and_local_names_reopen(
                 panel = app.query_one(ReversePanel)
                 panel._journal = lambda: journal
                 panel._journal_persistent = True
-                await pilot.click("#reverse-open")
+                tabs = app.query_one("#central-tabs", TabbedContent)
+                tabs.query_one("ContentTabs").focus()
+                await pilot.press("right")
                 await pilot.pause()
                 app.query_one("#reverse-image", Select).value = image.image_id
                 app.query_one("#reverse-provider", Input).value = "fixture"
@@ -303,7 +309,9 @@ def test_reverse_journal_and_local_names_reopen(
                 panel = reopened.query_one(ReversePanel)
                 panel._journal = lambda: journal
                 panel._journal_persistent = True
-                await pilot.click("#reverse-open")
+                tabs = reopened.query_one("#central-tabs", TabbedContent)
+                tabs.query_one("ContentTabs").focus()
+                await pilot.press("right")
                 await pilot.pause()
                 reopened.query_one("#reverse-image", Select).value = image.image_id
                 reopened.query_one("#reverse-provider", Input).value = "fixture"
@@ -344,7 +352,9 @@ def test_agent_conclusions_refresh_without_overwriting_auditor_work(
             async with app.run_test(size=(160, 55)) as pilot:
                 panel = app.query_one(ReversePanel)
                 panel._journal = lambda: journal
-                await pilot.click("#reverse-open")
+                tabs = app.query_one("#central-tabs", TabbedContent)
+                tabs.query_one("ContentTabs").focus()
+                await pilot.press("right")
                 await pilot.pause()
                 app.query_one("#reverse-image", Select).value = image.image_id
                 app.query_one("#reverse-provider", Input).value = "fixture"
@@ -450,7 +460,8 @@ def test_dashboard_reverse_tabs_filter_and_approve_offline(
             screen = app.screen
             tabs = screen.query_one("#central-tabs", TabbedContent)
             assert tabs.active == "central-output"
-            await pilot.click("#reverse-open")
+            tabs.query_one("ContentTabs").focus()
+            await pilot.press("right")
             await pilot.pause()
             assert app.screen is screen and tabs.active == "reverse-tab-image"
             screen.query_one("#reverse-image", Select).value = image.image_id
@@ -556,7 +567,9 @@ def test_evidence_filter_and_pagination(
     async def exercise() -> None:
         app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
         async with app.run_test(size=(160, 55)) as pilot:
-            await pilot.click("#reverse-open")
+            tabs = app.query_one("#central-tabs", TabbedContent)
+            tabs.query_one("ContentTabs").focus()
+            await pilot.press("right")
             await pilot.pause()
             app.screen.query_one("#reverse-image", Select).value = image.image_id
             app.screen.query_one("#reverse-provider", Input).value = "fixture"
@@ -580,7 +593,7 @@ def test_evidence_filter_and_pagination(
     asyncio.run(exercise())
 
 
-def test_compact_dashboard_opens_central_firmware_tab(
+def test_compact_dashboard_firmware_tab_refreshes_and_replaces_action_row(
     review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
 ) -> None:
     workspace, image, svd, _ = review
@@ -589,13 +602,19 @@ def test_compact_dashboard_opens_central_firmware_tab(
         app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
-            await pilot.click("#reverse-open")
+            tabs = app.query_one("#central-tabs", TabbedContent)
+            tabs.query_one("ContentTabs").focus()
+            await pilot.press("right")
             await pilot.pause()
-            assert app.query_one("#central-tabs", TabbedContent).active == "reverse-tab-image"
+            assert tabs.active == "reverse-tab-image"
+            assert not app.query("#dump-actions")
+            assert not app.query("#dump-select")
+            assert not app.query("#send-dump")
+            assert not app.query("#reverse-open")
+            app.query_one("#reverse-image", Select).value = image.image_id
             assert app.query_one("#reverse-load", Button).region.width > 0
             assert app.query_one("#output-column").region.height >= 16
             assert app.query_one("#output-column").region.width >= 76
-            app.query_one("#reverse-image", Select).value = image.image_id
             app.query_one("#reverse-provider", Input).value = "fixture"
             app.query_one("#reverse-svd", Input).value = str(svd)
             app.query_one("#reverse-load", Button).focus()
@@ -603,7 +622,6 @@ def test_compact_dashboard_opens_central_firmware_tab(
             await pilot.press("enter")
             await pilot.pause()
             assert "Loaded" in str(app.query_one("#reverse-status", Static).render())
-            tabs = app.query_one("#central-tabs", TabbedContent)
             tabs.query_one("ContentTabs").focus()
             await pilot.press("right")
             await pilot.pause()

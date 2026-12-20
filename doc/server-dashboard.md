@@ -90,13 +90,13 @@ panel. This history is local to the client session.
 
 The firmware workspace is local to the dashboard. Acquisition requires a
 connected, stopped target, but importing an existing image, viewing saved
-analysis and correlating it with a local SVD do not. Open **Reverse review**
-at the bottom of the dashboard to select the central **Firmware** tab, even
-when the server is disconnected. The central panel retains the **Output** tab
-alongside the reverse views; the target and log panels remain available. On a
-narrow terminal the panels stack vertically. Focus the tab bar and use the
-left and right arrow keys to reach tabs outside the visible width. The
-dashboard reports a connection failure when offline, but local operations
+analysis and correlating it with a local SVD do not. Select the central
+**Firmware** tab to open reverse review; activating it refreshes the image
+list, even when the server is disconnected. The central panel retains the
+**Output** tab alongside the reverse views; the target and log panels remain
+available. On a narrow terminal the panels stack vertically. Focus the tab bar
+and use the left and right arrow keys to reach tabs outside the visible width.
+The dashboard reports a connection failure when offline, but local operations
 remain available. Submitting a command or agent request selects **Output** so
 its response remains visible. `--firmware-workspace DIR` selects the local
 workspace.
@@ -171,16 +171,16 @@ not establish that a connected target runs that image.
 
 ### Inspect evidence and approve names
 
-Click **Reverse review**, expand **Image and sources** in the central
-**Firmware** tab if necessary, select the image and enter its provider identifier
-(`ghidra` for the standard provider). Enter a local SVD path or tick **Use
-connected target SVD**, then click **Load**. Do not select both SVD sources.
+Select the central **Firmware** tab, expand **Image and sources** if necessary,
+select the image and enter its provider identifier (`ghidra` for the standard
+provider). Enter a local SVD path or tick **Use connected target SVD**, then
+click **Load**. Do not select both SVD sources.
 The target SVD is retrieved from the server, not from its filesystem path.
 The settings collapse after a successful load; reopen them to change inputs.
-Opening the review refreshes the image list, as do successful agent dump and
-analysis operations. A new image is selected when no image is selected; an
-existing review is not replaced. If the selected image has no saved analysis
-yet, **Load** displays its manifest and says that analysis is still needed.
+Successful agent dump and analysis operations also refresh the list. Select an
+image after the initial load; a selected image remains selected on refresh.
+If it has no saved analysis yet, **Load** displays its manifest and says that
+analysis is still needed.
 **Refresh** also lists images created outside this dashboard. The SVD and
 skills path are optional; leave them empty to inspect the image manifest
 and provider-exported functions without hardware correlation. To use the
