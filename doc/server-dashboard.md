@@ -445,6 +445,28 @@ candidate record numbers in `assess` for fresh reviews. The most recent record
 for a category and source supersedes earlier ones. `not_satisfied` creates a
 current finding; `not_applicable` also requires a justification and evidence.
 Reviewer names are operator declarations, not authenticated signatures.
+The report records `controls_catalogue_version`: opening an older product
+replays its evidence and decisions against the installed catalogue, which can
+change the displayed assessment. Preserve earlier exported session reports to
+retain their original catalogue and assessment.
+
+To bind a finding to an instruction already present in the selected provider
+result, attach it before recording a note:
+
+```text
+audit product attach instruction IMAGE_ID COMPONENT ghidra 0x8001000 0x8001002
+audit product attach instruction IMAGE_ID COMPONENT ghidra 0x8001000 0x8001002 device.svd
+```
+
+Function and instruction addresses must match the verified snapshot. The
+optional local SVD adds static register matches, mapping confidence and
+unmatched references, along with the SVD digest. It does **not** establish
+that the SVD matches the target, or that the instruction executed. The record
+retains the function, instruction and SVD information for later review and
+can be selected as evidence for a human finding on `analysis`. Reopen the
+product and inspect `audit product evidence` to retrieve record IDs.
+As with all product inputs, changes are not watched: reattach a changed
+analysis or SVD and review stale findings.
 
 ### Recording an observation
 
@@ -476,6 +498,49 @@ filenames for reports; install `silicore-toolkit[audit-pdf]` for `.pdf`.
 addition to normal session context. `share off`, changing the selection or
 recording a new action disables this for future sessions. Already disclosed
 context is not revoked. This is documentary review, not certification.
+
+### Reconstructing a product review
+
+With `--llm PROVIDER --llm-store SESSION_DB`, use separate session and
+product files. Start recording **before** starting the review:
+
+```text
+audit start "Release review"
+audit product open release.sqlite
+audit product share tools
+/new
+```
+
+In the new agent session, request a documentary review. Each product tool
+requires approval. `audit_requirements` returns controls and statuses;
+`audit_evidence` returns candidate IDs, timestamps, categories, artifact
+counts and limited descriptions (not files). `audit_propose` requires an
+eligible ID, a confidence level, rationale and proposed observation. Its
+result stays in the session journal, never in the list of human decisions.
+For instruction evidence the shared metadata also includes function and
+instruction addresses, function and mnemonic names, register matches and
+unmatched references; review the requested disclosure before approving it.
+Review the draft and record any decision separately with `audit product
+note` or `audit product review`. Reopen sharing and start a new agent
+session after a product change. To finish:
+
+```text
+audit product share off
+audit stop
+audit --export session.json
+```
+
+In the exported events pair `manual_start` and `manual_result` by
+`operation_id`. Successful product actions carry `data.product_audit` with
+the revision and SHA-256 of the product snapshot. Opening a product or
+starting/resuming a dossier with a selected product includes its full
+history, **including earlier product records**, not earlier conversations.
+Subsequent changes include the latest record. Correlate tool calls and
+results by session and call ID; distinguish failed attempts from a returned
+`pending_human_review` draft. Inspect `collection_gaps` before drawing
+conclusions. Masking may change text; hashes identify the original snapshot.
+Keep source artifacts separately. Without an active dossier only the product
+journal retains product evidence and decisions, not a trace of every command.
 
 ## Troubleshooting
 

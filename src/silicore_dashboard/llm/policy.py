@@ -123,7 +123,7 @@ class ProtectionPolicy:
         known = {
             definition.name
             for definition in self._catalogue.definitions(
-                include_sources=True, include_project=True, include_elf=True
+                include_sources=True, include_project=True, include_elf=True, include_audit=True
             )
         }
         tools = tuple(denied_tools)
@@ -212,6 +212,11 @@ class ProtectionPolicy:
         if call.name in self._denied_tools:
             return PolicyDecision(
                 PolicyOutcome.DENY, ("tool is prohibited by local configuration",)
+            )
+        if call.name in {"audit_requirements", "audit_evidence", "audit_propose"}:
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                ("share product review metadata or journal a draft; not a compliance decision",),
             )
         if call.name == "investigation_firmware":
             if self._denied_tools & {"grep", "read", "elf_symbol_lookup"}:

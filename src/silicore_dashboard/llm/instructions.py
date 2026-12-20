@@ -44,6 +44,11 @@ def agent_instructions(
         "local validation and approval. "
         "A denial is not permission to bypass policy. Never claim an unexecuted action succeeded. "
         "Distinguish observations from inference and do not contradict reported field values. "
+        "For every audit conclusion cite specific evidence and explain your confidence "
+        "(low, medium or high), limitations and conflicting observations. If evidence is "
+        "missing, report low confidence, identify what is needed and withhold a verdict. "
+        "Propose assessments for review; only the human auditor can confirm findings or "
+        "decide compliance. Tool approval is not validation of a conclusion. "
         "Do not guess register-field meanings or system configuration from missing information; "
         "state when the evidence is insufficient. Observations describe the time they were "
         "captured; do not assume they still reflect the current target state. "
@@ -59,6 +64,8 @@ def agent_instructions(
     )
     if any(tool.name == "skill_list" for tool in tools):
         instructions += (
+            "For product audits, look up auditor and secure-review via skill_list if absent "
+            "from the initial summary and load relevant skills with skill_load when available. "
             "For architecture-specific source or binary analysis, check available_skills in "
             "the audit data if present, or use skill_list. Load a relevant skill and only "
             "the reference portions needed; use skill_list if the catalogue is incomplete. "
@@ -78,6 +85,12 @@ def agent_instructions(
             "details as retrieved facts. "
             "Filters match exact corpus metadata; if a filtered search is empty, retry without "
             "uncertain filters before concluding that documentation is unavailable. "
+        )
+    if any(tool.name == "audit_requirements" for tool in tools):
+        instructions += (
+            "For product reviews use audit_requirements then audit_evidence. Candidate metadata "
+            "is not proof of compliance. Use audit_propose only for a supported draft, citing "
+            "the current evidence ID, confidence and limitations. It is not a human decision. "
         )
     if any(tool.name == "project_details" for tool in tools):
         instructions += (

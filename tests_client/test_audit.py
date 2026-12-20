@@ -25,14 +25,15 @@ from silicore_dashboard.llm.rendering import describe_audit
 from silicore_dashboard.audit_report import make_report, write_report
 from silicore_dashboard.llm.confidentiality import Redactor
 from silicore_dashboard.llm.project.details import MAX_PROJECT_DETAILS_BYTES, project_details
-from silicore_dashboard.llm.contracts import ContextFact, MemoryMapContext, TargetContext
-from silicore_dashboard.llm.controller import AgentSettings
-from silicore_dashboard.llm.provider import TextDelta, TurnFinished
+from silicore_dashboard.llm.contracts import ContextFact, MemoryMapContext, TargetContext, ToolCall
+from silicore_dashboard.llm.controller import AgentController, AgentSettings
+from silicore_dashboard.llm.provider import TextDelta, ToolResults, TurnFinished
 from silicore_dashboard.llm.scripted import ScriptedProvider
 from silicore_dashboard.project import LoadedProject, ProjectArtifact
 from silicore_dashboard.project_sources import SourceRoot, SourceWorkspace
 from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, ProjectComponent
+from test_llm_agent_cli import Recorder, TrackedProvider, _answer, _calls, _context
 
 NOW = "2026-01-01T00:00:00+00:00"
 PROJECT = b"""
@@ -138,9 +139,7 @@ def test_offline_product_review_replay_and_supersession(tmp_path: Path) -> None:
     data = json.loads(report.read_text())
     assert data["coverage"]["stale"] == 1 and data["findings"] == []
     assert data["history"][1]["action"]["rationale"] == "draft"
-    assert next(a for a in data["assessments"] if a["requirement"] == "update")[
-        "candidates"
-    ] == [3]
+    assert next(a for a in data["assessments"] if a["requirement"] == "update")["candidates"] == [3]
 
 
 def test_product_observations_preserve_evidence_and_decisions(tmp_path: Path) -> None:
@@ -206,7 +205,7 @@ def test_product_project_and_target_attachments(tmp_path: Path) -> None:
     asyncio.run(run())
     assert {method for method, _, _ in rpc.requests} == set(_responses())
     project = store.load(db)
-    assert project.coverage()["review_required"] == 4
+    assert project.coverage()["review_required"] == 9
     assert str(tmp_path) not in json.dumps(project.report())
 
 
@@ -565,6 +564,13 @@ def test_dossier_exports_only_work_in_scope_and_survives_restart(tmp_path: Path)
         await first.execute_command('audit start "Firmware review"')
         audit_id = first._agent.audit_store().active_audit
         assert audit_id is not None
+        product = tmp_path / "product.sqlite"
+        procedure = tmp_path / "procedure.txt"
+        procedure.write_text("policy")
+        await first.execute_command(f'audit product create "{product}" device v1')
+        await first.execute_command(f'audit product attach document app "{procedure}"')
+        await first.execute_command("audit product review update satisfied 99 operator wrong")
+        await first.execute_command("audit product review update satisfied 1 operator accepted")
         await first._agent_request("password=agent-value")
         await first.execute_command("show version")
         await first.execute_command(f'audit --export "{database}"')
@@ -576,6 +582,9 @@ def test_dossier_exports_only_work_in_scope_and_survives_restart(tmp_path: Path)
         second = dashboard()
         assert second._agent is not None
         await second.execute_command(f"audit resume {audit_id}")
+        await second.execute_command(f'audit product open "{product}"')
+        await second.execute_command("audit product close")
+        product.unlink()
         await second._agent_request("after restart")
         await second.execute_command(f'audit --export "{report}"')
         assert json.loads(report.read_text())["audit"]["status"] == "open"
@@ -601,6 +610,88 @@ def test_dossier_exports_only_work_in_scope_and_survives_restart(tmp_path: Path)
     assert svd["peripherals"][-1] == peripheral
     assert any("interrupted" in gap["reason"] for gap in document["collection_gaps"])
     assert "password=manual-value" in raw.read_text()
+    results = [event["payload"] for event in document["events"] if event["kind"] == "manual_result"]
+    assert any(
+        r["outcome"] == "error" and "current evidence" in r["data"]["message"] for r in results
+    )
+    revisions = [r["data"]["product_audit"] for r in results if "product_audit" in r["data"]]
+    created, attached, reviewed, reopened, closed = revisions
+    assert created["revision"] == 0 and attached["revision"] == 1 and closed == {}
+    assert reviewed["sha256"] == reopened["sha256"]
+    assert reviewed["record"]["action"]["evidence_id"] == 1
+    assert reopened["report"]["history"][0] == attached["record"]
+    assert reopened["report"]["coverage"]["satisfied"] == 1
+
+
+def test_product_agent_drafts_are_journaled_not_decisions(tmp_path: Path) -> None:
+    """Approve metadata and drafts, rejecting stale sessions and invalid evidence."""
+    proposal = {
+        "requirement": "update",
+        "evidence_id": 1,
+        "confidence": "low",
+        "proposal": "Request a signed procedure",
+        "rationale": "Only a file reference was provided",
+    }
+    provider = TrackedProvider(
+        _calls(ToolCall("a", "audit_requirements", {})),
+        _calls(ToolCall("b", "audit_evidence", {"requirement": "update"})),
+        _calls(ToolCall("c", "audit_propose", {**proposal, "evidence_id": 99})),
+        _calls(ToolCall("d", "audit_propose", proposal)),
+        _answer("Draft only"),
+        _calls(ToolCall("e", "audit_requirements", {})),
+        _answer("Revoked"),
+    )
+    recorder = Recorder()
+    recorder.release.set()
+    db = tmp_path / "release.db"
+    doc = tmp_path / "policy.txt"
+    doc.write_text("not disclosed")
+    settings = AgentSettings(provider, store_path=tmp_path / "session.db")
+    app = SilicoreDashboardApp("ws://localhost")
+    app._append_output = Mock()
+    app.client.request = FakeRpc(
+        {
+            **_responses(),
+            "target.context": json.loads(json.dumps(asdict(_context()))),
+        }
+    ).request
+    controller = AgentController(
+        settings,
+        app.client,
+        approver=recorder.approver,
+        sink=recorder.events.append,
+        audit=app._audit,
+    )
+
+    async def run() -> None:
+        execute = app._execute_audit_command
+        journal = controller.audit_store()
+        app._audit_journal = journal
+        journal.start_audit("test", (await app._audit.refresh(app.client)).to_json())
+        try:
+            await execute(f'audit product create "{db}" device v1')
+            await execute(f'audit product attach document controller "{doc}"')
+            await execute("audit product share tools")
+            await controller.submit("Review")
+            await execute("audit product share off")
+            await controller.submit("Check again")
+            session = provider.sessions[0]
+            results = [
+                message.results[0] for message in session.inputs if isinstance(message, ToolResults)
+            ]
+            assert [r.is_error for r in results] == [False, False, True, False, True]
+            assert "policy.txt" not in results[1].content
+            assert "pending_human_review" in results[3].content
+            assert len(recorder.requests) == 5
+            _, events = journal.read_audit()
+            assert any(
+                e["kind"] == "llm_tool_result" and "pending_human_review" in str(e) for e in events
+            )
+            assert len(store.load(db).records) == 1
+        finally:
+            await controller.close()
+
+    asyncio.run(run())
 
 
 def test_invalid_report_preserves_destination(tmp_path: Path) -> None:

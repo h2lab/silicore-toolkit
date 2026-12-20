@@ -34,6 +34,8 @@ from silicore_dashboard.firmware import (
 )
 from silicore_dashboard.llm.contracts import JsonObject
 from silicore_dashboard.llm.controller import AgentSettings
+from silicore_dashboard.product_audit import _tools
+from silicore_audit import store as product_store
 from silicore_dashboard.llm.knowledge import KnowledgeClient
 from silicore_dashboard.llm.orchestrator import AgentBudget, RunOutcome
 from silicore_dashboard.llm.registry import default_registry
@@ -178,6 +180,74 @@ def test_product_attaches_only_verified_analysis(tmp_path: Path) -> None:
         result.write_text(json.dumps(_analysis_result(image, "00" * 32)))
         with pytest.raises(AnalysisError, match="digest"):
             await app._execute_audit_command(command)
+
+    asyncio.run(run())
+
+
+def test_product_instruction_evidence_reopens_with_svd_and_finding(tmp_path: Path) -> None:
+    """Keep verified instruction and SVD provenance available after reopening the journal."""
+    root = tmp_path / "images"
+    image = _raw_image(FirmwareWorkspace(root), tmp_path)
+    digest = firmware_input_digest(image)
+    result = _analysis_result(image, digest)
+    result["functions"] = [
+        {
+            "start": 0x08001000,
+            "end": 0x08001004,
+            "name": "read_gpio",
+            "instructions": [
+                {"address": 0x08001000, "bytes": "6800", "mnemonic": "ldr", "operands": ["r0"]}
+            ],
+            "memory_references": [
+                {"source": 0x08001000, "target": 0x40000014, "kind": "READ"},
+                {"source": 0x08001000, "target": 0x40000030, "kind": "READ"},
+            ],
+            "calls": [],
+            "basic_blocks": [],
+        }
+    ]
+    analysis_path = save_analysis_result(image, "ghidra", result)
+    svd = tmp_path / "board.svd"
+    svd.write_text("""<device><name>ExampleDevice</name><addressUnitBits>8</addressUnitBits>
+        <peripherals><peripheral><name>GPIOA</name><baseAddress>0x40000000</baseAddress>
+        <registers><register><name>ODR</name><addressOffset>0x14</addressOffset>
+        <size>32</size></register></registers></peripheral></peripherals></device>""")
+    db = tmp_path / "product.sqlite"
+    report = tmp_path / "report.json"
+    app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=root)
+    app._append_output = Mock()
+
+    async def run() -> None:
+        execute = app._execute_audit_command
+        await execute(f'audit product create "{db}" device v1')
+        command = f"audit product attach instruction {image.image_id} app ghidra"
+        with pytest.raises(ValueError, match="instruction"):
+            await execute(f"{command} 0x8001000 0x8001002")
+        await execute(f'{command} 0x8001000 0x8001000 "{svd}"')
+        await execute(
+            "audit product note analysis 1 reviewer probable medium high "
+            '"Review required" "Unknown" "Static only" "Inspect source"'
+        )
+        await execute("audit product close")
+        await execute(f'audit product open "{db}"')
+        await execute("audit product observation 2")
+        observation = json.loads(app._append_output.call_args.args[0])
+        evidence = observation["evidence"]["action"]
+        assert evidence["location"]["function_name"] == "read_gpio"
+        assert evidence["location"]["instruction_address"] == 0x08001000
+        assert evidence["location"]["registers"][0]["register"] == "ODR"
+        assert "0x40000030" in evidence["location"]["unmatched"][0]
+        assert (
+            evidence["artifacts"][1]["sha256"]
+            == hashlib.sha256(analysis_path.read_bytes()).hexdigest()
+        )
+        assert evidence["artifacts"][2]["sha256"] == hashlib.sha256(svd.read_bytes()).hexdigest()
+        shared = _tools(product_store.load(db))(
+            "audit_evidence", {"requirement": "analysis", "offset": 0}
+        )
+        assert shared["items"][0]["location"]["registers"][0]["register"] == "ODR"
+        await execute(f'audit product report "{report}"')
+        assert json.loads(report.read_text())["security_findings"][0]["evidence_id"] == 1
 
     asyncio.run(run())
 

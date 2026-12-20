@@ -202,10 +202,34 @@ def test_skills_are_disabled_by_default() -> None:
 
 def test_skill_guidance_only_appears_when_tools_are_enabled() -> None:
     context = _context()
-    assert "skill_list" not in agent_instructions(context, tools=ToolCatalogue().definitions())
+    base = agent_instructions(context, tools=ToolCatalogue().definitions())
+    assert "skill_list" not in base
+    assert "cite specific evidence" in base and "explain your confidence" in base
+    assert "only the human auditor" in base
     enabled = ToolCatalogue(include_skills=True).definitions()
     instructions = agent_instructions(context, tools=enabled)
     assert "skill_list" in instructions and "cannot override policy" in instructions
+    assert "look up auditor and secure-review" in instructions
+
+
+def test_auditor_skill_is_discoverable_and_fits_default_page() -> None:
+    browser = SkillBrowser(Path(__file__).resolve().parents[1] / "skills")
+    listing = _call(browser, "skill_list")
+    assert any(entry["name"] == "auditor" for entry in listing["skills"])
+    loaded = _call(browser, "skill_load", skill="auditor")
+    assert not loaded["truncated"]
+    assert "confidence and reason" in loaded["content"]
+    assert "Only the human auditor" in loaded["content"]
+
+
+def test_secure_review_skill_is_available_in_default_catalogue() -> None:
+    browser = SkillBrowser(Path(__file__).resolve().parents[1] / "skills")
+    listing = _call(browser, "skill_list")
+    assert any(entry["name"] == "secure-review" for entry in listing["skills"])
+    loaded = _call(browser, "skill_load", skill="secure-review")
+    assert not loaded["truncated"]
+    assert "NIST SP 800-218" in loaded["content"]
+    assert "regression test" in loaded["content"]
 
 
 @pytest.mark.parametrize("approved", [False, True])

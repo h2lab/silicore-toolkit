@@ -369,6 +369,7 @@ class ToolGateway:
         sources: SourceBrowser | None = None,
         sources_current: Callable[[], bool] | None = None,
         project_details: Callable[[str, int, int], JsonObject] | None = None,
+        product_tools: Callable[[str, JsonObject], JsonObject] | None = None,
         project_current: Callable[[], bool] | None = None,
         elf: ElfInspector | None = None,
         elf_current: Callable[[], bool] | None = None,
@@ -398,6 +399,7 @@ class ToolGateway:
         self._sources = sources
         self._sources_current = sources_current
         self._project_details = project_details
+        self._product_tools = product_tools
         self._project_current = project_current
         self._elf = elf
         self._elf_current = elf_current
@@ -921,6 +923,25 @@ class ToolGateway:
                         results.append(result)
                         if result.is_error:
                             break
+                        continue
+                    if call.method.startswith("local.audit."):
+                        if self._product_tools is None:
+                            raise GatewayError("product sharing is disabled", tuple(results))
+                        try:
+                            with trace.span("gateway.call", kind="audit", **labels):
+                                product_data = self._product_tools(
+                                    call.name, call.tool_call().arguments
+                                )
+                        except ValueError as error:
+                            results.append(
+                                ToolResult(
+                                    call.call_id, json.dumps({"error": str(error)}), is_error=True
+                                )
+                            )
+                            break
+                        results.append(
+                            trace.result(step, call.call_id, product_data, command=False)
+                        )
                         continue
                     if call.method == "local.project.details":
                         if (

@@ -344,6 +344,7 @@ class AuditContextManager:
         self._project: ProjectContext | None = None
         self._latest: AuditContext | None = None
         self.product_coverage: dict[str, int] | None = None
+        self.product_tools: Callable[[str, JsonObject], JsonObject] | None = None
 
     @property
     def project(self) -> ProjectContext | None:

@@ -4,23 +4,29 @@
 """Product assurance independent of the dashboard, target and AI providers."""
 
 from .model import (
+    AnalysisEvidence,
+    AnalysisLocation,
     AssessmentResult,
     AuditAction,
     AuditArtifact,
     AuditProject,
     AuditRequirement,
     Evidence,
+    RegisterReference,
     Review,
     SecurityFinding,
 )
 
 __all__ = [
+    "AnalysisEvidence",
+    "AnalysisLocation",
     "AssessmentResult",
     "AuditAction",
     "AuditArtifact",
     "AuditProject",
     "AuditRequirement",
     "Evidence",
+    "RegisterReference",
     "Review",
     "SecurityFinding",
 ]

@@ -98,10 +98,25 @@ Each skill is a directory named by a lowercase identifier with a `SKILL.md`
 containing YAML front matter (`name` and `description`) and an optional
 `references/` directory of Markdown files. The distribution includes
 `arm-cortex-m`, `arm-cortex-m-memory-analysis`,
-`arm-cortex-m-reverse-engineering`, `rtos-camelot` and `rtos-zephyr`; add
+`arm-cortex-m-reverse-engineering`, `auditor`, `secure-review`, `rtos-camelot`, `rtos-zephyr`
+and `stm32`; add
 packaging entries for additional
 bundled skills. Custom directories may contain further skills without changing
 the dashboard.
+
+With `--llm-skills`, ask the agent to load `auditor` for a
+[product assurance review](server-dashboard.md#product-assurance).
+It distinguishes dump-only, ELF and source evidence. It does not expose
+the product database or turn dashboard commands into agent tools. During an
+active dossier, `audit product share tools` explicitly enables the three
+[product review tools](server-dashboard.md#reconstructing-a-product-review)
+for a new session. Sharing counts alone does not grant this access.
+Even without skills, the shared instructions ask for evidence and a justified
+confidence level per conclusion. The agent proposes an interpretation; only
+the human auditor confirms a finding or decides compliance. Authorizing a tool
+does not validate its interpretation.
+The `secure-review` skill supplements `auditor` with an evidence-led review,
+remediation and regression-test workflow, and references to OWASP and NIST.
 
 When enabled, the initial audit data includes up to three skill names and
 shortened descriptions (at most 200 characters each). Truncation and additional

@@ -1848,6 +1848,35 @@ class SilicoreDashboardApp(App[None]):
             "suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]"
         )
 
+    async def _execute_product_command(self, command: str, args: list[str]) -> None:
+        if self._audit_transition:
+            raise StoreError("wait for the audit snapshot to complete")
+        journal = self._audit_journal
+        recording = journal is not None and journal.active_audit is not None
+        operation = uuid4().hex
+        if recording and journal is not None:
+            journal.record_audit("manual_start", {"operation_id": operation, "command": command})
+        self._manual_running += 1
+        try:
+            if args == ["share", "tools"] and not recording:
+                raise StoreError("start or resume an audit dossier before sharing product tools")
+            result = await self._product.execute(
+                args, self._audit, self._firmware_workspace, self.client
+            )
+        except asyncio.CancelledError:
+            self._finish_manual(operation, "cancelled", {})
+            raise
+        except (AnalysisError, RpcError, OSError, ValueError, StoreError, sqlite3.Error) as error:
+            self._finish_manual(operation, "error", {"message": str(error)})
+            raise
+        else:
+            if recording:
+                data = self._product.checkpoint(full=args[:1] in (["open"], ["create"]))
+                self._finish_manual(operation, "ok", {"product_audit": data, "output": result})
+            self._append_output(result)
+        finally:
+            self._manual_running -= 1
+
     async def _execute_audit_command(self, command: str) -> bool:
         """Gather and display the audit context, optionally saving it as local JSON."""
         name = command.split(maxsplit=1)[0].lower() if command.strip() else ""
@@ -1855,10 +1884,7 @@ class SilicoreDashboardApp(App[None]):
             return False
         arguments = shlex.split(command)[1:]
         if arguments[:1] == ["product"]:
-            result = await self._product.execute(
-                arguments[1:], self._audit, self._firmware_workspace, self.client
-            )
-            self._append_output(result)
+            await self._execute_product_command(command, arguments[1:])
             return True
         if arguments and arguments[0] in _AUDIT_SUBCOMMANDS:
             await self._execute_audit_dossier(arguments[0], arguments[1:])
@@ -1938,6 +1964,12 @@ class SilicoreDashboardApp(App[None]):
                 self._append_output(f"Audit resumed: {arguments[0]}")
             else:
                 self._append_output(f"Audit closed: {journal.stop_audit(snapshot)}")
+                self._audit.product_tools = None
+            if action in {"start", "resume"} and self._product.path is not None:
+                operation = self._begin_manual("audit product scope")
+                self._finish_manual(
+                    operation, "ok", {"product_audit": self._product.checkpoint(full=True)}
+                )
         finally:
             self._audit_transition = False
 

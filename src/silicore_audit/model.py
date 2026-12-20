@@ -42,6 +42,7 @@ class AuditRequirement:
     frameworks: tuple[str, ...] = ()
 
 
+CONTROLS_VERSION = 2
 CONTROLS = (
     AuditRequirement(
         "build", "Identify the released build", ("project", "firmware"), ("NIST SSDF PS.3",)
@@ -50,13 +51,38 @@ CONTROLS = (
     AuditRequirement("analysis", "Review static analysis coverage", ("analysis",)),
     AuditRequirement("target", "Confirm the hardware inventory", ("target", "document")),
     AuditRequirement("production", "Document production configuration", ("document",)),
-    AuditRequirement("boot", "Provide boot policy", ("document",), ("PSA Certified", "SESIP")),
     AuditRequirement(
-        "update", "Provide update procedure", ("document",), ("IEC 62443-4-1 SUM", "SESIP")
+        "boot",
+        "Review boot policy and implementation",
+        ("document", "sources", "analysis"),
+        ("PSA Certified", "SESIP"),
     ),
-    AuditRequirement("access", "Provide access policy", ("document",), ("IEC 62443-4-2 FR 1",)),
+    AuditRequirement(
+        "update",
+        "Review update procedure and implementation",
+        ("document", "sources", "analysis"),
+        ("IEC 62443-4-1 SUM", "SESIP"),
+    ),
+    AuditRequirement(
+        "access",
+        "Review authentication and access policy",
+        ("document", "sources", "analysis", "target"),
+        ("IEC 62443-4-2 FR 1",),
+    ),
     AuditRequirement("qualification", "Review qualification results", ("test",)),
     AuditRequirement("dependencies", "Review component inventory", ("project", "document")),
+    AuditRequirement(
+        "memory",
+        "Review input handling and memory safety",
+        ("document", "sources", "analysis", "test"),
+        ("NIST SP 800-218",),
+    ),
+    AuditRequirement(
+        "debug",
+        "Review debug interfaces and production access",
+        ("document", "sources", "analysis", "target"),
+        ("NISTIR 8259A",),
+    ),
 )
 _KINDS = {kind for control in CONTROLS for kind in control.accepts}
 
@@ -95,6 +121,72 @@ class Evidence:
             f"{external}/{calls} reported calls outside the function index; "
             "static only, total image coverage unknown",
         )
+
+
+@dataclass(frozen=True)
+class RegisterReference:
+    """A static SVD match for one instruction, including mapping uncertainty."""
+
+    peripheral: str
+    register: str
+    address: int
+    operation: str
+    confidence: str
+
+    def __post_init__(self) -> None:
+        """Validate the retained register reference."""
+        _text(self.peripheral, self.register)
+        if type(self.address) is not int or self.address < 0:
+            raise ValueError("register address must be non-negative")
+        if self.operation not in ("read", "write", "read_write", "unknown"):
+            raise ValueError("invalid register operation")
+        if self.confidence not in ("low", "medium", "high"):
+            raise ValueError("invalid register confidence")
+
+
+@dataclass(frozen=True)
+class AnalysisLocation:
+    """A provider-reported instruction and optional SVD correlation."""
+
+    function_address: int
+    function_name: str
+    instruction_address: int
+    mnemonic: str
+    operands: tuple[str, ...]
+    registers: tuple[RegisterReference, ...]
+    unmatched: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        """Validate a serialized analysis location."""
+        _text(self.function_name, self.mnemonic)
+        for address in (self.function_address, self.instruction_address):
+            if type(address) is not int or address < 0:
+                raise ValueError("analysis addresses must be non-negative")
+        if not isinstance(self.operands, tuple) or not all(
+            isinstance(value, str) for value in self.operands
+        ):
+            raise ValueError("instruction operands must be strings")
+        if not isinstance(self.registers, tuple) or not all(
+            isinstance(value, RegisterReference) for value in self.registers
+        ):
+            raise ValueError("invalid register references")
+        if not isinstance(self.unmatched, tuple) or not all(
+            isinstance(value, str) and value.strip() for value in self.unmatched
+        ):
+            raise ValueError("invalid unresolved references")
+
+
+@dataclass(frozen=True)
+class AnalysisEvidence(Evidence):
+    """A precise static instruction and its original artifact identities."""
+
+    location: AnalysisLocation
+
+    def __post_init__(self) -> None:
+        """Require a validated analysis location."""
+        super().__post_init__()
+        if self.kind != "analysis" or not isinstance(self.location, AnalysisLocation):
+            raise ValueError("analysis evidence requires an analysis location")
 
 
 @dataclass(frozen=True)
@@ -248,6 +340,7 @@ class AuditProject:
             "product": self.name,
             "version": self.version,
             "revision": len(self.records),
+            "controls_catalogue_version": CONTROLS_VERSION,
             "method": "Documentary review of snapshots only; framework references are indicative, "
             "not live verification or certification.",
             "executive_summary": {

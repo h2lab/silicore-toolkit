@@ -10,7 +10,17 @@ import os
 from pathlib import Path
 import sqlite3
 
-from .model import AuditAction, AuditArtifact, AuditProject, Evidence, Review, SecurityFinding
+from .model import (
+    AnalysisEvidence,
+    AnalysisLocation,
+    AuditAction,
+    AuditArtifact,
+    AuditProject,
+    Evidence,
+    RegisterReference,
+    Review,
+    SecurityFinding,
+)
 
 
 def create(path: Path, project: AuditProject) -> None:
@@ -43,7 +53,24 @@ def _read(db: sqlite3.Connection) -> AuditProject:
                 artifacts = data.pop("artifacts")
                 if not isinstance(artifacts, list):
                     raise ValueError("invalid audit artifacts")
-                action = Evidence(artifacts=tuple(AuditArtifact(**a) for a in artifacts), **data)
+                location = data.pop("location", None)
+                if location is None:
+                    action = Evidence(
+                        artifacts=tuple(AuditArtifact(**a) for a in artifacts), **data
+                    )
+                else:
+                    if not isinstance(location, dict):
+                        raise ValueError("invalid analysis location")
+                    location["operands"] = tuple(location["operands"])
+                    location["unmatched"] = tuple(location["unmatched"])
+                    location["registers"] = tuple(
+                        RegisterReference(**item) for item in location["registers"]
+                    )
+                    action = AnalysisEvidence(
+                        artifacts=tuple(AuditArtifact(**a) for a in artifacts),
+                        location=AnalysisLocation(**location),
+                        **data,
+                    )
             elif "classification" in data:
                 action = SecurityFinding(**data)
             else:

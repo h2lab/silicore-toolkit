@@ -580,6 +580,19 @@ class AgentController:
                 elf = ElfInspector(project)
             except ElfError:
                 elf = None
+        active_id = store.active_audit
+        shared = self._audit.product_tools if self._audit and active_id else None
+
+        def query_product(name: str, arguments: JsonObject) -> JsonObject:
+            if (
+                shared is None
+                or self._audit is None
+                or self._audit.product_tools is not shared
+                or store.active_audit != active_id
+            ):
+                raise ValueError("product or dossier changed; open a new agent session")
+            return shared(name, arguments)
+
         with metrics.span("session.tool_schemas", session=session_id) as span:
             tools = ToolCatalogue(
                 include_skills=skills is not None,
@@ -591,6 +604,7 @@ class AgentController:
                 include_sources=sources is not None,
                 include_knowledge=self._settings.knowledge is not None,
                 include_project=project is not None,
+                include_audit=shared is not None,
                 include_elf=elf is not None,
                 black_box=project is None,
             )
@@ -620,6 +634,7 @@ class AgentController:
                 sources=sources,
                 sources_current=lambda: self._audit is not None and self._audit.project is project,
                 project_details=None if project is None else partial(project_details, project),
+                product_tools=query_product if shared is not None else None,
                 project_current=lambda: self._audit is not None and self._audit.project is project,
                 elf=elf,
                 elf_current=lambda: self._audit is not None and self._audit.project is project,

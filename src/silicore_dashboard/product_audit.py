@@ -4,6 +4,7 @@
 """Local product commands; only an explicit target attachment refreshes RPC status."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import asdict
 import hashlib
 import json
@@ -11,31 +12,114 @@ from pathlib import Path
 
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY
 from silicore_audit import (
+    AnalysisEvidence,
+    AnalysisLocation,
     AuditAction,
     AuditArtifact,
     AuditProject,
     Evidence,
+    RegisterReference,
     Review,
     SecurityFinding,
     store,
 )
 from silicore_audit.report import export
+from silicore_audit.model import CONTROLS, CONTROLS_VERSION
 
 from .audit import AuditContext, AuditContextManager, ProjectContext
 from .firmware import FirmwareWorkspace, firmware_input_digest
+from .llm.contracts import JsonObject, JsonValue
 from .llm.firmware_evidence import load_firmware_analysis
 from .project import RpcRequester
+from .reverse import load_reverse_snapshot, verify_reverse_snapshot
 
 HELP = """audit product create DB NAME VERSION | open DB | close
 audit product attach project | sources | target LABEL
 audit product attach manifest RTOS ROOT
 audit product attach firmware IMAGE_ID COMPONENT | analysis IMAGE_ID COMPONENT PROVIDER
+audit product attach instruction IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [SVD_FILE]
 audit product attach document COMPONENT FILE | test COMPONENT FILE
 audit product scope | requirements | evidence | assess | coverage | findings
 audit product review REQUIREMENT satisfied|not_satisfied|not_applicable ID REVIEWER REASON
 audit product note REQUIREMENT ID REVIEWER CLASS SEVERITY CONFIDENCE SUMMARY IMPACT LIMITS ADVICE
 audit product observations | observation RECORD_ID | summary
-audit product share on|off | report NEW.json|NEW.pdf"""
+audit product share on|tools|off | report NEW.json|NEW.pdf"""
+
+
+def _revision(project: AuditProject) -> JsonObject:
+    raw = json.dumps(asdict(project), sort_keys=True, separators=(",", ":")).encode()
+    return {"revision": len(project.records), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _tools(project: AuditProject) -> Callable[[str, JsonObject], JsonObject]:
+    revision = _revision(project)
+
+    def query(name: str, args: JsonObject) -> JsonObject:
+        if name == "audit_requirements":
+            controls: list[JsonValue] = [
+                {"key": c.key, "description": c.description, "status": project.assess(c).status}
+                for c in CONTROLS
+            ]
+            return {
+                **revision,
+                "controls_catalogue_version": CONTROLS_VERSION,
+                "controls": controls,
+            }
+        control = next((c for c in CONTROLS if c.key == args["requirement"]), None)
+        if control is None:
+            raise ValueError("unknown requirement")
+        result = project.assess(control)
+        if name == "audit_evidence":
+            offset = args["offset"]
+            if type(offset) is not int:
+                raise ValueError("expected a page offset")
+            items: list[JsonValue] = []
+            for index in result.candidates[offset : offset + 5]:
+                record = project.records[index - 1]
+                evidence = record.action
+                assert isinstance(evidence, Evidence)
+                item: JsonObject = {
+                    "id": index,
+                    "at": record.at,
+                    "kind": evidence.kind,
+                    "artifacts": len(evidence.artifacts),
+                    "limitation": evidence.limitation[:320],
+                }
+                if isinstance(evidence, AnalysisEvidence):
+                    location = evidence.location
+                    item["location"] = {
+                        "function_address": location.function_address,
+                        "function_name": location.function_name,
+                        "instruction_address": location.instruction_address,
+                        "mnemonic": location.mnemonic,
+                        "registers": [
+                            {
+                                "peripheral": ref.peripheral,
+                                "register": ref.register,
+                                "address": ref.address,
+                                "operation": ref.operation,
+                                "confidence": ref.confidence,
+                            }
+                            for ref in location.registers
+                        ],
+                        "unmatched": list(location.unmatched),
+                    }
+                items.append(item)
+            return {
+                **revision,
+                "requirement": control.key,
+                "status": result.status,
+                "items": items,
+                "has_more": offset + len(items) < len(result.candidates),
+            }
+        if name != "audit_propose":
+            raise ValueError("unknown product operation")
+        evidence_id = args["evidence_id"]
+        if type(evidence_id) is not int or evidence_id not in result.candidates:
+            raise ValueError("expected a current evidence ID for this requirement")
+        return {**revision, **args, "status": "pending_human_review"}
+
+    return query
 
 
 def _project(project: ProjectContext | None, kind: str) -> Evidence:
@@ -96,8 +180,87 @@ def _target(snapshot: AuditContext, label: str) -> Evidence:
     )
 
 
+def _instruction(
+    workspace: FirmwareWorkspace,
+    image_id: str,
+    component: str,
+    provider: str,
+    function_address: str,
+    instruction_address: str,
+    svd: str | None,
+) -> AnalysisEvidence:
+    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    if image is None:
+        raise ValueError("unknown firmware image")
+    function_start = int(function_address, 0)
+    instruction_start = int(instruction_address, 0)
+    snapshot = load_reverse_snapshot(image, provider, Path(svd) if svd is not None else None, None)
+    functions = [f for f in snapshot.analysis.functions if f.start == function_start]
+    if len(functions) != 1:
+        raise ValueError("expected exactly one function at the selected address")
+    function = functions[0]
+    instructions = [i for i in function.instructions if i.address == instruction_start]
+    if len(instructions) != 1 or not function.start <= instruction_start < function.end:
+        raise ValueError("expected exactly one instruction inside the selected function")
+    instruction = instructions[0]
+    registers: list[RegisterReference] = []
+    unmatched: list[str] = []
+    if snapshot.profile is not None:
+        for profile in snapshot.profile.functions:
+            if profile.function_start == function_start:
+                registers.extend(
+                    RegisterReference(
+                        access.peripheral_name,
+                        access.register_name,
+                        access.address,
+                        access.operation,
+                        access.confidence,
+                    )
+                    for access in profile.accesses
+                    if access.instruction_address == instruction_start
+                )
+        unmatched.extend(
+            f"{ref.address:#x}: {ref.reason}"
+            for ref in snapshot.profile.unmatched_references
+            if ref.function_start == function_start and ref.instruction_address == instruction_start
+        )
+    if len(registers) + len(unmatched) > 32:
+        raise ValueError("too many references for one instruction; inspect the reverse view")
+    location = AnalysisLocation(
+        function_start,
+        function.name,
+        instruction_start,
+        instruction.mnemonic,
+        instruction.operands,
+        tuple(registers),
+        tuple(unmatched),
+    )
+    artifacts = [
+        AuditArtifact(component, image_id, snapshot.analysis.sha256),
+        AuditArtifact(component, f"{provider} result", snapshot.result_sha256),
+    ]
+    if snapshot.svd_sha256 is not None:
+        artifacts.append(AuditArtifact(component, "local SVD", snapshot.svd_sha256))
+    verify_reverse_snapshot(snapshot)
+    return AnalysisEvidence(
+        "analysis",
+        f"{component}/{provider}/{image_id}/{function_start:x}/{instruction_start:x}",
+        tuple(artifacts),
+        "Static provider evidence only; execution and target/SVD correspondence not verified",
+        location,
+    )
+
+
 def _local(args: list[str], workspace: FirmwareWorkspace) -> Evidence:
     match args:
+        case ["instruction", image_id, component, provider, function, instruction]:
+            return _instruction(
+                workspace, image_id, component, provider, function, instruction, None
+            )
+        case ["instruction", image_id, component, provider, function, instruction, svd]:
+            return _instruction(
+                workspace, image_id, component, provider, function, instruction, svd
+            )
         case ["manifest", rtos, directory]:
             if rtos not in DEFAULT_PROJECT_REGISTRY.names:
                 raise ValueError("unknown RTOS project type")
@@ -160,6 +323,22 @@ class ProductSession:
         """Return the selected journal for export destination protection."""
         return self._active[0] if self._active else None
 
+    def checkpoint(self, *, full: bool = False) -> JsonObject:
+        """Capture the selected revision without depending on future file access."""
+        if self._active is None:
+            return {}
+        project = self._active[1]
+        data: JsonObject = {
+            **_revision(project),
+            "product": project.name,
+            "version": project.version,
+        }
+        if full:
+            data["report"] = json.loads(json.dumps(project.report()))
+        elif project.records:
+            data["record"] = json.loads(json.dumps(asdict(project.records[-1])))
+        return data
+
     async def execute(
         self,
         args: list[str],
@@ -184,6 +363,7 @@ class ProductSession:
             case ["close"]:
                 self._active = None
                 audit.product_coverage = None
+                audit.product_tools = None
                 return "Product closed"
             case ["create", filename, _, _] | ["open", filename]:
                 path = Path(filename).expanduser().resolve()
@@ -194,6 +374,7 @@ class ProductSession:
                     project = await asyncio.to_thread(store.load, path)
                 self._active = path, project
                 audit.product_coverage = None
+                audit.product_tools = None
                 return f"{project.name} {project.version}: revision {len(project.records)}"
         if self._active is None:
             raise ValueError("use audit product create or open first")
@@ -248,9 +429,10 @@ class ProductSession:
                 )
             case ["summary"]:
                 return json.dumps(project.report()["executive_summary"], indent=2)
-            case ["share", "on" | "off" as state]:
-                audit.product_coverage = project.coverage() if state == "on" else None
-                return f"Coverage counts for new agent sessions: {state}"
+            case ["share", "on" | "tools" | "off" as state]:
+                audit.product_coverage = project.coverage() if state != "off" else None
+                audit.product_tools = _tools(project) if state == "tools" else None
+                return f"Product sharing for new agent sessions: {state}"
             case ["report", filename]:
                 await asyncio.to_thread(export, Path(filename).expanduser(), project)
                 return f"Unmasked product report: {filename} (revision {len(project.records)})"
@@ -273,4 +455,5 @@ class ProductSession:
         updated = await asyncio.to_thread(store.record, path, project, action)
         self._active = path, updated
         audit.product_coverage = None
+        audit.product_tools = None
         return f"Recorded #{len(updated.records)}; coverage sharing off"
