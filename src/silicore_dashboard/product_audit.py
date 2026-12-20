@@ -23,6 +23,7 @@ from silicore_audit import (
     AuditAction,
     AuditArtifact,
     AuditProject,
+    CorroboratedFinding,
     Evidence,
     RegisterReference,
     Review,
@@ -50,7 +51,7 @@ audit product attach identity IMAGE_ID COMPONENT RESULT_EVENT
 audit product attach document COMPONENT FILE | test COMPONENT FILE
 audit product scope | requirements | evidence | assess | coverage | findings
 audit product review REQUIREMENT satisfied|not_satisfied|not_applicable ID REVIEWER REASON
-audit product note REQUIREMENT ID REVIEWER CLASS SEVERITY CONFIDENCE SUMMARY IMPACT LIMITS ADVICE
+audit product note REQUIREMENT ID[,SUPPORTING_ID...] REVIEWER CLASS SEVERITY CONFIDENCE SUMMARY IMPACT LIMITS ADVICE
 audit product observations | observation RECORD_ID | summary
 audit product share on|tools|off | report NEW.json|NEW.pdf"""
 
@@ -73,6 +74,55 @@ def _tools(project: AuditProject) -> Callable[[str, JsonObject], JsonObject]:
                 **revision,
                 "controls_catalogue_version": CONTROLS_VERSION,
                 "controls": controls,
+            }
+        if name == "audit_observation":
+            number = args["record_id"]
+            finding = next((item for item in project.findings() if item["id"] == number), None)
+            if type(number) is not int or finding is None:
+                raise ValueError("unknown observation record")
+            primary = finding["evidence_id"]
+            assert isinstance(primary, int)
+            supporting = finding.get("supporting_evidence_ids", ())
+            assert isinstance(supporting, tuple)
+            references: list[JsonValue] = []
+            for index in (primary, *supporting):
+                evidence = project.records[index - 1].action
+                assert isinstance(evidence, Evidence)
+                references.append(
+                    {
+                        "id": index,
+                        "kind": evidence.kind,
+                        "limitation": evidence.limitation[:320],
+                        "instruction_address": (
+                            evidence.location.instruction_address
+                            if isinstance(evidence, AnalysisEvidence)
+                            else None
+                        ),
+                    }
+                )
+            return {
+                **revision,
+                "observation": json.loads(
+                    json.dumps(
+                        {
+                            key: value[:1024] if isinstance(value, str) else value
+                            for key, value in finding.items()
+                            if key != "reviewer"
+                        }
+                    )
+                ),
+                "evidence": references,
+                "truncated": any(
+                    isinstance(value, str) and len(value) > 1024
+                    for key, value in finding.items()
+                    if key != "reviewer"
+                )
+                or any(
+                    len(project.records[index - 1].action.limitation) > 320
+                    for index in (primary, *supporting)
+                    if isinstance(project.records[index - 1].action, Evidence)
+                ),
+                "note": "Bounded historical metadata; stale observations require re-evaluation.",
             }
         control = next((c for c in CONTROLS if c.key == args["requirement"]), None)
         if control is None:
@@ -128,6 +178,15 @@ def _tools(project: AuditProject) -> Callable[[str, JsonObject], JsonObject]:
         evidence_id = args["evidence_id"]
         if type(evidence_id) is not int or evidence_id not in result.candidates:
             raise ValueError("expected a current evidence ID for this requirement")
+        supporting = args.get("supporting_evidence_ids", [])
+        if not isinstance(supporting, list) or not all(
+            isinstance(index, str) and index.isascii() and index.isdecimal() for index in supporting
+        ):
+            raise ValueError("expected decimal supporting evidence IDs")
+        if supporting:
+            project.validate_supporting_evidence(
+                evidence_id, tuple(int(index) for index in supporting)
+            )
         return {**revision, **args, "status": "pending_human_review"}
 
     return query
@@ -614,9 +673,10 @@ class ProductSession:
                 limits,
                 advice,
             ]:
-                action = SecurityFinding(
+                indexes = tuple(int(value) for value in index.split(","))
+                note = SecurityFinding(
                     key,
-                    int(index),
+                    indexes[0],
                     reviewer,
                     level,
                     severity,
@@ -625,6 +685,11 @@ class ProductSession:
                     impact,
                     limits,
                     advice,
+                )
+                action = (
+                    CorroboratedFinding(**asdict(note), supporting_evidence_ids=indexes[1:])
+                    if len(indexes) > 1
+                    else note
                 )
             case ["observations"]:
                 return json.dumps(project.findings(), indent=2)
@@ -635,10 +700,16 @@ class ProductSession:
                     raise ValueError("unknown observation record")
                 evidence_id = finding["evidence_id"]
                 assert isinstance(evidence_id, int)
-                return json.dumps(
-                    {"observation": finding, "evidence": asdict(project.records[evidence_id - 1])},
-                    indent=2,
-                )
+                detail = {
+                    "observation": finding,
+                    "evidence": asdict(project.records[evidence_id - 1]),
+                }
+                supporting = finding.get("supporting_evidence_ids")
+                if isinstance(supporting, tuple):
+                    detail["supporting_evidence"] = {
+                        index: asdict(project.records[index - 1]) for index in supporting
+                    }
+                return json.dumps(detail, indent=2)
             case ["summary"]:
                 return json.dumps(project.report()["executive_summary"], indent=2)
             case ["share", "on" | "tools" | "off" as state]:

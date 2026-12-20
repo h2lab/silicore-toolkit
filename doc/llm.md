@@ -665,6 +665,7 @@ advertised individually when a project is loaded:
 | `memory_read` | MI `-data-read-memory-bytes <address> <length>` | read memory |
 | `analyze_address` | `analyze.address` correlated GDB analysis: nearest symbol, enclosing function, source line, disassembled instruction, ELF section/file and observed target bytes | read memory |
 | `firmware_identity_check` | `analyze.firmware_identity` loaded-ELF/target comparison: ELF SHA-256 and build id, per-load-region digests of bytes read back from the target, symbol spot checks and an explicit verdict | read memory |
+| `audit_observation` | bounded metadata for a shared product observation and its historical evidence references; requires an operator-supplied record ID | approved product observation access |
 | `investigate_fault` | `command.execute` with the fixed `fault_info` command line | read memory |
 | `investigate_function` | local transferred-ELF technical sheet and authorized sources; dynamic mode additionally expands to `target_status` and `register_values` | observe; approved register access in dynamic mode |
 | `investigate_peripheral` | composite SVD, firmware evidence and optional knowledge search and individually prepared register reads | observe; read memory only when explicitly requested |

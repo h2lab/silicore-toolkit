@@ -18,6 +18,7 @@ from .model import (
     AuditAction,
     AuditArtifact,
     AuditProject,
+    CorroboratedFinding,
     Evidence,
     ElfAnalysisEvidence,
     RegisterReference,
@@ -91,7 +92,11 @@ def _read(db: sqlite3.Connection) -> AuditProject:
                             **data,
                         )
             elif "classification" in data:
-                action = SecurityFinding(**data)
+                if "supporting_evidence_ids" in data:
+                    data["supporting_evidence_ids"] = tuple(data["supporting_evidence_ids"])
+                    action = CorroboratedFinding(**data)
+                else:
+                    action = SecurityFinding(**data)
             else:
                 action = Review(**data)
             project = project.append(action, at)

@@ -90,7 +90,9 @@ def agent_instructions(
         instructions += (
             "For product reviews use audit_requirements then audit_evidence. Candidate metadata "
             "is not proof of compliance. Use audit_propose only for a supported draft, citing "
-            "the current evidence ID, confidence and limitations. It is not a human decision. "
+            "the current evidence ID, optional supporting evidence IDs, confidence and limitations. "
+            "Use audit_observation for an auditor-supplied recorded finding ID; preserve staleness "
+            "and re-evaluate against current evidence. A proposal is not a human decision. "
         )
     if any(tool.name == "project_details" for tool in tools):
         instructions += (

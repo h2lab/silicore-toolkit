@@ -884,6 +884,21 @@ _SOURCE_TOOLS = (
 _REQUIREMENT = _Parameter("requirement", "string", "Key from audit_requirements.", max_length=64)
 _AUDIT_TOOLS = (
     _Tool(
+        "audit_observation",
+        "Read one human observation and bounded historical evidence references, including staleness.",
+        "local.audit.observation",
+        parameters=(
+            _Parameter(
+                "record_id",
+                "integer",
+                "Recorded observation ID supplied by the auditor.",
+                True,
+                1,
+                1000000,
+            ),
+        ),
+    ),
+    _Tool(
         "audit_requirements",
         "List documentary controls and review status for the shared product revision.",
         "local.audit.requirements",
@@ -907,6 +922,14 @@ _AUDIT_TOOLS = (
             _REQUIREMENT,
             _Parameter(
                 "evidence_id", "integer", "Current ID from audit_evidence.", True, 1, 1000000
+            ),
+            _Parameter(
+                "supporting_evidence_ids",
+                "string_array",
+                "Additional current evidence IDs as decimal strings; may support other controls.",
+                False,
+                max_length=7,
+                max_items=31,
             ),
             _Parameter(
                 "confidence",

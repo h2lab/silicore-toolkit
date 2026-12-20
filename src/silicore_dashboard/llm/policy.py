@@ -213,7 +213,12 @@ class ProtectionPolicy:
             return PolicyDecision(
                 PolicyOutcome.DENY, ("tool is prohibited by local configuration",)
             )
-        if call.name in {"audit_requirements", "audit_evidence", "audit_propose"}:
+        if call.name in {
+            "audit_requirements",
+            "audit_evidence",
+            "audit_propose",
+            "audit_observation",
+        }:
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,
                 ("share product review metadata or journal a draft; not a compliance decision",),

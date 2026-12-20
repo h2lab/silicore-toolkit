@@ -9,6 +9,10 @@ description: >
 
 # Product assurance review
 
+Load every page of this skill and `secure-review` through the advertised
+pagination before applying the checklist; a truncated page is not the whole
+method. Use small line pages so a character limit cannot hide a long line.
+
 Use the operator's language. Start with the release, component, target label,
 requirement and expected evidence. Ask for missing scope before associating
 artifacts. Choose a route **per component**: a product may mix all three.
@@ -43,6 +47,17 @@ artifacts. Choose a route **per component**: a product may mix all three.
    Keep analysis and capture identities distinct. Static evidence does not
    prove execution. Do not infer release version, source revision or full
    device coverage from the image label.
+4. Before weakness investigation, require reverse consolidation for that exact
+   dump: validate provider/input identities, function and instruction boundaries,
+   call/block relationships, memory references and missing ranges. Inspect
+   unresolved/indirect coverage and any SVD correspondence through advertised
+   evidence tools. Suggest operator consolidation if missing; do not diagnose
+   vulnerabilities from unstructured dump bytes or strings alone.
+5. Apply `secure-review` to reachable input/dispatch/check/operation paths in
+   the consolidated result. Keep recovered names and pseudocode hypothetical.
+   Attach precise instruction evidence where available; record missing
+   parameters, runtime state and source as limitations. Never manufacture an
+   ELF identity check for a dump-only component.
 
 ## B. Release ELF, with or without a device
 
@@ -83,6 +98,29 @@ artifacts. Choose a route **per component**: a product may mix all three.
    deployment correspondence unverified. A datasheet describes intended
    capabilities, not the device's current configuration.
 
+## Prioritized product investigation
+
+Use `secure-review` for the detailed OWASP-led checklist. Inventory network,
+wireless, management, update, debug and internal interfaces before selecting
+topics. Prioritize exposed privileged handlers, input/memory safety, access
+control, boot/update/recovery policy and production defaults, then dependencies,
+data lifecycle and availability. A non-applicable topic requires a reason;
+an unavailable topic is a coverage gap. Crypto, fault injection and side
+channels remain explicitly excluded, never implicitly passed.
+
+For each concern, collect the chain **entry/input -> trust boundary -> checks
+-> operation -> failure/recovery**, with source lines or reverse instruction
+addresses and corroborating configuration/test evidence. Use the optional ELF
+route to improve naming and source locations, not to overwrite contradictory
+dump evidence. State whether the claim applies to the supplied artifact or
+the observed deployed build. Do not extrapolate across components or releases.
+
+Start `audit start TITLE` before the investigation with a configured SQL session
+store; record product commands and tool results in the same dossier. On resume,
+check revision, capture time, identity verdict and observed gaps. The product
+and session journals are separate: export both when retrospective review needs
+the full reasoning and raw observations. Do not claim recording if disabled.
+
 ## Human handoff and resumption
 
 Return one row per claim: **component | requirement | fact and source |
@@ -105,6 +143,28 @@ On resumption verify scope and revision again; do not reuse chat conclusions.
 Offer a draft observation with impact, limitations and recommendation.
 The human alone records `audit product note` or `audit product review` using
 `audit product help`. An observation is not a compliance decision.
+For several supporting records, the operator can use:
+
+```text
+audit product note memory 1,2,3 reviewer probable high medium "Summary" "Impact" "Limits" "Remedy and regression"
+```
+
+The first ID must be current evidence accepted by the requirement; remaining
+distinct IDs may corroborate from other evidence categories, but must also be
+current. They can retain input/check/operation/configuration evidence together.
+This list does not itself establish a path or cross-build correspondence:
+describe the chain and its limitations in the observation. LLM drafts use
+`audit_propose` with the primary `evidence_id` and optional
+`supporting_evidence_ids` as decimal strings; human validation is unchanged.
+For a known observation ID, `audit_observation` offers bounded historical
+metadata under approval; the operator's `audit product observation ID` shows
+all retained references locally. Treat stale findings as historical.
+
+Hand off a root-cause correction and a safe regression plan covering valid,
+boundary and failure inputs, authorization and recovery as applicable. Attach
+the corrected source/build and regression results, reassess identity when
+permitted, and let the human decide whether the concern is resolved. A new
+attachment makes prior conclusions stale; it never silently closes them.
 Close with `audit product summary`, `audit product observations` and
 `audit product findings` (compliance gaps). The operator may export to a new
 file with `audit product report FILE.json` or `audit product report FILE.pdf`.

@@ -247,6 +247,29 @@ class SecurityFinding:
             raise ValueError("expected low, medium or high confidence")
 
 
+def _validate_supporting_ids(primary: int, supporting: tuple[int, ...]) -> None:
+    if (
+        not isinstance(supporting, tuple)
+        or not 1 <= len(supporting) <= 31
+        or any(type(index) is not int or index < 1 for index in supporting)
+        or len(set(supporting)) != len(supporting)
+        or primary in supporting
+    ):
+        raise ValueError("expected distinct supporting evidence IDs")
+
+
+@dataclass(frozen=True)
+class CorroboratedFinding(SecurityFinding):
+    """A finding supported by additional evidence, possibly of other categories."""
+
+    supporting_evidence_ids: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        """Require distinct bounded references, excluding the primary evidence."""
+        super().__post_init__()
+        _validate_supporting_ids(self.evidence_id, self.supporting_evidence_ids)
+
+
 AuditAction = Evidence | Review | SecurityFinding
 
 
@@ -299,11 +322,24 @@ class AuditProject:
                 or action.evidence_id not in self.assess(control).candidates
             ):
                 raise ValueError("review requires current evidence of an accepted category")
+            if isinstance(action, CorroboratedFinding):
+                self.validate_supporting_evidence(
+                    action.evidence_id, action.supporting_evidence_ids
+                )
         timestamp = datetime.now(UTC).isoformat() if at is None else at
         _text(timestamp)
         if datetime.fromisoformat(timestamp).tzinfo is None:
             raise ValueError("audit timestamps require a timezone")
         return replace(self, records=(*self.records, Record(timestamp, action)))
+
+    def validate_supporting_evidence(self, primary: int, supporting: tuple[int, ...]) -> None:
+        """Reject ambiguous, missing, non-evidence or superseded corroboration."""
+        _validate_supporting_ids(primary, supporting)
+        current = {
+            index for requirement in CONTROLS for index in self.assess(requirement).candidates
+        }
+        if any(index not in current for index in supporting):
+            raise ValueError("finding requires current supporting evidence")
 
     def assess(self, control: AuditRequirement) -> AssessmentResult:
         """Never infer compliance from presence; invalidate on any scope change."""

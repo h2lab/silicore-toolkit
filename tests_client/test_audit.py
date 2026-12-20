@@ -183,6 +183,62 @@ def test_product_observations_preserve_evidence_and_decisions(tmp_path: Path) ->
     asyncio.run(run())
 
 
+def test_product_multi_evidence_findings_replay_export_and_drafts(tmp_path: Path) -> None:
+    """Keep cross-category corroboration without allowing stale or non-evidence IDs."""
+    from silicore_dashboard.product_audit import _tools
+
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+    db = tmp_path / "product.sqlite"
+    document = tmp_path / "input.txt"
+    document.write_text("input/check/operation reference")
+    result = tmp_path / "test.txt"
+    result.write_text("bounded offline test")
+    report = tmp_path / "report.json"
+
+    async def run() -> None:
+        execute = app._execute_audit_command
+        await execute(f'audit product create "{db}" device v1')
+        await execute(f'audit product attach document app "{document}"')
+        await execute(f'audit product attach test app "{result}"')
+        note = "audit product note memory {} reviewer probable high medium path impact limits fix"
+        for ids in ("1,1", "1,99", "1,2,2"):
+            with pytest.raises(ValueError):
+                await execute(note.format(ids))
+        await execute(note.format("1,2"))
+        await execute("audit product close")
+        await execute(f'audit product open "{db}"')
+        await execute("audit product observation 3")
+        detail = json.loads(app._append_output.call_args.args[0])
+        assert detail["supporting_evidence"]["2"]["action"]["kind"] == "test"
+        project = store.load(db)
+        query = _tools(project)
+        proposal = {
+            "requirement": "memory",
+            "evidence_id": 1,
+            "supporting_evidence_ids": ["2"],
+            "confidence": "medium",
+            "rationale": "path",
+            "proposal": "review",
+        }
+        assert query("audit_propose", proposal)["status"] == "pending_human_review"
+        with pytest.raises(ValueError, match="supporting evidence"):
+            query("audit_propose", {**proposal, "supporting_evidence_ids": ["3"]})
+        shared = query("audit_observation", {"record_id": 3})
+        assert [item["id"] for item in shared["evidence"]] == [1, 2]
+        assert "reviewer" not in shared["observation"]
+        await execute(f'audit product report "{report}"')
+        assert json.loads(report.read_text())["security_findings"][0][
+            "supporting_evidence_ids"
+        ] == [2]
+        await execute(f'audit product attach test app "{result}"')
+        with pytest.raises(ValueError, match="current supporting"):
+            await execute(note.format("1,2"))
+        assert _tools(store.load(db))("audit_observation", {"record_id": 3})["observation"]["stale"]
+
+    asyncio.run(run())
+
+
 def test_product_project_and_target_attachments(tmp_path: Path) -> None:
     """Collect only declared project metadata and status RPCs, not source content."""
     app = SilicoreDashboardApp("ws://127.0.0.1:1")

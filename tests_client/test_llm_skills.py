@@ -212,14 +212,25 @@ def test_skill_guidance_only_appears_when_tools_are_enabled() -> None:
     assert "look up auditor and secure-review" in instructions
 
 
-def test_auditor_skill_is_discoverable_and_fits_default_page() -> None:
+def _complete_skill(browser: SkillBrowser, skill: str) -> str:
+    loaded = _call(browser, "skill_load", skill=skill)
+    return "\n".join(
+        _call(browser, "skill_load", skill=skill, offset=offset, limit=20)["content"]
+        for offset in range(1, loaded["total_lines"] + 1, 20)
+    )
+
+
+def test_auditor_skill_is_discoverable_and_paginated() -> None:
     browser = SkillBrowser(Path(__file__).resolve().parents[1] / "skills")
     listing = _call(browser, "skill_list")
     assert any(entry["name"] == "auditor" for entry in listing["skills"])
     loaded = _call(browser, "skill_load", skill="auditor")
-    assert not loaded["truncated"]
-    assert "confidence and reason" in loaded["content"]
-    assert "Only the human auditor" in loaded["content"]
+    assert loaded["truncated"]
+    content = _complete_skill(browser, "auditor")
+    assert "confidence and reason" in content
+    assert "Only the human auditor" in content
+    assert "reverse consolidation" in content
+    assert "supporting_evidence_ids" in content
 
 
 def test_secure_review_skill_is_available_in_default_catalogue() -> None:
@@ -227,9 +238,12 @@ def test_secure_review_skill_is_available_in_default_catalogue() -> None:
     listing = _call(browser, "skill_list")
     assert any(entry["name"] == "secure-review" for entry in listing["skills"])
     loaded = _call(browser, "skill_load", skill="secure-review")
-    assert not loaded["truncated"]
-    assert "NIST SP 800-218" in loaded["content"]
-    assert "regression test" in loaded["content"]
+    assert loaded["truncated"]
+    content = _complete_skill(browser, "secure-review")
+    assert "NIST SP 800-218" in content
+    assert "regression test" in content
+    assert "IoT weakness checklist" in content
+    assert "audit_observation" in content
 
 
 @pytest.mark.parametrize("approved", [False, True])

@@ -522,6 +522,15 @@ including stale ones. Framework labels are pointers, not certification results.
 For new static analysis attachments, calls outside the reported function index
 include external functions and are not a count of missing firmware functions.
 
+For corroboration across evidence categories, use `1,2,3` instead of a single
+ID in `audit product note`. The first ID remains the primary current candidate
+for the requirement; the other distinct IDs must refer to current evidence,
+but may belong to other categories (for example an ELF identity measurement).
+Up to 32 references are retained. `audit product observation ID` includes all
+supporting records; reopening and JSON/PDF export preserve them. Describe the
+input/check/operation path and identity assumptions explicitly: a list of
+references alone does not prove reachability or build correspondence.
+
 Product reports and journals are private **unmasked** local files. Use new
 filenames for reports; install `silicore-toolkit[audit-pdf]` for `.pdf`.
 `audit product share on` adds only status counts to new agent sessions, in
@@ -547,6 +556,11 @@ requires approval. `audit_requirements` returns controls and statuses;
 counts and limited descriptions (not files). `audit_propose` requires an
 eligible ID, a confidence level, rationale and proposed observation. Its
 result stays in the session journal, never in the list of human decisions.
+Optional `supporting_evidence_ids` are decimal strings referencing additional
+current evidence. `audit_observation` reads an auditor-supplied recorded finding
+ID with bounded historical evidence metadata and staleness, under the same
+approval policy. It excludes the reviewer identity and does not expose file
+contents. Use authorized investigation tools for the missing technical proof.
 For instruction evidence the shared metadata also includes function and
 instruction addresses, function and mnemonic names, register matches and
 unmatched references; review the requested disclosure before approving it.
