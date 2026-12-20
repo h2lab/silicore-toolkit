@@ -313,10 +313,11 @@ The policy classifies the whole plan:
   source-disclosure flag);
 - **approval required**: memory and register reads, core selection, and
   commands whose effects cannot be proven (`gdb_command`, `ocd_command`,
-  `toolkit_command`, `mi_command`) open an approval dialog;
+  `toolkit_command`, `mi_command`) open an approval panel in the dashboard's
+  central output;
 - **denied**: never dispatched, and cannot be overridden.
 
-The dialog shows the plan, each call's policy reasons, the target context and
+The panel shows the plan, each call's policy reasons, the target context and
 the exact RPC invocations. Before accepting, check that:
 
 - the addresses and lengths match the request and stay within expected regions;

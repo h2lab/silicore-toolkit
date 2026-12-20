@@ -24,7 +24,7 @@ The second increment isolates client tests from GDB (see
 [conversation persistence](#conversation-persistence). The fifth supplies the
 [tool catalogue and controlled RPC gateway](#tool-catalogue-and-rpc-gateway).
 The sixth adds the [deterministic protection policy](#deterministic-protection-policy).
-The seventh adds [one-attempt auditor approval](#auditor-approval) and its Textual modal.
+The seventh adds [one-attempt auditor approval](#auditor-approval) and its inline Textual panel.
 The eighth adds the bounded [agent orchestrator](#agent-orchestrator).
 The ninth adds the optional [GitHub Copilot provider](#github-copilot-provider).
 The tenth adds the [dashboard agent CLI](#dashboard-agent-cli), a second prompt
@@ -996,16 +996,22 @@ gateway = ToolGateway(
 # A later orchestrator calls await gateway.execute(plan, context).
 ```
 
-`SilicoreDashboardApp.request_plan_approval()` opens `ApprovalScreen`, displaying the
-entire snapshot in a scrollable modal. All proposed text is literal, without
-Rich markup or ANSI interpretation. **Reject** has initial focus: Enter rejects,
-Escape rejects, and only the explicit **Approve entire chain** button approves.
-Request/decision messages use the central output console. Overlapping dashboard
-dialogs fail explicitly rather than mixing two auditor decisions.
+`SilicoreDashboardApp.request_plan_approval()` displays the entire snapshot in
+a scrollable confirmation panel in the central **Output** tab. All proposed
+text is literal, without Rich markup or ANSI interpretation. **Reject** has
+initial focus: Enter rejects, Escape rejects, and only the explicit **Approve
+entire chain** button approves. Request/decision messages use the central
+output console. Overlapping dashboard requests fail explicitly rather than
+mixing two auditor decisions.
+
+While a request is running, the dashboard shows an italic **Analysing…** status
+in the central output area. Planned tool execution and source-file reads replace
+it with the current action; the status resumes analysis after tool results and
+disappears when the agent starts its response or finishes.
 
 The default deadline is **120 seconds** and must be finite and positive.
 Rejection, mismatch and expiry raise `GatewayError` before any plan RPC.
-Cancellation closes the modal without consent; closing the dashboard cancels a
+Cancellation hides the panel without consent; closing the dashboard cancels a
 pending request. Once the auditor responds, the gateway verifies the live
 context and reassesses policy before every action. A changed context or changed
 policy decision requires a fresh plan/assessment, never an inherited approval.
@@ -1017,7 +1023,7 @@ restored plans and old `ApprovalResponse` objects cannot authorize a new request
 Failure or cancellation during dispatch retains the gateway's partial-results
 and uncertain-in-flight semantics; consent does not imply rollback or safe retry.
 
-The approval API and modal do not create a gateway automatically in the
+The approval API and panel do not create a gateway automatically in the
 dashboard; the [orchestrator](#agent-orchestrator) drives them, and the second
 CLI wires everything together in a later increment.
 
@@ -1934,7 +1940,7 @@ of Textual, so other front ends can reuse it. Opening a session:
    [tool catalogue](#tool-catalogue-and-rpc-gateway) definitions;
 4. registers the session, with the unmasked snapshot, in the store;
 5. binds a new `ToolGateway` using the default `ProtectionPolicy` and the
-   dashboard's [auditor approval](#auditor-approval) modal, then an
+   dashboard's [auditor approval](#auditor-approval) panel, then an
    `AgentOrchestrator` with the default budgets.
 
 The console then lists the facts transmitted to the provider: MCU, revision,

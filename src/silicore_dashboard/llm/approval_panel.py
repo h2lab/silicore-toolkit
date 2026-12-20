@@ -1,17 +1,16 @@
 # SPDX-FileCopyrightText: 2026 H2Lab Development Team
 # SPDX-License-Identifier: Apache-2.0
 
-"""Auditor-only Textual modal; model-provided text is displayed without markup."""
+"""Auditor approval panel; model-provided text is displayed without markup."""
 
 import json
 from collections.abc import Mapping
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
-from .approval import ApprovalRequest, ApprovalResponse
+from .approval import ApprovalRequest
 
 
 def _mapping(value: object) -> Mapping[str, object]:
@@ -117,50 +116,64 @@ def _format_rpc_calls(calls: object) -> list[str]:
     return lines
 
 
-class ApprovalScreen(ModalScreen[ApprovalResponse | None]):
-    """Review the entire immutable chain; Escape and the initial focus reject it."""
+class ApprovalPanel(Vertical):
+    """Review the immutable chain inline; only an explicit approval click authorizes it."""
 
     DEFAULT_CSS = """
-    ApprovalScreen {
-        align: center middle;
-        background: $background 70%;
-    }
-    ApprovalScreen #approval-dialog {
-        width: 90%;
-        height: 90%;
+    ApprovalPanel {
+        display: none;
+        height: 16;
+        max-height: 1fr;
         border: thick $warning;
-        padding: 1 2;
+        padding: 0 1;
     }
-    ApprovalScreen #approval-title {
+    ApprovalPanel.pending {
+        display: block;
+    }
+    ApprovalPanel #approval-title {
         height: auto;
         text-style: bold;
     }
-    ApprovalScreen VerticalScroll {
+    ApprovalPanel VerticalScroll {
         height: 1fr;
-        margin: 1 0;
+        min-height: 3;
     }
-    ApprovalScreen #approval-details {
+    ApprovalPanel #approval-details {
         height: auto;
     }
-    ApprovalScreen #approval-buttons {
+    ApprovalPanel #approval-buttons {
         height: 3;
         align-horizontal: right;
     }
-    ApprovalScreen Button {
+    ApprovalPanel Button {
         margin-left: 1;
     }
     """
 
-    BINDINGS = [("escape", "reject", "Reject plan")]
-
-    def __init__(self, request: ApprovalRequest) -> None:
-        super().__init__()
-        self.request = request
+    def __init__(self) -> None:
+        super().__init__(id="approval-panel")
 
     def compose(self) -> ComposeResult:
-        """Show exact ordered actions, arguments, effects, target facts and local risks."""
-        payload = _mapping(json.loads(self.request.payload_json))
-        lines = [f"Request: {self.request.request_id}", f"SHA-256: {self.request.digest}", ""]
+        """Create the inline confirmation details and explicit decision buttons."""
+        yield Static(
+            "CONFIRM ACTION\n"
+            "Target reads can have side effects. Opaque commands may alter the target "
+            "or host. There is no rollback.\n"
+            "Approval covers one attempt only, subject to live context and policy checks. "
+            "The request expires automatically.",
+            id="approval-title",
+            markup=False,
+        )
+        with VerticalScroll():
+            yield Static("", id="approval-details", markup=False)
+        with Horizontal(id="approval-buttons"):
+            yield Button("Reject", id="approval-reject", variant="default")
+            yield Button("Approve entire chain", id="approval-accept", variant="warning")
+
+    def show_request(self, request: ApprovalRequest) -> None:
+        """Display the exact ordered plan, policy, context and RPC calls."""
+        payload = _mapping(json.loads(request.payload_json))
+        lines = [f"Request: {request.request_id}", f"SHA-256: {request.digest}", ""]
         lines.extend(_format_plan(_mapping(payload.get("plan"))))
         lines.append("")
         lines.extend(_format_policy(_mapping(payload.get("policy"))))
@@ -169,36 +182,10 @@ class ApprovalScreen(ModalScreen[ApprovalResponse | None]):
         _append_details(lines, "Target", payload.get("context", {}))
         lines.append("")
         lines.extend(_format_rpc_calls(payload.get("rpc_calls")))
-        details = "\n".join(lines)
-        with Vertical(id="approval-dialog"):
-            yield Static(
-                "AUDITOR APPROVAL - ENTIRE ACTION CHAIN\n"
-                "Target reads can have side effects. Opaque commands may alter the target "
-                "or host. There is no rollback.\n"
-                "Approval is for one attempt only, subject to live context and policy checks. "
-                "Requests expire automatically.",
-                id="approval-title",
-                markup=False,
-            )
-            with VerticalScroll():
-                yield Static(
-                    details,
-                    id="approval-details",
-                    markup=False,
-                )
-            with Horizontal(id="approval-buttons"):
-                yield Button("Reject", id="approval-reject", variant="default")
-                yield Button("Approve entire chain", id="approval-accept", variant="warning")
+        self.query_one("#approval-details", Static).update("\n".join(lines))
+        self.add_class("pending")
 
-    def on_mount(self) -> None:
-        """Focus the non-authorizing action rather than making Enter approve."""
-        self.query_one("#approval-reject", Button).focus()
-
-    def action_reject(self) -> None:
-        """Reject without dispatching any part of the chain."""
-        self.dismiss(self.request.respond(approved=False))
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Return consent only for an explicit click on the approval button."""
-        event.stop()
-        self.dismiss(self.request.respond(approved=event.button.id == "approval-accept"))
+    def clear_request(self) -> None:
+        """Hide the confirmation panel and clear its request-specific details."""
+        self.remove_class("pending")
+        self.query_one("#approval-details", Static).update("")

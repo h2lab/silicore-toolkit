@@ -20,12 +20,14 @@ from textual.widgets import Input, Select, Static
 from silicore_dashboard.audit import AuditContextManager
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
-from silicore_dashboard.llm.approval_screen import ApprovalScreen
+from silicore_dashboard.llm.approval_panel import ApprovalPanel
 from silicore_dashboard.llm.confidentiality import TEST_DATA_WARNING, Redactor
 from silicore_dashboard.llm.contracts import (
+    ActionPlan,
     ContextFact,
     JsonObject,
     MemoryMapContext,
+    PlannedAction,
     TargetContext,
     ToolCall,
     ToolDefinition,
@@ -44,6 +46,7 @@ from silicore_dashboard.llm.orchestrator import (
     AgentRunFinished,
     AgentText,
     AgentToolResults,
+    RunOutcome,
 )
 from silicore_dashboard.llm.knowledge import KnowledgeClient
 from silicore_dashboard.llm.provider import (
@@ -505,7 +508,11 @@ def test_dashboard_approves_agent_firmware_analysis(tmp_path: Path) -> None:
             async with app.run_test(size=(110, 45)) as pilot:
                 await until(pilot, lambda: app._connected)
                 await type_agent(pilot, app, "Analyze the firmware")
-                await until(pilot, lambda: isinstance(app.screen, ApprovalScreen))
+                await until(pilot, lambda: app.query_one(ApprovalPanel).has_class("pending"))
+                assert app.query_one("#central-tabs").active == "central-output"
+                assert str(app.query_one("#agent-activity", Static).render()) == (
+                    "Waiting for your confirmation"
+                )
                 assert not (image.directory / "analysis" / "ghidra-v1.json").exists()
                 await pilot.click("#approval-accept")
                 await until(pilot, lambda: "Agent request completed" in console(app))
@@ -1442,7 +1449,7 @@ def test_agent_cli_runs_an_approved_chain_in_the_central_console(size: tuple[int
             async with app.run_test(size=size) as pilot:
                 await until(pilot, lambda: app._connected)
                 await type_agent(pilot, app, "Dump the first word of SRAM")
-                await until(pilot, lambda: isinstance(app.screen, ApprovalScreen))
+                await until(pilot, lambda: app.query_one(ApprovalPanel).has_class("pending"))
                 assert "mi.execute" not in server.methods
                 await pilot.click("#approval-accept")
                 await until(pilot, lambda: "Agent request completed" in console(app))
@@ -1464,6 +1471,83 @@ def test_agent_cli_runs_an_approved_chain_in_the_central_console(size: tuple[int
                 assert app.query_one("#command", Input).value == ""
             assert provider.closed == 1
             assert provider.sessions[0].closed == 1
+
+    asyncio.run(exercise())
+
+
+def test_agent_activity_tracks_analysis_and_file_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def paused_submit(
+            _controller: AgentController,
+            _text: str,
+            *,
+            on_session: Callable[[OpenedSession], None] | None = None,
+        ) -> RunOutcome:
+            started.set()
+            await release.wait()
+            return RunOutcome("completed", "request completed", 0, 0, 0)
+
+        monkeypatch.setattr(AgentController, "submit", paused_submit)
+        app = AgentApp(
+            "ws://127.0.0.1:1",
+            AgentSettings(TrackedProvider(_answer("Done."))),
+            connect=False,
+        )
+        async with app.run_test(size=(110, 45)) as pilot:
+            app._connected = True
+            task = asyncio.create_task(app._agent_request("Inspect source"))
+            await until(pilot, started.is_set)
+            activity = app.query_one("#agent-activity", Static)
+            assert activity.has_class("active")
+            assert str(activity.render()) == "Analysing…"
+
+            app._show_agent_event(
+                AgentPlan(
+                    ActionPlan(
+                        "plan-1",
+                        "ctx-1",
+                        "Read a source file",
+                        (
+                            PlannedAction(
+                                ToolCall("read-1", "read", {"path": "src/main.c"}),
+                                "Read source",
+                            ),
+                        ),
+                    )
+                )
+            )
+            assert str(activity.render()) == "Read file src/main.c"
+
+            app._show_agent_event(
+                AgentPlan(
+                    ActionPlan(
+                        "plan-2",
+                        "ctx-1",
+                        "Inspect memory",
+                        (
+                            PlannedAction(
+                                ToolCall(
+                                    "memory-1",
+                                    "memory_read",
+                                    {"address": 0x20000000, "length": 4},
+                                ),
+                                "Read memory",
+                            ),
+                        ),
+                    )
+                )
+            )
+            assert str(activity.render()) == "Execute tool memory_read"
+            app._show_agent_event(AgentText("Done."))
+            assert not activity.has_class("active")
+            release.set()
+            await task
+            assert not activity.has_class("active")
 
     asyncio.run(exercise())
 

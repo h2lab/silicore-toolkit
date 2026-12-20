@@ -30,6 +30,7 @@ from silicore_analysis import FunctionHardwareAssessment
 
 from .analysis import AnalysisError
 from .firmware import FirmwareImage, FirmwareWorkspace
+from .llm.approval_panel import ApprovalPanel
 from .llm.context import RpcRequester, fetch_target_context
 from .llm.contracts import JsonObject
 from .llm.firmware_evidence import validate_svd_snapshot
@@ -95,6 +96,8 @@ class ReversePanel(Vertical):
         """Create central output and review tabs with explicit annotation actions."""
         with TabbedContent(id="central-tabs"):
             with TabPane("Output", id="central-output"):
+                yield ApprovalPanel()
+                yield Static("", id="agent-activity", markup=False)
                 yield RichLog(id="command-output", wrap=True, markup=False, highlight=False)
             with TabPane("Firmware", id="reverse-tab-image"):
                 with Collapsible(title="Image and sources", id="reverse-settings", collapsed=False):
@@ -267,6 +270,21 @@ class ReversePanel(Vertical):
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle explicit local review actions."""
+        if event.button.id not in {
+            "reverse-refresh",
+            "reverse-load",
+            "reverse-approve",
+            "reverse-remove",
+            "reverse-export",
+            "reverse-function-evidence",
+            "reverse-evidence-previous",
+            "reverse-evidence-next",
+            "reverse-agent-refresh",
+            "reverse-agent-previous",
+            "reverse-agent-next",
+            "reverse-symbol-save",
+        }:
+            return
         event.stop()
         try:
             if event.button.id == "reverse-refresh":

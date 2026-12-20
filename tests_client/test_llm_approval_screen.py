@@ -8,11 +8,11 @@ from dataclasses import asdict
 import json
 
 import pytest
-from textual.widgets import Button, Static
+from textual.widgets import Button, Static, TabbedContent
 
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.llm.approval import ApprovalRequest
-from silicore_dashboard.llm.approval_screen import ApprovalScreen
+from silicore_dashboard.llm.approval_panel import ApprovalPanel
 from silicore_dashboard.llm.contracts import (
     ActionPlan,
     ContextFact,
@@ -78,9 +78,11 @@ def test_explicit_consent_and_safe_keyboard_default(action: str) -> None:
         async with app.run_test(size=(110, 45)) as pilot:
             task = asyncio.create_task(app.request_plan_approval(_request()))
             await pilot.pause()
-            assert isinstance(app.screen, ApprovalScreen)
-            assert app.focused is app.screen.query_one("#approval-reject", Button)
-            details = app.screen.query_one("#approval-details", Static)
+            panel = app.query_one(ApprovalPanel)
+            assert panel.has_class("pending")
+            assert app.query_one("#central-tabs", TabbedContent).active == "central-output"
+            assert app.focused is panel.query_one("#approval-reject", Button)
+            details = panel.query_one("#approval-details", Static)
             text = str(details.render())
             for expected in [
                 "monitor reset halt",
@@ -107,13 +109,13 @@ def test_explicit_consent_and_safe_keyboard_default(action: str) -> None:
             assert response.digest == "abc123"
             assert response.approved is (action == "accept")
             await pilot.pause()
-            assert not isinstance(app.screen, ApprovalScreen)
-            assert app._approval_screen is None
+            assert not panel.has_class("pending")
+            assert app._approval_request is None
 
     asyncio.run(exercise())
 
 
-def test_cancellation_removes_modal_and_late_click_cannot_approve() -> None:
+def test_cancellation_hides_panel_and_late_click_cannot_approve() -> None:
     async def exercise() -> None:
         app = OfflineApp("ws://127.0.0.1:1")
         async with app.run_test(size=(110, 45)) as pilot:
@@ -123,8 +125,9 @@ def test_cancellation_removes_modal_and_late_click_cannot_approve() -> None:
             with pytest.raises(asyncio.CancelledError):
                 await task
             await pilot.pause()
-            assert not isinstance(app.screen, ApprovalScreen)
-            assert app._approval_screen is None
+            panel = app.query_one(ApprovalPanel)
+            assert not panel.has_class("pending")
+            assert app._approval_request is None
             next_task = asyncio.create_task(app.request_plan_approval(_request()))
             await pilot.pause()
             await pilot.press("escape")
@@ -147,7 +150,7 @@ def test_overlapping_dashboard_approvals_fail_explicitly() -> None:
     asyncio.run(exercise())
 
 
-def test_expiration_closes_modal_without_consent() -> None:
+def test_expiration_hides_panel_without_consent() -> None:
     async def exercise() -> None:
         app = OfflineApp("ws://127.0.0.1:1")
         async with app.run_test(size=(110, 45)) as pilot:
@@ -156,13 +159,13 @@ def test_expiration_closes_modal_without_consent() -> None:
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(task, 0.01)
             await pilot.pause()
-            assert not isinstance(app.screen, ApprovalScreen)
+            assert not app.query_one(ApprovalPanel).has_class("pending")
             assert app._approval_future is None
 
     asyncio.run(exercise())
 
 
-def test_cancellation_during_mount_does_not_leave_an_orphan_dialog() -> None:
+def test_cancellation_during_display_does_not_leave_an_orphan_panel() -> None:
     async def exercise() -> None:
         app = OfflineApp("ws://127.0.0.1:1")
         async with app.run_test(size=(110, 45)) as pilot:
@@ -172,8 +175,8 @@ def test_cancellation_during_mount_does_not_leave_an_orphan_dialog() -> None:
             with pytest.raises(asyncio.CancelledError):
                 await task
             await pilot.pause()
-            assert not isinstance(app.screen, ApprovalScreen)
-            assert app._approval_screen is None
+            assert not app.query_one(ApprovalPanel).has_class("pending")
+            assert app._approval_request is None
 
     asyncio.run(exercise())
 
@@ -188,7 +191,7 @@ def test_dashboard_shutdown_cancels_pending_approval() -> None:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 1)
         assert app._approval_future is None
-        assert app._approval_screen is None
+        assert app._approval_request is None
 
     asyncio.run(exercise())
 
@@ -228,7 +231,7 @@ def test_gateway_waits_for_real_dashboard_consent(approved: bool, size: tuple[in
                 )
                 task = asyncio.create_task(gateway.execute(plan, context))
                 await pilot.pause()
-                assert isinstance(app.screen, ApprovalScreen)
+                assert app.query_one(ApprovalPanel).has_class("pending")
                 assert server.requests == []
                 if approved:
                     await pilot.click("#approval-accept")
@@ -245,6 +248,6 @@ def test_gateway_waits_for_real_dashboard_consent(approved: bool, size: tuple[in
                         await task
                     assert server.requests == []
                 await pilot.pause()
-                assert not isinstance(app.screen, ApprovalScreen)
+                assert not app.query_one(ApprovalPanel).has_class("pending")
 
     asyncio.run(exercise())

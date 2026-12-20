@@ -67,11 +67,20 @@ from .firmware import (
     default_firmware_workspace,
 )
 from .llm.approval import ApprovalRequest, ApprovalResponse
-from .llm.approval_screen import ApprovalScreen
+from .llm.approval_panel import ApprovalPanel
 from .llm.contracts import JsonObject, JsonValue
 from .llm.controller import AgentController, AgentSettings, OpenedSession
 from .llm.firmware_evidence import load_firmware_analysis
-from .llm.orchestrator import AgentEvent, AgentGeneration, AgentPlan, AgentToolResults, RunOutcome
+from .llm.orchestrator import (
+    AgentEvent,
+    AgentGeneration,
+    AgentNotice,
+    AgentPlan,
+    AgentRunFinished,
+    AgentText,
+    AgentToolResults,
+    RunOutcome,
+)
 from .llm.rendering import (
     AgentTranscript,
     describe_audit,
@@ -325,6 +334,16 @@ class SilicoreDashboardApp(App[None]):
         border: round $secondary;
         padding: 0 1;
     }
+    #agent-activity {
+        display: none;
+        height: 1;
+        padding: 0 1;
+        color: $text-muted;
+        text-style: italic;
+    }
+    #agent-activity.active {
+        display: block;
+    }
     #target-column {
         width: 27%;
         min-width: 28;
@@ -494,27 +513,26 @@ class SilicoreDashboardApp(App[None]):
         self._core_selecting = False
         self._core_refresh_failed = False
         self._target_status_refresh_failed = False
-        self._approval_screen: ApprovalScreen | None = None
+        self._approval_request: ApprovalRequest | None = None
         self._approval_future: asyncio.Future[ApprovalResponse | None] | None = None
+        self._planned_tool_activity: str | None = None
         self._credits_reading = False
 
     async def request_plan_approval(self, request: ApprovalRequest) -> ApprovalResponse:
-        """Display an auditor request; cancellation removes the modal without consent."""
-        if self._approval_screen is not None:
+        """Display an auditor request inline; cancellation never grants consent."""
+        if self._approval_future is not None and not self._approval_future.done():
             raise RuntimeError("an auditor approval is already pending")
+        panel = self.query_one(ApprovalPanel)
         future: asyncio.Future[ApprovalResponse | None] = asyncio.get_running_loop().create_future()
-
-        def respond(response: ApprovalResponse | None) -> None:
-            if not future.done():
-                future.set_result(response)
-
-        screen = ApprovalScreen(request)
-        self._approval_screen = screen
+        self._approval_request = request
         self._approval_future = future
-        self._append_output(f"Auditor approval requested: {request.request_id}")
         response: ApprovalResponse | None = None
-        mount = None
         try:
+            self._activate_central_output()
+            panel.show_request(request)
+            self._show_agent_activity("Waiting for your confirmation")
+            self.query_one("#approval-reject", Button).focus()
+            self._append_output(f"Auditor approval requested: {request.request_id}")
             self._record_audit(
                 "approval_requested",
                 {
@@ -523,8 +541,6 @@ class SilicoreDashboardApp(App[None]):
                     "request": json.loads(request.payload_json),
                 },
             )
-            mount = self.push_screen(screen, respond)
-            await mount
             response = await future
             approved = response is not None and response.approved is True
             self._append_output(
@@ -540,10 +556,15 @@ class SilicoreDashboardApp(App[None]):
             self._record_audit(
                 "approval_decision", {"request_id": request.request_id, "outcome": outcome}
             )
-            if self.is_running and mount is not None and screen in self.screen_stack:
-                await mount
-                await screen.dismiss(None)
-            self._approval_screen = None
+            if self.is_running:
+                panel.clear_request()
+                self._show_agent_activity(
+                    self._planned_tool_activity
+                    if response is not None and response.approved
+                    else None
+                )
+                self.query_one("#agent-command", Input).focus()
+            self._approval_request = None
             self._approval_future = None
             if response is None and self.is_running:
                 self._append_output(
@@ -617,7 +638,11 @@ class SilicoreDashboardApp(App[None]):
         yield Footer()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Toggle the logs and LLM column between expanded and compact layouts."""
+        """Handle inline approval decisions and toggle the logs column."""
+        if event.button.id in {"approval-accept", "approval-reject"}:
+            event.stop()
+            self._respond_plan_approval(event.button.id == "approval-accept")
+            return
         if event.button.id != "logs-toggle":
             return
         event.stop()
@@ -695,6 +720,10 @@ class SilicoreDashboardApp(App[None]):
 
     def on_key(self, event: Key) -> None:
         """Use Up/Down for command history while the CLI input is focused."""
+        if event.key == "escape" and self._approval_future is not None:
+            event.stop()
+            self._respond_plan_approval(False)
+            return
         if event.key not in {"up", "down"}:
             return
         command_input = self.query_one("#command", Input)
@@ -702,6 +731,12 @@ class SilicoreDashboardApp(App[None]):
             return
         event.stop()
         self._navigate_command_history(command_input, -1 if event.key == "up" else 1)
+
+    def _respond_plan_approval(self, approved: bool) -> None:
+        request = self._approval_request
+        future = self._approval_future
+        if request is not None and future is not None and not future.done():
+            future.set_result(request.respond(approved=approved))
 
     async def _connect_and_initialize(self) -> None:
         try:
@@ -854,6 +889,9 @@ class SilicoreDashboardApp(App[None]):
         self._append_output(
             f"agent› {printable(display_text if display_text is not None else text)}"
         )
+        self._activate_central_output()
+        self._planned_tool_activity = None
+        self._show_agent_activity("Analysing…")
         self._agent_running += 1
         try:
             return await agent.submit(text, on_session=self._show_agent_session)
@@ -864,6 +902,9 @@ class SilicoreDashboardApp(App[None]):
             return None
         finally:
             self._agent_running -= 1
+            if self._approval_future is None:
+                self._planned_tool_activity = None
+                self._show_agent_activity(None)
             self.refresh_credits()
             self._update_llm_usage()
 
@@ -923,6 +964,8 @@ class SilicoreDashboardApp(App[None]):
     def _show_agent_event(self, event: AgentEvent) -> None:
         self._write_output(self._transcript.feed(event))
         if isinstance(event, AgentPlan):
+            self._planned_tool_activity = self._tool_activity(event)
+            self._show_agent_activity(self._planned_tool_activity)
             self._firmware_agent_calls = {
                 step.call.call_id: step.call.name
                 for step in event.plan.steps
@@ -930,6 +973,7 @@ class SilicoreDashboardApp(App[None]):
                 in {"firmware_dump_region", "firmware_analyze", "firmware_record_conclusion"}
             }
         elif isinstance(event, AgentToolResults):
+            self._show_agent_activity("Analysing…")
             for result in event.results:
                 if result.call_id in self._firmware_agent_calls and not result.is_error:
                     try:
@@ -957,8 +1001,64 @@ class SilicoreDashboardApp(App[None]):
                             exclusive=True,
                         )
             self._firmware_agent_calls.clear()
+        elif isinstance(event, AgentText):
+            self._show_agent_activity(None)
+        elif isinstance(event, AgentNotice):
+            self._show_agent_activity("Analysing…")
+        elif isinstance(event, AgentRunFinished):
+            self._show_agent_activity(None)
+            self._planned_tool_activity = None
         if isinstance(event, AgentGeneration):
             self._update_llm_usage()
+
+    @staticmethod
+    def _tool_activity(event: AgentPlan) -> str:
+        activities: list[str] = []
+        for step in event.plan.steps:
+            call = step.call
+            path = call.arguments.get("path")
+            if call.name == "read" and isinstance(path, str):
+                activity = f"Read file {printable(path)}"
+            elif call.name == "glob" and isinstance(path, str):
+                pattern = call.arguments.get("pattern")
+                if isinstance(pattern, str):
+                    activity = f"Find files matching {printable(pattern)} in {printable(path)}"
+                else:
+                    activity = f"Execute tool {printable(call.name)}"
+            elif call.name == "grep" and isinstance(path, str):
+                pattern = call.arguments.get("pattern")
+                if isinstance(pattern, str):
+                    activity = f"Search source files for {printable(pattern)} in {printable(path)}"
+                else:
+                    activity = f"Execute tool {printable(call.name)}"
+            else:
+                activity = f"Execute tool {printable(call.name)}"
+            activities.append(activity)
+        if not activities:
+            return "Analysing…"
+        if len(activities) == 1:
+            return activities[0]
+        return "Executing tools: " + "; ".join(activities)
+
+    def _show_agent_activity(self, message: str | None) -> None:
+        if not self.is_running:
+            return
+        activity = self.query_one("#agent-activity", Static)
+        if message is None:
+            activity.update("")
+            activity.remove_class("active")
+            return
+        activity.update(Text(message, style="italic"))
+        activity.add_class("active")
+
+    def _activate_central_output(self) -> None:
+        if not self.is_running:
+            return
+        self.query_one("#central-tabs", TabbedContent).active = "central-output"
+        if self.default_screen.has_class("compact"):
+            self.query_one("#panels").scroll_to_widget(
+                self.query_one("#output-column"), top=True, force=True, animate=False
+            )
 
     def _update_llm_usage(self) -> None:
         if self._agent is not None and self.is_running:

@@ -11,7 +11,7 @@ from textual.widgets import Input, RichLog
 
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.analysis import AnalysisProvider
-from silicore_dashboard.llm.approval_screen import ApprovalScreen
+from silicore_dashboard.llm.approval_panel import ApprovalPanel
 from silicore_dashboard.llm.controller import AgentSettings
 
 
@@ -60,11 +60,12 @@ async def until(pilot: Pilot[None], condition: Callable[[], bool]) -> None:
 
 
 async def decide(pilot: Pilot[None], app: SilicoreDashboardApp, *, approve: bool) -> str:
-    """Wait for the approval modal, return its details and answer it by clicking."""
-    await until(pilot, lambda: isinstance(app.screen, ApprovalScreen))
-    screen = app.screen
-    details = str(screen.query_one("#approval-details").render())
+    """Wait for the inline approval panel, return details and answer by clicking."""
+    await until(pilot, lambda: app.query_one(ApprovalPanel).has_class("pending"))
+    panel = app.query_one(ApprovalPanel)
+    request = app._approval_request
+    assert request is not None
+    details = str(panel.query_one("#approval-details").render())
     await pilot.click("#approval-accept" if approve else "#approval-reject")
-    # A following plan may push its own modal before this one is observed closed.
-    await until(pilot, lambda: app.screen is not screen)
+    await until(pilot, lambda: app._approval_request is not request)
     return details
