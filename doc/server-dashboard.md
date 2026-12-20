@@ -94,6 +94,10 @@ panel. This history is local to the client session.
 
 ## Firmware reverse engineering in the dashboard
 
+Structured tool calls and results, firmware metadata, evidence and journal entries
+are shown as indented keys and values. Long tool results remain bounded and
+indicate when their display is truncated. Ordinary non-JSON output remains text.
+
 The firmware workspace is local to the dashboard. Acquisition requires a
 connected, stopped target, but importing an existing image, viewing saved
 analysis and correlating it with a local SVD do not. Select the central

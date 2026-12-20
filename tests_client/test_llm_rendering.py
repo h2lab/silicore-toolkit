@@ -6,6 +6,7 @@
 import pytest
 from rich.text import Text
 
+from silicore_dashboard.display import format_structure
 from silicore_dashboard.llm.contracts import (
     ActionEffect,
     ActionPlan,
@@ -96,6 +97,13 @@ def test_printable_neutralizes_escape_and_bidirectional_characters() -> None:
     assert printable("a\x1b[2Jb\u202ec\td") == "a\ufffd[2Jb\ufffdc\td"
 
 
+def test_structured_display_preserves_empty_keys_lists_and_multiline_values() -> None:
+    assert format_structure({"": [[], {}, [False]], "text": "first\nsecond", "empty": ""}) == (
+        ":\n  -\n    (empty list)\n  -\n    (empty object)\n"
+        '  -\n    - false\ntext: first\n  second\nempty: ""'
+    )
+
+
 def test_streamed_text_is_joined_into_complete_lines() -> None:
     transcript = AgentTranscript()
     assert transcript.feed(AgentText("Hel")) == []
@@ -136,9 +144,53 @@ def test_plan_shows_tools_arguments_effects_and_purposes_literally() -> None:
     assert lines == [
         "Agent plan plan-1 · 1 step(s) · context ctx-1",
         "  Rationale: [bold]Inspect[/] GPIO",
-        '  1. memory_read {"address": 1207959552, "length": 4} [read_memory]',
+        "  1. memory_read [read_memory]",
+        "     length: 4",
+        "     address: 1207959552",
         "     Read MODER\ufffd]0;x\ufffd",
     ]
+
+
+def test_structured_tool_results_are_literal_and_hierarchical() -> None:
+    content = (
+        '{"résultat":{"values":[true,null,{"name":"[bold]é\\u001b[0m"}],'
+        '"empty":[],"literal":"{\\"x\\":1}"}}'
+    )
+    lines = _plain(AgentTranscript().feed(AgentToolResults((ToolResult("r", content),))))
+    assert lines == [
+        "  [ok] r",
+        "    résultat:",
+        "      values:",
+        "        - true",
+        "        - null",
+        "        -",
+        "          name: [bold]é\ufffd[0m",
+        "      empty:",
+        "        (empty list)",
+        '      literal: {"x":1}',
+    ]
+
+
+def test_structured_result_truncates_after_formatting_and_invalid_json_stays_literal() -> None:
+    transcript = AgentTranscript(max_result_chars=25)
+    lines = _plain(
+        transcript.feed(
+            AgentToolResults(
+                (ToolResult("structured", '{"result":{"name":"abcdefghijklmnopqrstuvwxyz"}}'),)
+            )
+        )
+    )
+    assert lines == [
+        "  [ok] structured",
+        "    result:",
+        "      name: abcdefghi… (17 more characters)",
+    ]
+    lines = _plain(
+        AgentTranscript().feed(
+            AgentToolResults((ToolResult("invalid", '{"unterminated":'), ToolResult("text", "42")))
+        )
+    )
+    assert lines == ["  [ok] invalid", '    {"unterminated":', "  [ok] text", "    42"]
 
 
 def test_results_are_truncated_and_marked() -> None:

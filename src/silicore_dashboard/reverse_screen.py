@@ -6,7 +6,6 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import asdict
-import json
 from pathlib import Path
 import re
 import sqlite3
@@ -29,12 +28,20 @@ from textual.widgets import (
 from silicore_analysis import FunctionHardwareAssessment
 
 from .analysis import AnalysisError
+from .display import format_structure, parse_structured_text
 from .firmware import FirmwareImage, FirmwareWorkspace
 from .llm.approval_panel import ApprovalPanel
 from .llm.context import RpcRequester, fetch_target_context
 from .llm.contracts import JsonObject
 from .llm.firmware_evidence import validate_svd_snapshot
-from .llm.store import ContextStore, FirmwareConclusion, HistoryEntry, ReverseSymbol, StoreError
+from .llm.store import (
+    ContextStore,
+    EntryKind,
+    FirmwareConclusion,
+    HistoryEntry,
+    ReverseSymbol,
+    StoreError,
+)
 from .reverse import (
     ReverseSnapshot,
     TargetSvd,
@@ -359,7 +366,7 @@ class ReversePanel(Vertical):
         try:
             await asyncio.to_thread((image.directory / "analysis" / f"{provider}-v1.json").stat)
         except FileNotFoundError:
-            self._write("#reverse-image-view", json.dumps(image.manifest, indent=2))
+            self._write("#reverse-image-view", format_structure(image.manifest))
             self._refresh_journal()
             self._status(f"Loaded {image.image_id}; no analysis yet. Run firmware analyze first.")
             return
@@ -421,7 +428,7 @@ class ReversePanel(Vertical):
 
     def _render_review(self, snapshot: ReverseSnapshot, annotations: JsonObject) -> None:
         self._clear_views()
-        self._write("#reverse-image-view", json.dumps(snapshot.image.manifest, indent=2))
+        self._write("#reverse-image-view", format_structure(snapshot.image.manifest))
         self._update_functions()
         self._evidence = []
         self._evidence_page = 0
@@ -439,18 +446,17 @@ class ReversePanel(Vertical):
                         f"{access.peripheral_name}.{access.register_name} @ 0x{access.address:x} "
                         f"{access.operation} function=0x{function_profile.function_start:x}",
                     )
-                    text = json.dumps(
+                    text = format_structure(
                         {
                             "function": function_profile.function_name,
                             "function_address": f"0x{function_profile.function_start:x}",
                             **asdict(access),
-                        },
-                        indent=2,
+                        }
                     )
                     search = f"{text} 0x{access.address:x} 0x{access.instruction_address:x}"
                     self._evidence.append((search.casefold(), text))
             for item in profile.unmatched_references:
-                text = f"Unmatched: {json.dumps(asdict(item))}"
+                text = f"Unmatched:\n{format_structure(asdict(item), indent='  ')}"
                 search = f"{text} 0x{item.address:x} 0x{item.function_start:x}".casefold()
                 self._evidence.append((search, text))
         self._render_peripherals()
@@ -473,11 +479,11 @@ class ReversePanel(Vertical):
         for assessment in snapshot.assessments:
             self._write(
                 "#reverse-proposals-view",
-                json.dumps(asdict(assessment), indent=2),
+                format_structure(asdict(assessment)),
             )
         if not self._proposals:
             self._write("#reverse-proposals-view", "No proposals; no matching enabled rules.")
-        self._write("#reverse-approved-view", json.dumps(annotations, indent=2))
+        self._write("#reverse-approved-view", format_structure(annotations))
 
     def _refresh_conclusions(self) -> None:
         snapshot = self._snapshot
@@ -646,11 +652,14 @@ class ReversePanel(Vertical):
             )
             self._journal_entries = entries
             for entry in entries[:_JOURNAL_PAGE_SIZE]:
+                payload: dict[str, object] = dict(entry.payload)
+                content = payload.get("content")
+                if entry.kind == EntryKind.TOOL_RESULT and isinstance(content, str):
+                    payload["content"] = parse_structured_text(content)
                 view.write(
                     Text(
                         f"#{entry.sequence} {entry.created_at} {entry.kind.value} "
-                        f"context={entry.context_id}\n"
-                        + json.dumps(entry.payload, indent=2, ensure_ascii=False)
+                        f"context={entry.context_id}\n" + format_structure(payload)
                     )
                 )
         self.query_one("#reverse-agent-previous", Button).disabled = len(self._journal_cursors) == 1

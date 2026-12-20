@@ -176,6 +176,8 @@ def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
                 line.text for line in app.query_one("#reverse-image-view", RichLog).lines
             )
             assert image.image_id in text
+            assert f"image_id: {image.image_id}" in text
+            assert '"image_id"' not in text
             result = _analysis_result(image, firmware_input_digest(image))
             result["provider"] = "fixture"
             save_analysis_result(image, "fixture", result)
@@ -295,6 +297,8 @@ def test_reverse_journal_and_local_names_reopen(
                     line.text for line in app.query_one("#reverse-agent-view", RichLog).lines
                 )
                 assert "Possible GPIO setup" in text
+                assert "content:\n  result:\n    image_id:" in text
+                assert '"result"' not in text
                 tabs.active = "reverse-tab-symbols"
                 await pilot.pause()
                 symbol_editor = app.query_one("#reverse-symbol-editor", Collapsible)
@@ -584,6 +588,11 @@ def test_evidence_filter_and_pagination(
             app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-evidence"
             await pilot.pause()
             assert "107 entries" in str(app.query_one("#reverse-evidence-count", Static).render())
+            text = "\n".join(
+                line.text for line in app.query_one("#reverse-evidence-view", RichLog).lines
+            )
+            assert "function_address: 0x8001000" in text
+            assert '"function_address"' not in text
             assert not app.query_one("#reverse-evidence-next", Button).disabled
             await pilot.click("#reverse-evidence-next")
             assert "page 2/2" in str(app.query_one("#reverse-evidence-count", Static).render())

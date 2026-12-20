@@ -61,6 +61,7 @@ from .analysis.indirect import (
     reconstruction_json,
     save_indirect_result,
 )
+from .display import format_structure, parse_structured_text
 from .firmware import (
     FirmwareWorkspace,
     decode_dump_candidates,
@@ -792,7 +793,10 @@ class SilicoreDashboardApp(App[None]):
         if not output:
             return
         for part in output:
-            log.write(Text.from_ansi(part))
+            value = parse_structured_text(part)
+            log.write(
+                Text.from_ansi(part) if isinstance(value, str) else Text(format_structure(value))
+            )
 
     async def on_input_submitted(self, event: Input.Submitted) -> None:
         """Submit the entered command to the server in a background worker."""
@@ -1696,8 +1700,10 @@ class SilicoreDashboardApp(App[None]):
                         )
                         if access.reconstruction is not None:
                             self._append_output(
-                                "    Reconstruction: "
-                                + json.dumps(reconstruction_json(access.reconstruction))
+                                "    Reconstruction:\n"
+                                + format_structure(
+                                    reconstruction_json(access.reconstruction), indent="      "
+                                )
                             )
                         if access.field_candidates:
                             field_names = ", ".join(field.name for field in access.field_candidates)
@@ -1710,14 +1716,16 @@ class SilicoreDashboardApp(App[None]):
                     )
                     if reference.reconstruction is not None:
                         self._append_output(
-                            "    Reconstruction: "
-                            + json.dumps(reconstruction_json(reference.reconstruction))
+                            "    Reconstruction:\n"
+                            + format_structure(
+                                reconstruction_json(reference.reconstruction), indent="      "
+                            )
                         )
                 if indirect_summary is not None:
                     self._append_output(
-                        "Indirect scan: "
-                        + json.dumps(indirect_summary, ensure_ascii=True)
-                        + "; snapshot values and call contexts are assumptions."
+                        "Indirect scan:\n"
+                        + format_structure(indirect_summary, indent="  ")
+                        + "\nSnapshot values and call contexts are assumptions."
                     )
                 self._append_output(
                     f"Created {mapping_count} register mapping(s) across {function_count} "
@@ -1784,9 +1792,9 @@ class SilicoreDashboardApp(App[None]):
                     "truncation_reason": scan["truncation_reason"],
                 }
                 self._append_output(
-                    "Indirect scan: "
-                    + json.dumps(scan_summary, ensure_ascii=True)
-                    + "; static candidates are not proof of runtime access."
+                    "Indirect scan:\n"
+                    + format_structure(scan_summary, indent="  ")
+                    + "\nStatic candidates are not proof of runtime access."
                 )
                 return scan_summary
 

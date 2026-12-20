@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock
 from typing import Any
 
 import pytest
-from textual.widgets import Button, Input, Select, Static, Tree
+from textual.widgets import Button, Input, RichLog, Select, Static, Tree
 from websockets.asyncio.server import ServerConnection, serve
 
 from silicore_dashboard.app import SilicoreDashboardApp, _help_text
@@ -39,6 +39,24 @@ _TOOLKIT_HELP: list[dict[str, Any]] = [
         "notes": ["Candidates are not physical capacities."],
     },
 ]
+
+
+def test_command_output_formats_complete_json_but_preserves_other_output() -> None:
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        async with app.run_test(size=(120, 40)) as pilot:
+            log = app.query_one("#command-output", RichLog)
+            log.clear()
+            app._append_rendered_output(
+                ['{"data":{"values":[1,2],"empty":{}}}', '{"invalid":', "\x1b[31mred\x1b[0m"]
+            )
+            await pilot.pause()
+            text = "\n".join(line.text for line in log.lines)
+            assert "data:\n  values:\n    - 1\n    - 2\n  empty:\n    (empty object)" in text
+            assert '{"invalid":' in text
+            assert "red" in text
+
+    asyncio.run(exercise())
 
 
 async def _respond(websocket: ServerConnection, request: dict[str, Any]) -> None:
