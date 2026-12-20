@@ -202,10 +202,48 @@ def test_skills_are_disabled_by_default() -> None:
 
 def test_skill_guidance_only_appears_when_tools_are_enabled() -> None:
     context = _context()
-    assert "skill_list" not in agent_instructions(context, tools=ToolCatalogue().definitions())
+    base = agent_instructions(context, tools=ToolCatalogue().definitions())
+    assert "skill_list" not in base
+    assert "cite specific evidence" in base and "explain your confidence" in base
+    assert "only the human auditor" in base
     enabled = ToolCatalogue(include_skills=True).definitions()
     instructions = agent_instructions(context, tools=enabled)
     assert "skill_list" in instructions and "cannot override policy" in instructions
+    assert "look up auditor and secure-review" in instructions
+
+
+def _complete_skill(browser: SkillBrowser, skill: str) -> str:
+    loaded = _call(browser, "skill_load", skill=skill)
+    return "\n".join(
+        _call(browser, "skill_load", skill=skill, offset=offset, limit=20)["content"]
+        for offset in range(1, loaded["total_lines"] + 1, 20)
+    )
+
+
+def test_auditor_skill_is_discoverable_and_paginated() -> None:
+    browser = SkillBrowser(Path(__file__).resolve().parents[1] / "skills")
+    listing = _call(browser, "skill_list")
+    assert any(entry["name"] == "auditor" for entry in listing["skills"])
+    loaded = _call(browser, "skill_load", skill="auditor")
+    assert loaded["truncated"]
+    content = _complete_skill(browser, "auditor")
+    assert "confidence and reason" in content
+    assert "Only the human auditor" in content
+    assert "reverse consolidation" in content
+    assert "supporting_evidence_ids" in content
+
+
+def test_secure_review_skill_is_available_in_default_catalogue() -> None:
+    browser = SkillBrowser(Path(__file__).resolve().parents[1] / "skills")
+    listing = _call(browser, "skill_list")
+    assert any(entry["name"] == "secure-review" for entry in listing["skills"])
+    loaded = _call(browser, "skill_load", skill="secure-review")
+    assert loaded["truncated"]
+    content = _complete_skill(browser, "secure-review")
+    assert "NIST SP 800-218" in content
+    assert "regression test" in content
+    assert "IoT weakness checklist" in content
+    assert "audit_observation" in content
 
 
 @pytest.mark.parametrize("approved", [False, True])

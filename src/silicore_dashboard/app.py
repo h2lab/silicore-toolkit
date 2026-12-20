@@ -46,6 +46,7 @@ from silicore_analysis import (
 )
 
 from .audit import AuditContextManager
+from .product_audit import ProductSession
 from .audit_report import make_report, write_report
 from .analysis import (
     AnalysisError,
@@ -106,7 +107,7 @@ from .workspace import download_workspace_file, validate_workspace_filename
 _COMMAND_HISTORY_LIMIT = 40
 _CREDITS_REFRESH_SECONDS = 60.0
 _AUDIT_SUBCOMMANDS = {"start", "status", "resume", "stop", "--export"}
-_AUDIT_LOCAL = {"status", "--export"}
+_AUDIT_LOCAL = {"status", "--export", "product"}
 _AGENT_COMMANDS = {
     "/status",
     "/new",
@@ -486,6 +487,7 @@ class SilicoreDashboardApp(App[None]):
         self._transcript = AgentTranscript()
         self._firmware_agent_calls: dict[str, str] = {}
         self._audit = AuditContextManager()
+        self._product = ProductSession()
         self._agent_settings = agent
         self._audit_journal: ContextStore | None = None
         self._audit_transition = False
@@ -1846,12 +1848,49 @@ class SilicoreDashboardApp(App[None]):
             "suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]"
         )
 
+    async def _execute_product_command(self, command: str, args: list[str]) -> None:
+        if self._audit_transition:
+            raise StoreError("wait for the audit snapshot to complete")
+        journal = self._audit_journal
+        recording = journal is not None and journal.active_audit is not None
+        operation = uuid4().hex
+        if recording and journal is not None:
+            journal.record_audit("manual_start", {"operation_id": operation, "command": command})
+        self._manual_running += 1
+        try:
+            if args == ["share", "tools"] and not recording:
+                raise StoreError("start or resume an audit dossier before sharing product tools")
+            dossier = (
+                journal.read_audit()
+                if recording and journal is not None and args[:2] == ["attach", "identity"]
+                else None
+            )
+            result = await self._product.execute(
+                args, self._audit, self._firmware_workspace, self.client, dossier
+            )
+        except asyncio.CancelledError:
+            self._finish_manual(operation, "cancelled", {})
+            raise
+        except (AnalysisError, RpcError, OSError, ValueError, StoreError, sqlite3.Error) as error:
+            self._finish_manual(operation, "error", {"message": str(error)})
+            raise
+        else:
+            if recording:
+                data = self._product.checkpoint(full=args[:1] in (["open"], ["create"]))
+                self._finish_manual(operation, "ok", {"product_audit": data, "output": result})
+            self._append_output(result)
+        finally:
+            self._manual_running -= 1
+
     async def _execute_audit_command(self, command: str) -> bool:
         """Gather and display the audit context, optionally saving it as local JSON."""
         name = command.split(maxsplit=1)[0].lower() if command.strip() else ""
         if name != "audit":
             return False
         arguments = shlex.split(command)[1:]
+        if arguments[:1] == ["product"]:
+            await self._execute_product_command(command, arguments[1:])
+            return True
         if arguments and arguments[0] in _AUDIT_SUBCOMMANDS:
             await self._execute_audit_dossier(arguments[0], arguments[1:])
             return True
@@ -1869,17 +1908,17 @@ class SilicoreDashboardApp(App[None]):
         return True
 
     def _check_audit_path(self, path: Path) -> None:
-        if self._agent_settings is None or self._agent_settings.store_path is None:
-            return
-        store = self._agent_settings.store_path.resolve()
-        for protected in (
-            store,
-            *(store.with_name(store.name + s) for s in ("-wal", "-shm", "-journal")),
-        ):
-            if path.resolve() == protected or (
-                path.exists() and protected.exists() and path.samefile(protected)
-            ):
-                raise ValueError("export destination would overwrite the audit database")
+        journal = self._agent_settings.store_path if self._agent_settings else None
+        for database in (journal, self._product.path):
+            if database is None:
+                continue
+            store = database.resolve()
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                protected = store.with_name(store.name + suffix)
+                if path.resolve() == protected or (
+                    path.exists() and protected.exists() and path.samefile(protected)
+                ):
+                    raise ValueError("export destination would overwrite the audit database")
 
     async def _audit_checkpoint(self) -> None:
         if self._audit_journal is not None and self._audit_journal.active_audit is not None:
@@ -1930,6 +1969,12 @@ class SilicoreDashboardApp(App[None]):
                 self._append_output(f"Audit resumed: {arguments[0]}")
             else:
                 self._append_output(f"Audit closed: {journal.stop_audit(snapshot)}")
+                self._audit.product_tools = None
+            if action in {"start", "resume"} and self._product.path is not None:
+                operation = self._begin_manual("audit product scope")
+                self._finish_manual(
+                    operation, "ok", {"product_audit": self._product.checkpoint(full=True)}
+                )
         finally:
             self._audit_transition = False
 
@@ -2157,6 +2202,7 @@ def _help_text(
         ),
         Text("  audit [FILE]  Show the audit context; optionally save it as JSON to a local FILE."),
         Text("    audit start TITLE | status | resume ID | stop  Manage a dossier (--llm-store)."),
+        Text("    audit product help  Manage local product evidence and human reviews."),
         Text("    audit --export FILE [--id ID] [--raw]  Export a validated JSON dossier."),
         Text(
             "    Refreshes project, software identity and digests, RTOS, execution state, cores,"

@@ -881,6 +881,73 @@ _SOURCE_TOOLS = (
     ),
 )
 
+_REQUIREMENT = _Parameter("requirement", "string", "Key from audit_requirements.", max_length=64)
+_AUDIT_TOOLS = (
+    _Tool(
+        "audit_observation",
+        "Read one human observation and bounded historical evidence references, including staleness.",
+        "local.audit.observation",
+        parameters=(
+            _Parameter(
+                "record_id",
+                "integer",
+                "Recorded observation ID supplied by the auditor.",
+                True,
+                1,
+                1000000,
+            ),
+        ),
+    ),
+    _Tool(
+        "audit_requirements",
+        "List documentary controls and review status for the shared product revision.",
+        "local.audit.requirements",
+    ),
+    _Tool(
+        "audit_evidence",
+        "List up to five candidate evidence IDs and limitations, not artifact contents.",
+        "local.audit.evidence",
+        parameters=(
+            _REQUIREMENT,
+            _Parameter(
+                "offset", "integer", "First item, zero-based.", False, 0, 1000000, default=0
+            ),
+        ),
+    ),
+    _Tool(
+        "audit_propose",
+        "Submit a draft for human review in the session journal; never changes compliance.",
+        "local.audit.propose",
+        parameters=(
+            _REQUIREMENT,
+            _Parameter(
+                "evidence_id", "integer", "Current ID from audit_evidence.", True, 1, 1000000
+            ),
+            _Parameter(
+                "supporting_evidence_ids",
+                "string_array",
+                "Additional current evidence IDs as decimal strings; may support other controls.",
+                False,
+                max_length=7,
+                max_items=31,
+            ),
+            _Parameter(
+                "confidence",
+                "string",
+                "Confidence in this interpretation.",
+                choices=("low", "medium", "high"),
+            ),
+            _Parameter(
+                "rationale",
+                "string",
+                "Evidence, confidence justification and limits.",
+                max_length=1024,
+            ),
+            _Parameter("proposal", "string", "Proposed observation for review.", max_length=1024),
+        ),
+    ),
+)
+
 _PROJECT_TOOLS = (
     _Tool(
         "project_details",
@@ -1280,6 +1347,7 @@ class ToolCatalogue:
         include_sources: bool = False,
         include_knowledge: bool | None = None,
         include_project: bool = False,
+        include_audit: bool = False,
         include_elf: bool = False,
         black_box: bool = False,
     ) -> tuple[ToolDefinition, ...]:
@@ -1288,6 +1356,8 @@ class ToolCatalogue:
         tools: tuple[_Tool, ...] = base + _SOURCE_TOOLS if include_sources else base
         if include_project:
             tools += _PROJECT_TOOLS
+        if include_audit:
+            tools += _AUDIT_TOOLS
         if include_elf:
             tools += _ELF_TOOLS
         if self._include_firmware:
@@ -1313,7 +1383,12 @@ class ToolCatalogue:
         except ValueError as error:
             raise ToolValidationError(str(error)) from error
         tools: tuple[_Tool, ...] = (
-            self._base_tools() + _SOURCE_TOOLS + _PROJECT_TOOLS + _ELF_TOOLS + _COMPOSITE_TOOLS
+            self._base_tools()
+            + _SOURCE_TOOLS
+            + _PROJECT_TOOLS
+            + _ELF_TOOLS
+            + _COMPOSITE_TOOLS
+            + _AUDIT_TOOLS
         )
         if self._include_knowledge:
             tools += _KNOWLEDGE_TOOLS

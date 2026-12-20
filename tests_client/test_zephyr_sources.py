@@ -135,6 +135,16 @@ def test_workspace_root_is_listing_only_never_a_cross_root_scan(build: Path) -> 
     assert _call(browser, "glob", ".", pattern="**/*.c")["matches"] == []
 
 
+def test_workspace_bounded_bytes_follow_authorized_aliases_only(build: Path) -> None:
+    """Audit source hashing uses the same workspace boundary as the LLM tools."""
+    browser = SourceBrowser.for_workspace(_access(build))
+    assert browser.read_bytes("application/src/main.c") == b"app_function();\n"
+    with pytest.raises(SourceError):
+        browser.read_bytes("private/secret.c")
+    with pytest.raises(SourceError):
+        browser.read_bytes("application/../../private/secret.c")
+
+
 @pytest.mark.parametrize("when", ["before-session", "after-session"])
 def test_workspace_ancestor_symlink_is_rejected_even_when_inodes_match(
     tmp_path: Path, when: str

@@ -407,6 +407,185 @@ LLM test-data mode. Review the export before sharing: masking is best effort
 and does not remove all target data, source content or paths. Use `--raw` only
 when the recipient may see the unmasked data. PDF generation is separate.
 
+## Product assurance
+
+`audit product` keeps a separate local SQLite journal per release. It does not
+require `--llm-store`, Ghidra, an agent or a connected target. From the
+dashboard prompt:
+
+```text
+audit product create release.sqlite "Example device" 1.0
+audit product attach manifest camelot /path/to/project
+audit product attach document controller "update policy.pdf"
+audit product requirements
+audit product evidence
+audit product review update satisfied 2 reviewer "Approved procedure for this release"
+audit product assess
+audit product coverage
+audit product findings
+audit product report release.json
+audit product close
+audit product open release.sqlite
+```
+
+Use `audit product help` for all arguments. `attach manifest` reads only the
+declaration. With a loaded `project`, `attach project` references transferred
+artifact hashes and `attach sources` records declared local roots, not their
+contents. `attach target LABEL` refreshes status over RPC and records digests
+and unavailable sections, not the underlying observations. The label is not a
+verified hardware identity. Retain the original evidence separately.
+
+After `firmware import`, use `audit product attach firmware IMAGE_ID COMPONENT`
+for an ELF or BIN. `audit product attach analysis IMAGE_ID COMPONENT ghidra`
+references an existing validated provider result. Neither operation establishes
+that the device runs that image. `attach test COMPONENT FILE` records a
+qualification report by hash. No file watcher is involved: reattach changed
+inputs explicitly. Every attachment marks previous decisions stale. Use the
+candidate record numbers in `assess` for fresh reviews. The most recent record
+for a category and source supersedes earlier ones. `not_satisfied` creates a
+current finding; `not_applicable` also requires a justification and evidence.
+Reviewer names are operator declarations, not authenticated signatures.
+The report records `controls_catalogue_version`: opening an older product
+replays its evidence and decisions against the installed catalogue, which can
+change the displayed assessment. Preserve earlier exported session reports to
+retain their original catalogue and assessment.
+
+To bind a finding to an instruction already present in the selected provider
+result, attach it before recording a note:
+
+```text
+audit product attach instruction IMAGE_ID COMPONENT ghidra 0x8001000 0x8001002
+audit product attach instruction IMAGE_ID COMPONENT ghidra 0x8001000 0x8001002 device.svd
+```
+
+Function and instruction addresses must match the verified snapshot. The
+optional local SVD adds static register matches, mapping confidence and
+unmatched references, along with the SVD digest. It does **not** establish
+that the SVD matches the target, or that the instruction executed. The record
+retains the function, instruction and SVD information for later review and
+can be selected as evidence for a human finding on `analysis`. Reopen the
+product and inspect `audit product evidence` to retrieve record IDs.
+As with all product inputs, changes are not watched: reattach a changed
+analysis or SVD and review stale findings.
+
+For an imported ELF, use the same verified reverse snapshot to retain symbol
+and DWARF line-interval evidence, optionally together with MMIO references and
+an explicitly selected source from the loaded project's authorized roots:
+
+```text
+audit product attach correlate IMAGE_ID COMPONENT ghidra 0x8001000 0x8001002 --svd device.svd --source src/example.c
+```
+
+The source path is project-relative (or starts with an authorized source alias).
+DWARF filenames and directories are untrusted metadata, never file permissions.
+The source file's SHA-256 records its contents at attachment time; matching a
+name does not establish that it was used to build the ELF. DWARF and symbol
+results are bounded and may be absent, ambiguous or truncated; inspect their
+limitations. This is static evidence, not proof of execution or target identity.
+
+To retain an already approved `firmware_identity_check` result, export the active
+dossier with `audit --export report.json`, find the sequence number of its
+`llm_tool_result` event, then enter:
+
+```text
+audit product attach identity IMAGE_ID COMPONENT RESULT_EVENT
+```
+
+The attachment requires an unredacted, untruncated result and its matching call
+in the active dossier. It matches the complete imported ELF SHA-256, preserves
+the measurement, event, context, timestamp and verdict, and performs no new
+target read. A verdict applies only to the compared regions at that time and
+can cover multiple loaded ELFs; later reprogramming invalidates the observation.
+Neither it nor the DWARF correlation makes a security decision for the auditor.
+
+### Recording an observation
+
+An observation is distinct from a compliance decision. For example, after
+attaching document 2 in the example above, an auditor can record:
+
+```text
+audit product note update 2 reviewer probable medium high "Missing owner" "Release approval unclear" "Draft only" "Identify the approver"
+audit product observations
+audit product observation 4
+audit product summary
+```
+
+Use `hypothesis`, `probable` or `confirmed`, followed by severity (`low`,
+`medium`, `high`, `critical`) and confidence (`low`, `medium`, `high`).
+The last four arguments are summary, impact, limitations and recommendation.
+The evidence ID must be a current candidate for this requirement. The returned
+record ID opens the observation together with its original evidence. New
+attachments mark earlier observations stale without removing their history.
+Recording a hypothesis never changes compliance. JSON `findings` continues
+to list compliance gaps; `security_findings` lists all operator observations,
+including stale ones. Framework labels are pointers, not certification results.
+For new static analysis attachments, calls outside the reported function index
+include external functions and are not a count of missing firmware functions.
+
+For corroboration across evidence categories, use `1,2,3` instead of a single
+ID in `audit product note`. The first ID remains the primary current candidate
+for the requirement; the other distinct IDs must refer to current evidence,
+but may belong to other categories (for example an ELF identity measurement).
+Up to 32 references are retained. `audit product observation ID` includes all
+supporting records; reopening and JSON/PDF export preserve them. Describe the
+input/check/operation path and identity assumptions explicitly: a list of
+references alone does not prove reachability or build correspondence.
+
+Product reports and journals are private **unmasked** local files. Use new
+filenames for reports; install `silicore-toolkit[audit-pdf]` for `.pdf`.
+`audit product share on` adds only status counts to new agent sessions, in
+addition to normal session context. `share off`, changing the selection or
+recording a new action disables this for future sessions. Already disclosed
+context is not revoked. This is documentary review, not certification.
+
+### Reconstructing a product review
+
+With `--llm PROVIDER --llm-store SESSION_DB`, use separate session and
+product files. Start recording **before** starting the review:
+
+```text
+audit start "Release review"
+audit product open release.sqlite
+audit product share tools
+/new
+```
+
+In the new agent session, request a documentary review. Each product tool
+requires approval. `audit_requirements` returns controls and statuses;
+`audit_evidence` returns candidate IDs, timestamps, categories, artifact
+counts and limited descriptions (not files). `audit_propose` requires an
+eligible ID, a confidence level, rationale and proposed observation. Its
+result stays in the session journal, never in the list of human decisions.
+Optional `supporting_evidence_ids` are decimal strings referencing additional
+current evidence. `audit_observation` reads an auditor-supplied recorded finding
+ID with bounded historical evidence metadata and staleness, under the same
+approval policy. It excludes the reviewer identity and does not expose file
+contents. Use authorized investigation tools for the missing technical proof.
+For instruction evidence the shared metadata also includes function and
+instruction addresses, function and mnemonic names, register matches and
+unmatched references; review the requested disclosure before approving it.
+Review the draft and record any decision separately with `audit product
+note` or `audit product review`. Reopen sharing and start a new agent
+session after a product change. To finish:
+
+```text
+audit product share off
+audit stop
+audit --export session.json
+```
+
+In the exported events pair `manual_start` and `manual_result` by
+`operation_id`. Successful product actions carry `data.product_audit` with
+the revision and SHA-256 of the product snapshot. Opening a product or
+starting/resuming a dossier with a selected product includes its full
+history, **including earlier product records**, not earlier conversations.
+Subsequent changes include the latest record. Correlate tool calls and
+results by session and call ID; distinguish failed attempts from a returned
+`pending_human_review` draft. Inspect `collection_gaps` before drawing
+conclusions. Masking may change text; hashes identify the original snapshot.
+Keep source artifacts separately. Without an active dossier only the product
+journal retains product evidence and decisions, not a trace of every command.
+
 ## Troubleshooting
 
 | Symptom | Check |

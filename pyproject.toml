@@ -53,6 +53,7 @@ pyGdbServer = "pyGdbServer.cli:main"
 silicore-dashboard = "silicore_dashboard.cli:main"
 
 [project.optional-dependencies]
+audit-pdf = ["reportlab>=4,<6"]
 copilot = [
     "github-copilot-sdk==1.0.27",
 ]
@@ -95,6 +96,8 @@ silicore_dashboard = [
 ]
 
 [tool.setuptools.data-files]
+"share/silicore-toolkit/skills/auditor" = ["skills/auditor/SKILL.md"]
+"share/silicore-toolkit/skills/secure-review" = ["skills/secure-review/SKILL.md"]
 "share/silicore-toolkit/skills/arm-cortex-m" = ["skills/arm-cortex-m/SKILL.md"]
 "share/silicore-toolkit/skills/arm-cortex-m/references" = ["skills/arm-cortex-m/references/*.md"]
 "share/silicore-toolkit/skills/arm-cortex-m-memory-analysis" = [

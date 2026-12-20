@@ -1,0 +1,742 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""Local product commands; only an explicit target attachment refreshes RPC status."""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import asdict
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+
+from elftools.common.exceptions import ELFError
+from elftools.elf.elffile import ELFFile
+from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY
+from silicore_analysis.elf import correlate_elf_address
+from silicore_audit import (
+    AnalysisEvidence,
+    AnalysisLocation,
+    AuditAction,
+    AuditArtifact,
+    AuditProject,
+    CorroboratedFinding,
+    Evidence,
+    RegisterReference,
+    Review,
+    SecurityFinding,
+    store,
+)
+from silicore_audit.report import export
+from silicore_audit.model import CONTROLS, CONTROLS_VERSION, ElfAnalysisEvidence
+
+from .audit import AuditContext, AuditContextManager, ProjectContext
+from .firmware import FirmwareWorkspace, firmware_input_digest
+from .llm.contracts import JsonObject, JsonValue
+from .llm.firmware_evidence import load_firmware_analysis
+from .llm.sources import SourceBrowser
+from .project import RpcRequester
+from .reverse import load_reverse_snapshot, verify_reverse_snapshot
+
+HELP = """audit product create DB NAME VERSION | open DB | close
+audit product attach project | sources | target LABEL
+audit product attach manifest RTOS ROOT
+audit product attach firmware IMAGE_ID COMPONENT | analysis IMAGE_ID COMPONENT PROVIDER
+audit product attach instruction IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [SVD_FILE]
+audit product attach correlate IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [--svd FILE] [--source PROJECT_PATH]
+audit product attach identity IMAGE_ID COMPONENT RESULT_EVENT
+audit product attach document COMPONENT FILE | test COMPONENT FILE
+audit product scope | requirements | evidence | assess | coverage | findings
+audit product review REQUIREMENT satisfied|not_satisfied|not_applicable ID REVIEWER REASON
+audit product note REQUIREMENT ID[,SUPPORTING_ID...] REVIEWER CLASS SEVERITY CONFIDENCE SUMMARY IMPACT LIMITS ADVICE
+audit product observations | observation RECORD_ID | summary
+audit product share on|tools|off | report NEW.json|NEW.pdf"""
+
+
+def _revision(project: AuditProject) -> JsonObject:
+    raw = json.dumps(asdict(project), sort_keys=True, separators=(",", ":")).encode()
+    return {"revision": len(project.records), "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def _tools(project: AuditProject) -> Callable[[str, JsonObject], JsonObject]:
+    revision = _revision(project)
+
+    def query(name: str, args: JsonObject) -> JsonObject:
+        if name == "audit_requirements":
+            controls: list[JsonValue] = [
+                {"key": c.key, "description": c.description, "status": project.assess(c).status}
+                for c in CONTROLS
+            ]
+            return {
+                **revision,
+                "controls_catalogue_version": CONTROLS_VERSION,
+                "controls": controls,
+            }
+        if name == "audit_observation":
+            number = args["record_id"]
+            finding = next((item for item in project.findings() if item["id"] == number), None)
+            if type(number) is not int or finding is None:
+                raise ValueError("unknown observation record")
+            primary = finding["evidence_id"]
+            assert isinstance(primary, int)
+            supporting = finding.get("supporting_evidence_ids", ())
+            assert isinstance(supporting, tuple)
+            references: list[JsonValue] = []
+            for index in (primary, *supporting):
+                evidence = project.records[index - 1].action
+                assert isinstance(evidence, Evidence)
+                references.append(
+                    {
+                        "id": index,
+                        "kind": evidence.kind,
+                        "limitation": evidence.limitation[:320],
+                        "instruction_address": (
+                            evidence.location.instruction_address
+                            if isinstance(evidence, AnalysisEvidence)
+                            else None
+                        ),
+                    }
+                )
+            return {
+                **revision,
+                "observation": json.loads(
+                    json.dumps(
+                        {
+                            key: value[:1024] if isinstance(value, str) else value
+                            for key, value in finding.items()
+                            if key != "reviewer"
+                        }
+                    )
+                ),
+                "evidence": references,
+                "truncated": any(
+                    isinstance(value, str) and len(value) > 1024
+                    for key, value in finding.items()
+                    if key != "reviewer"
+                )
+                or any(
+                    len(project.records[index - 1].action.limitation) > 320
+                    for index in (primary, *supporting)
+                    if isinstance(project.records[index - 1].action, Evidence)
+                ),
+                "note": "Bounded historical metadata; stale observations require re-evaluation.",
+            }
+        control = next((c for c in CONTROLS if c.key == args["requirement"]), None)
+        if control is None:
+            raise ValueError("unknown requirement")
+        result = project.assess(control)
+        if name == "audit_evidence":
+            offset = args["offset"]
+            if type(offset) is not int:
+                raise ValueError("expected a page offset")
+            items: list[JsonValue] = []
+            for index in result.candidates[offset : offset + 5]:
+                record = project.records[index - 1]
+                evidence = record.action
+                assert isinstance(evidence, Evidence)
+                item: JsonObject = {
+                    "id": index,
+                    "at": record.at,
+                    "kind": evidence.kind,
+                    "artifacts": len(evidence.artifacts),
+                    "limitation": evidence.limitation[:320],
+                }
+                if isinstance(evidence, AnalysisEvidence):
+                    location = evidence.location
+                    item["location"] = {
+                        "function_address": location.function_address,
+                        "function_name": location.function_name,
+                        "instruction_address": location.instruction_address,
+                        "mnemonic": location.mnemonic,
+                        "registers": [
+                            {
+                                "peripheral": ref.peripheral,
+                                "register": ref.register,
+                                "address": ref.address,
+                                "operation": ref.operation,
+                                "confidence": ref.confidence,
+                            }
+                            for ref in location.registers
+                        ],
+                        "unmatched": list(location.unmatched),
+                    }
+                    if isinstance(evidence, ElfAnalysisEvidence):
+                        item["elf"] = json.loads(json.dumps(asdict(evidence.elf)))
+                items.append(item)
+            return {
+                **revision,
+                "requirement": control.key,
+                "status": result.status,
+                "items": items,
+                "has_more": offset + len(items) < len(result.candidates),
+            }
+        if name != "audit_propose":
+            raise ValueError("unknown product operation")
+        evidence_id = args["evidence_id"]
+        if type(evidence_id) is not int or evidence_id not in result.candidates:
+            raise ValueError("expected a current evidence ID for this requirement")
+        supporting = args.get("supporting_evidence_ids", [])
+        if not isinstance(supporting, list) or not all(
+            isinstance(index, str) and index.isascii() and index.isdecimal() for index in supporting
+        ):
+            raise ValueError("expected decimal supporting evidence IDs")
+        if supporting:
+            project.validate_supporting_evidence(
+                evidence_id, tuple(int(index) for index in supporting)
+            )
+        return {**revision, **args, "status": "pending_human_review"}
+
+    return query
+
+
+def _project(project: ProjectContext | None, kind: str) -> Evidence:
+    if project is None:
+        raise ValueError("load a project first")
+    description = project.description
+    name = description.name or project.rtos
+    components = description.components
+    artifacts: list[AuditArtifact] = []
+    if kind == "sources":
+        for component in components:
+            if component.sources is not None:
+                revision = component.revision or "revision unknown"
+                declaration = f"{component.sources} ({revision})"
+                artifacts.append(
+                    AuditArtifact(
+                        component.name,
+                        declaration,
+                        hashlib.sha256(declaration.encode()).hexdigest(),
+                    )
+                )
+        limitation = "Declared local source roots only; hashes cover declarations, not files"
+    else:
+        for item in project.artifacts:
+            owners = [c.name for c in components if item.path in c.executables]
+            for owner in owners or [name]:
+                artifacts.append(AuditArtifact(owner, item.path, item.sha256))
+        limitation = "Transferred build artifacts only; installed version not verified"
+    if not artifacts:
+        raise ValueError(f"no {kind} references available")
+    return Evidence(
+        kind, name, tuple(artifacts), f"{description.version or 'unknown version'}: {limitation}"
+    )
+
+
+def _target(snapshot: AuditContext, label: str) -> Evidence:
+    artifacts = []
+    missing = []
+    for key, part in (
+        ("cores", snapshot.cores),
+        ("svd", snapshot.svd),
+        ("execution", snapshot.execution),
+        ("rtos", snapshot.rtos),
+    ):
+        if part.data is None:
+            missing.append(key)
+            continue
+        raw = json.dumps(part.data, sort_keys=True, separators=(",", ":")).encode()
+        artifacts.append(AuditArtifact(label, part.source, hashlib.sha256(raw).hexdigest()))
+    if not artifacts:
+        raise ValueError("no target observations available")
+    return Evidence(
+        "target",
+        label,
+        tuple(artifacts),
+        f"Status digests at {snapshot.captured_at}; unavailable: "
+        f"{', '.join(missing) or 'none'}; label supplied by operator",
+    )
+
+
+def _instruction(
+    workspace: FirmwareWorkspace,
+    image_id: str,
+    component: str,
+    provider: str,
+    function_address: str,
+    instruction_address: str,
+    svd: str | None,
+) -> AnalysisEvidence:
+    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    if image is None:
+        raise ValueError("unknown firmware image")
+    function_start = int(function_address, 0)
+    instruction_start = int(instruction_address, 0)
+    snapshot = load_reverse_snapshot(image, provider, Path(svd) if svd is not None else None, None)
+    functions = [f for f in snapshot.analysis.functions if f.start == function_start]
+    if len(functions) != 1:
+        raise ValueError("expected exactly one function at the selected address")
+    function = functions[0]
+    instructions = [i for i in function.instructions if i.address == instruction_start]
+    if len(instructions) != 1 or not function.start <= instruction_start < function.end:
+        raise ValueError("expected exactly one instruction inside the selected function")
+    instruction = instructions[0]
+    registers: list[RegisterReference] = []
+    unmatched: list[str] = []
+    if snapshot.profile is not None:
+        for profile in snapshot.profile.functions:
+            if profile.function_start == function_start:
+                registers.extend(
+                    RegisterReference(
+                        access.peripheral_name,
+                        access.register_name,
+                        access.address,
+                        access.operation,
+                        access.confidence,
+                    )
+                    for access in profile.accesses
+                    if access.instruction_address == instruction_start
+                )
+        unmatched.extend(
+            f"{ref.address:#x}: {ref.reason}"
+            for ref in snapshot.profile.unmatched_references
+            if ref.function_start == function_start and ref.instruction_address == instruction_start
+        )
+    if len(registers) + len(unmatched) > 32:
+        raise ValueError("too many references for one instruction; inspect the reverse view")
+    location = AnalysisLocation(
+        function_start,
+        function.name,
+        instruction_start,
+        instruction.mnemonic,
+        instruction.operands,
+        tuple(registers),
+        tuple(unmatched),
+    )
+    artifacts = [
+        AuditArtifact(component, image_id, snapshot.analysis.sha256),
+        AuditArtifact(component, f"{provider} result", snapshot.result_sha256),
+    ]
+    if snapshot.svd_sha256 is not None:
+        artifacts.append(AuditArtifact(component, "local SVD", snapshot.svd_sha256))
+    verify_reverse_snapshot(snapshot)
+    return AnalysisEvidence(
+        "analysis",
+        f"{component}/{provider}/{image_id}/{function_start:x}/{instruction_start:x}",
+        tuple(artifacts),
+        "Static provider evidence only; execution and target/SVD correspondence not verified",
+        location,
+    )
+
+
+def _correlate(
+    args: list[str], workspace: FirmwareWorkspace, project: ProjectContext | None
+) -> ElfAnalysisEvidence:
+    if len(args) < 5:
+        raise ValueError(HELP)
+    image_id, component, provider, function, instruction, *options = args
+    flags: dict[str, str] = {}
+    while options:
+        if len(options) < 2 or options[0] not in ("--svd", "--source") or options[0] in flags:
+            raise ValueError(HELP)
+        flags[options[0]] = options[1]
+        options = options[2:]
+    original = _instruction(
+        workspace, image_id, component, provider, function, instruction, flags.get("--svd")
+    )
+    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    if image is None:
+        raise ValueError("unknown firmware image")
+    artifacts = image.manifest["artifacts"]
+    if len(artifacts) != 1 or artifacts[0]["format"] != "elf":
+        raise ValueError("ELF correlation requires an imported ELF image")
+    artifact = artifacts[0]
+    if artifact["size"] > 64 * 1024 * 1024:
+        raise ValueError("ELF exceeds the 64 MiB correlation limit")
+    fd = os.open(image.directory / artifact["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("ELF artifact must be a regular file")
+        data = stream.read(64 * 1024 * 1024 + 1)
+    if (
+        len(data) != artifact["size"]
+        or hashlib.sha256(data).hexdigest() != original.artifacts[0].sha256
+    ):
+        raise ValueError("ELF changed while correlating; retry")
+    try:
+        correlation = correlate_elf_address(
+            ELFFile(io.BytesIO(data)), original.location.instruction_address
+        )
+    except (ELFError, KeyError, TypeError, IndexError) as error:
+        raise ValueError(f"cannot correlate ELF debug information: {error}") from error
+    references = list(original.artifacts)
+    if "--source" in flags:
+        if project is None:
+            raise ValueError("load a project before selecting a source")
+        source = flags["--source"]
+        if not any(
+            Path(location.file).name == Path(source).name for location in correlation.locations
+        ):
+            raise ValueError("selected source name does not match an instruction DWARF location")
+        browser = (
+            SourceBrowser.for_workspace(project.source_workspace)
+            if project.source_workspace is not None
+            else SourceBrowser(Path(project.local_root))
+        )
+        contents = browser.read_bytes(source)
+        references.append(AuditArtifact(component, source, hashlib.sha256(contents).hexdigest()))
+    if firmware_input_digest(image) != original.artifacts[0].sha256:
+        raise ValueError("ELF changed while correlating; retry")
+    return ElfAnalysisEvidence(
+        original.kind,
+        original.source,
+        tuple(references),
+        original.limitation
+        + "; DWARF paths and operator-selected source names do not prove build identity",
+        original.location,
+        correlation,
+    )
+
+
+def _local(
+    args: list[str], workspace: FirmwareWorkspace, project: ProjectContext | None
+) -> Evidence:
+    match args:
+        case ["correlate", *params]:
+            return _correlate(params, workspace, project)
+        case ["instruction", image_id, component, provider, function, instruction]:
+            return _instruction(
+                workspace, image_id, component, provider, function, instruction, None
+            )
+        case ["instruction", image_id, component, provider, function, instruction, svd]:
+            return _instruction(
+                workspace, image_id, component, provider, function, instruction, svd
+            )
+        case ["manifest", rtos, directory]:
+            if rtos not in DEFAULT_PROJECT_REGISTRY.names:
+                raise ValueError("unknown RTOS project type")
+            root = Path(directory).expanduser().resolve(strict=True)
+            manifest = DEFAULT_PROJECT_REGISTRY.manifest(rtos).project_file
+            path = root / manifest
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("expected a regular local project declaration")
+            data = path.read_bytes()
+            description = DEFAULT_PROJECT_REGISTRY.describe(rtos, data)
+            digest = hashlib.sha256(data).hexdigest()
+            return Evidence(
+                "sources",
+                description.name or rtos,
+                tuple(
+                    AuditArtifact(c.name, f"{manifest}: {c.revision or 'unknown revision'}", digest)
+                    for c in description.components
+                ),
+                "Offline declaration only; no source contents, build or target verified",
+            )
+        case ["document" | "test" as kind, component, filename]:
+            path = Path(filename).expanduser()
+            if not path.is_file() or path.is_symlink():
+                raise ValueError("expected a regular local file")
+            with path.open("rb") as file:
+                digest = hashlib.file_digest(file, "sha256").hexdigest()
+            return Evidence(
+                kind,
+                f"{component}/{path.name}",
+                (AuditArtifact(component, path.name, digest),),
+                "Operator-selected file; contents not evaluated",
+            )
+        case ["firmware", image_id, component] | ["analysis", image_id, component, _]:
+            image = next((i for i in workspace.list_images() if i.image_id == image_id), None)
+            if image is None:
+                raise ValueError("unknown firmware image")
+            if args[0] == "analysis":
+                analysis, digest = load_firmware_analysis(image, args[3])
+                return Evidence.analysis(component, analysis, digest)
+            return Evidence(
+                "firmware",
+                component,
+                (AuditArtifact(component, image_id, firmware_input_digest(image)),),
+                "Local image identity only; no association with live target implied",
+            )
+        case _:
+            raise ValueError(HELP)
+
+
+def _identity(
+    image_id: str,
+    component: str,
+    sequence: int,
+    workspace: FirmwareWorkspace,
+    dossier: tuple[JsonObject, list[JsonObject]] | None,
+) -> Evidence:
+    if dossier is None:
+        raise ValueError("start an audit dossier before attaching an identity result")
+    metadata, events = dossier
+    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    if image is None:
+        raise ValueError("unknown firmware image")
+    if len(image.manifest["artifacts"]) != 1 or image.manifest["artifacts"][0]["format"] != "elf":
+        raise ValueError("identity correlation requires an imported ELF")
+    digest = firmware_input_digest(image)
+    matches = [event for event in events if event.get("sequence") == sequence]
+    if len(matches) != 1 or matches[0].get("kind") != "llm_tool_result":
+        raise ValueError("expected an identity tool result event in the active dossier")
+    event = matches[0]
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        raise ValueError("invalid result event")
+    result = payload.get("data")
+    if not isinstance(result, dict):
+        raise ValueError("invalid result event")
+    call_id = result.get("call_id")
+    session = payload.get("session_id")
+    context = payload.get("context_id")
+    if not all(isinstance(value, str) and value for value in (call_id, session, context)):
+        raise ValueError("identity result lacks session provenance")
+    calls: list[tuple[int, JsonObject, JsonObject]] = []
+    for prior in events:
+        prior_payload = prior.get("payload")
+        prior_sequence = prior.get("sequence")
+        if (
+            prior.get("kind") != "llm_tool_call"
+            or not isinstance(prior_payload, dict)
+            or type(prior_sequence) is not int
+            or prior_payload.get("session_id") != session
+        ):
+            continue
+        prior_data = prior_payload.get("data")
+        if isinstance(prior_data, dict) and prior_data.get("call_id") == call_id:
+            calls.append((prior_sequence, prior_payload, prior_data))
+    content = result.get("content")
+    if (
+        len(calls) != 1
+        or calls[0][0] >= sequence
+        or calls[0][1].get("context_id") != context
+        or calls[0][2].get("name") != "firmware_identity_check"
+        or result.get("is_error") is not False
+        or not isinstance(content, str)
+    ):
+        raise ValueError("identity result is failed, ambiguous or does not match its call")
+    if "[REDACTED:" in content:
+        raise ValueError("identity result is redacted")
+    try:
+        envelope = json.loads(content)
+    except json.JSONDecodeError as error:
+        raise ValueError("identity result is unavailable or redacted") from error
+    if not isinstance(envelope, dict) or envelope.get("truncated") is not False:
+        raise ValueError("identity result is unavailable or truncated")
+    measurement = envelope.get("result")
+    if not isinstance(measurement, dict):
+        raise ValueError("identity measurement is unavailable")
+    executables = measurement.get("executables")
+    compared = measurement.get("compared_bytes")
+    total = measurement.get("total_loadable_bytes")
+    reasons = measurement.get("verdict_reasons")
+    if (
+        measurement.get("verdict") not in ("confirmed", "partial", "divergent", "unverifiable")
+        or not isinstance(executables, list)
+        or not isinstance(reasons, list)
+        or not all(isinstance(reason, str) for reason in reasons)
+        or type(measurement.get("executables_truncated")) is not bool
+        or not isinstance(measurement.get("target_read"), dict)
+        or type(compared) is not int
+        or type(total) is not int
+    ):
+        raise ValueError("identity measurement does not uniquely match the ELF or is incomplete")
+    matching = [
+        entry for entry in executables if isinstance(entry, dict) and entry.get("sha256") == digest
+    ]
+    if (
+        len(matching) != 1
+        or not isinstance(matching[0].get("regions"), list)
+        or type(matching[0].get("regions_truncated")) is not bool
+    ):
+        raise ValueError("identity measurement does not uniquely match the ELF or is incomplete")
+    if not 0 <= compared <= total:
+        raise ValueError("identity measurement contains inconsistent coverage")
+    retained = json.dumps(
+        {
+            "dossier": metadata.get("id"),
+            "event": sequence,
+            "at": event.get("created_at"),
+            "session": session,
+            "context": context,
+            "call": call_id,
+            "measurement": measurement,
+        },
+        sort_keys=True,
+        ensure_ascii=True,
+    )
+    return Evidence(
+        "firmware",
+        f"{component}/identity/{session}/{call_id}",
+        (
+            AuditArtifact(component, image_id, digest),
+            AuditArtifact(
+                component,
+                f"dossier event {sequence}",
+                hashlib.sha256(content.encode()).hexdigest(),
+            ),
+        ),
+        f"Verdict {measurement['verdict']}; {compared}/{total} loadable bytes compared. "
+        "Measurement covers only compared regions at the recorded time; verdict applies to all loaded ELFs. "
+        + retained,
+    )
+
+
+class ProductSession:
+    """Hold the currently selected product separately from the conversation journal."""
+
+    def __init__(self) -> None:
+        """Start without a selected product."""
+        self._active: tuple[Path, AuditProject] | None = None
+        self._lock = asyncio.Lock()
+
+    @property
+    def path(self) -> Path | None:
+        """Return the selected journal for export destination protection."""
+        return self._active[0] if self._active else None
+
+    def checkpoint(self, *, full: bool = False) -> JsonObject:
+        """Capture the selected revision without depending on future file access."""
+        if self._active is None:
+            return {}
+        project = self._active[1]
+        data: JsonObject = {
+            **_revision(project),
+            "product": project.name,
+            "version": project.version,
+        }
+        if full:
+            data["report"] = json.loads(json.dumps(project.report()))
+        elif project.records:
+            data["record"] = json.loads(json.dumps(asdict(project.records[-1])))
+        return data
+
+    async def execute(
+        self,
+        args: list[str],
+        audit: AuditContextManager,
+        workspace: FirmwareWorkspace,
+        client: RpcRequester,
+        dossier: tuple[JsonObject, list[JsonObject]] | None = None,
+    ) -> str:
+        """Serialize operator commands and prevent cross-product writes."""
+        async with self._lock:
+            return await self._execute(args, audit, workspace, client, dossier)
+
+    async def _execute(
+        self,
+        args: list[str],
+        audit: AuditContextManager,
+        workspace: FirmwareWorkspace,
+        client: RpcRequester,
+        dossier: tuple[JsonObject, list[JsonObject]] | None,
+    ) -> str:
+        match args:
+            case [] | ["help"]:
+                return HELP
+            case ["close"]:
+                self._active = None
+                audit.product_coverage = None
+                audit.product_tools = None
+                return "Product closed"
+            case ["create", filename, _, _] | ["open", filename]:
+                path = Path(filename).expanduser().resolve()
+                if args[0] == "create":
+                    project = AuditProject(args[2], args[3])
+                    await asyncio.to_thread(store.create, path, project)
+                else:
+                    project = await asyncio.to_thread(store.load, path)
+                self._active = path, project
+                audit.product_coverage = None
+                audit.product_tools = None
+                return f"{project.name} {project.version}: revision {len(project.records)}"
+        if self._active is None:
+            raise ValueError("use audit product create or open first")
+        path, project = self._active
+        action: AuditAction
+        match args:
+            case ["attach", "target", label]:
+                action = _target(await audit.refresh(client), label)
+            case ["attach", "project" | "sources" as kind]:
+                action = _project(audit.project, kind)
+            case ["attach", "identity", image_id, component, sequence]:
+                action = await asyncio.to_thread(
+                    _identity, image_id, component, int(sequence), workspace, dossier
+                )
+            case ["attach", *params]:
+                action = await asyncio.to_thread(_local, params, workspace, audit.project)
+            case ["review", key, status, index, reviewer, reason]:
+                action = Review(key, status, int(index), reviewer, reason)
+            case [
+                "note",
+                key,
+                index,
+                reviewer,
+                level,
+                severity,
+                confidence,
+                summary,
+                impact,
+                limits,
+                advice,
+            ]:
+                indexes = tuple(int(value) for value in index.split(","))
+                note = SecurityFinding(
+                    key,
+                    indexes[0],
+                    reviewer,
+                    level,
+                    severity,
+                    confidence,
+                    summary,
+                    impact,
+                    limits,
+                    advice,
+                )
+                action = (
+                    CorroboratedFinding(**asdict(note), supporting_evidence_ids=indexes[1:])
+                    if len(indexes) > 1
+                    else note
+                )
+            case ["observations"]:
+                return json.dumps(project.findings(), indent=2)
+            case ["observation", record_id]:
+                number = int(record_id)
+                finding = next((f for f in project.findings() if f["id"] == number), None)
+                if finding is None:
+                    raise ValueError("unknown observation record")
+                evidence_id = finding["evidence_id"]
+                assert isinstance(evidence_id, int)
+                detail = {
+                    "observation": finding,
+                    "evidence": asdict(project.records[evidence_id - 1]),
+                }
+                supporting = finding.get("supporting_evidence_ids")
+                if isinstance(supporting, tuple):
+                    detail["supporting_evidence"] = {
+                        index: asdict(project.records[index - 1]) for index in supporting
+                    }
+                return json.dumps(detail, indent=2)
+            case ["summary"]:
+                return json.dumps(project.report()["executive_summary"], indent=2)
+            case ["share", "on" | "tools" | "off" as state]:
+                audit.product_coverage = project.coverage() if state != "off" else None
+                audit.product_tools = _tools(project) if state == "tools" else None
+                return f"Product sharing for new agent sessions: {state}"
+            case ["report", filename]:
+                await asyncio.to_thread(export, Path(filename).expanduser(), project)
+                return f"Unmasked product report: {filename} (revision {len(project.records)})"
+            case ["scope"]:
+                return f"{project.name} {project.version}: revision {len(project.records)}"
+            case ["evidence"]:
+                return json.dumps(
+                    {
+                        i: asdict(r)
+                        for i, r in enumerate(project.records, 1)
+                        if isinstance(r.action, Evidence)
+                    },
+                    indent=2,
+                )
+            case ["requirements" | "coverage" | "assess" | "findings" as section]:
+                key = "assessments" if section == "assess" else section
+                return json.dumps(project.report()[key], indent=2)
+            case _:
+                raise ValueError(HELP)
+        updated = await asyncio.to_thread(store.record, path, project, action)
+        self._active = path, updated
+        audit.product_coverage = None
+        audit.product_tools = None
+        return f"Recorded #{len(updated.records)}; coverage sharing off"
