@@ -153,6 +153,35 @@ def _raw_image(workspace: FirmwareWorkspace, tmp_path: Path) -> FirmwareImage:
     return workspace.import_image(source, 0x08001000)
 
 
+def test_product_attaches_only_verified_analysis(tmp_path: Path) -> None:
+    """Retain both provider and image identities and reject a mismatched snapshot."""
+    root = tmp_path / "images"
+    image = _raw_image(FirmwareWorkspace(root), tmp_path)
+    digest = firmware_input_digest(image)
+    result = save_analysis_result(image, "ghidra", _analysis_result(image, digest))
+    app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=root)
+    app._append_output = Mock()
+    report = tmp_path / "product.json"
+
+    async def run() -> None:
+        await app._execute_audit_command(f'audit product create "{tmp_path}/db" product v1')
+        await app._execute_audit_command(f"audit product attach firmware {image.image_id} app")
+        command = f"audit product attach analysis {image.image_id} app ghidra"
+        await app._execute_audit_command(command)
+        await app._execute_audit_command(f'audit product report "{report}"')
+        records = json.loads(report.read_text())["history"]
+        artifacts = records[1]["action"]["artifacts"]
+        assert [a["sha256"] for a in artifacts] == [
+            digest,
+            hashlib.sha256(result.read_bytes()).hexdigest(),
+        ]
+        result.write_text(json.dumps(_analysis_result(image, "00" * 32)))
+        with pytest.raises(AnalysisError, match="digest"):
+            await app._execute_audit_command(command)
+
+    asyncio.run(run())
+
+
 def _minimal_elf() -> bytes:
     entry = 0x08001001
     header = (

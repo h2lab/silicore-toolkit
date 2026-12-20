@@ -343,6 +343,7 @@ class AuditContextManager:
         self._clock = clock
         self._project: ProjectContext | None = None
         self._latest: AuditContext | None = None
+        self.product_coverage: dict[str, int] | None = None
 
     @property
     def project(self) -> ProjectContext | None:

@@ -53,6 +53,7 @@ pyGdbServer = "pyGdbServer.cli:main"
 silicore-dashboard = "silicore_dashboard.cli:main"
 
 [project.optional-dependencies]
+audit-pdf = ["reportlab>=4,<6"]
 copilot = [
     "github-copilot-sdk==1.0.27",
 ]

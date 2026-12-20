@@ -13,6 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_audit import Review, store
 from silicore_dashboard.audit import (
     MAX_SVD_PERIPHERALS,
     AuditContext,
@@ -97,6 +98,116 @@ def _loaded(root: Path) -> LoadedProject:
 
 def _refresh(manager: AuditContextManager, responses: dict[str, Any]) -> AuditContext:
     return asyncio.run(manager.refresh(FakeRpc(responses)))
+
+
+def test_offline_product_review_replay_and_supersession(tmp_path: Path) -> None:
+    """Require a current reference and invalidate decisions across revisions."""
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+    db = tmp_path / "release.sqlite"
+    report = tmp_path / "release.json"
+    policy = tmp_path / "policy.txt"
+    policy.write_text("draft")
+
+    async def run() -> None:
+        await app.execute_command(f'audit product create "{db}" "Sample product" v1')
+        with pytest.raises(ValueError, match="overwrite"):
+            app._check_audit_path(db)
+        await app.execute_command(f'audit product attach document controller "{policy}"')
+        initial = store.load(db)
+        with pytest.raises(ValueError, match="current evidence"):
+            initial.append(Review("build", "satisfied", 1, "reviewer", "incorrect type"))
+        await app.execute_command("audit product review update not_satisfied 1 user draft")
+        assert store.load(db).coverage()["not_satisfied"] == 1
+        with pytest.raises(ValueError, match="product changed"):
+            store.record(db, initial, Review("update", "satisfied", 1, "user", "concurrent"))
+        await app.execute_command("audit product share on")
+        assert app._audit.product_coverage == store.load(db).coverage()
+        policy.write_text("approved")
+        await app.execute_command(f'audit product attach document controller "{policy}"')
+        assert app._audit.product_coverage is None
+        await app.execute_command("audit product close")
+        await app.execute_command(f'audit product open "{db}"')
+        await app.execute_command(f'audit product report "{report}"')
+        with pytest.raises(FileExistsError):
+            await app._execute_audit_command(f'audit product report "{report}"')
+        with pytest.raises(ValueError, match="current evidence"):
+            await app._execute_audit_command("audit product review update satisfied 1 user old")
+
+    asyncio.run(run())
+    data = json.loads(report.read_text())
+    assert data["coverage"]["stale"] == 1 and data["findings"] == []
+    assert data["history"][1]["action"]["rationale"] == "draft"
+    assert next(a for a in data["assessments"] if a["requirement"] == "update")[
+        "candidates"
+    ] == [3]
+
+
+def test_product_observations_preserve_evidence_and_decisions(tmp_path: Path) -> None:
+    """Keep findings independent of verdicts and bound to their historical inputs."""
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+    db = tmp_path / "observations.sqlite"
+    policy = tmp_path / "procedure.txt"
+    policy.write_text("version one")
+    note = 'audit product note update 1 reviewer probable medium high "No owner" delay draft fix'
+
+    async def run() -> None:
+        execute = app._execute_audit_command
+        await execute(f'audit product create "{db}" device v1')
+        await execute(f'audit product attach document controller "{policy}"')
+        await execute("audit product review update not_satisfied 1 reviewer incomplete")
+        with pytest.raises(ValueError, match="confidence"):
+            await execute(note.replace("high", "invalid"))
+        await execute(note)
+        await execute("audit product close")
+        await execute(f'audit product open "{db}"')
+        before = store.load(db)
+        assert before.coverage()["not_satisfied"] == 1
+        assert before.findings()[0]["id"] == 3
+        await execute("audit product summary")
+        summary = json.loads(app._append_output.call_args.args[0])
+        assert summary["confirmed_by_reviewer"] == 0 and summary["current_observations"] == 1
+        policy.write_text("version two")
+        await execute(f'audit product attach document controller "{policy}"')
+        with pytest.raises(ValueError, match="current evidence"):
+            await execute(note)
+        await execute("audit product observation 3")
+        detail = json.loads(app._append_output.call_args.args[0])
+        assert detail["observation"]["stale"] is True
+        assert detail["evidence"]["action"]["artifacts"][0]["sha256"] == (
+            before.records[0].action.artifacts[0].sha256
+        )
+        await execute("audit product summary")
+        assert json.loads(app._append_output.call_args.args[0])["current_observations"] == 0
+
+    asyncio.run(run())
+
+
+def test_product_project_and_target_attachments(tmp_path: Path) -> None:
+    """Collect only declared project metadata and status RPCs, not source content."""
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+    (tmp_path / "output/src/kernel").mkdir(parents=True)
+    (tmp_path / "project.toml").write_bytes(PROJECT)
+    app._audit.set_project(_loaded(tmp_path))
+    rpc = FakeRpc(_responses())
+    app.client = rpc
+    db = tmp_path / "audit.sqlite"
+
+    async def run() -> None:
+        await app._execute_audit_command(f'audit product create "{db}" example v1')
+        await app._execute_audit_command(f'audit product attach manifest camelot "{tmp_path}"')
+        await app._execute_audit_command("audit product attach project")
+        await app._execute_audit_command("audit product attach sources")
+        assert not rpc.requests
+        await app._execute_audit_command("audit product attach target development")
+
+    asyncio.run(run())
+    assert {method for method, _, _ in rpc.requests} == set(_responses())
+    project = store.load(db)
+    assert project.coverage()["review_required"] == 4
+    assert str(tmp_path) not in json.dumps(project.report())
 
 
 def test_refresh_gathers_every_part_with_its_provenance(tmp_path: Path) -> None:

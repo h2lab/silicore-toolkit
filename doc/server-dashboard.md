@@ -407,6 +407,76 @@ LLM test-data mode. Review the export before sharing: masking is best effort
 and does not remove all target data, source content or paths. Use `--raw` only
 when the recipient may see the unmasked data. PDF generation is separate.
 
+## Product assurance
+
+`audit product` keeps a separate local SQLite journal per release. It does not
+require `--llm-store`, Ghidra, an agent or a connected target. From the
+dashboard prompt:
+
+```text
+audit product create release.sqlite "Example device" 1.0
+audit product attach manifest camelot /path/to/project
+audit product attach document controller "update policy.pdf"
+audit product requirements
+audit product evidence
+audit product review update satisfied 2 reviewer "Approved procedure for this release"
+audit product assess
+audit product coverage
+audit product findings
+audit product report release.json
+audit product close
+audit product open release.sqlite
+```
+
+Use `audit product help` for all arguments. `attach manifest` reads only the
+declaration. With a loaded `project`, `attach project` references transferred
+artifact hashes and `attach sources` records declared local roots, not their
+contents. `attach target LABEL` refreshes status over RPC and records digests
+and unavailable sections, not the underlying observations. The label is not a
+verified hardware identity. Retain the original evidence separately.
+
+After `firmware import`, use `audit product attach firmware IMAGE_ID COMPONENT`
+for an ELF or BIN. `audit product attach analysis IMAGE_ID COMPONENT ghidra`
+references an existing validated provider result. Neither operation establishes
+that the device runs that image. `attach test COMPONENT FILE` records a
+qualification report by hash. No file watcher is involved: reattach changed
+inputs explicitly. Every attachment marks previous decisions stale. Use the
+candidate record numbers in `assess` for fresh reviews. The most recent record
+for a category and source supersedes earlier ones. `not_satisfied` creates a
+current finding; `not_applicable` also requires a justification and evidence.
+Reviewer names are operator declarations, not authenticated signatures.
+
+### Recording an observation
+
+An observation is distinct from a compliance decision. For example, after
+attaching document 2 in the example above, an auditor can record:
+
+```text
+audit product note update 2 reviewer probable medium high "Missing owner" "Release approval unclear" "Draft only" "Identify the approver"
+audit product observations
+audit product observation 4
+audit product summary
+```
+
+Use `hypothesis`, `probable` or `confirmed`, followed by severity (`low`,
+`medium`, `high`, `critical`) and confidence (`low`, `medium`, `high`).
+The last four arguments are summary, impact, limitations and recommendation.
+The evidence ID must be a current candidate for this requirement. The returned
+record ID opens the observation together with its original evidence. New
+attachments mark earlier observations stale without removing their history.
+Recording a hypothesis never changes compliance. JSON `findings` continues
+to list compliance gaps; `security_findings` lists all operator observations,
+including stale ones. Framework labels are pointers, not certification results.
+For new static analysis attachments, calls outside the reported function index
+include external functions and are not a count of missing firmware functions.
+
+Product reports and journals are private **unmasked** local files. Use new
+filenames for reports; install `silicore-toolkit[audit-pdf]` for `.pdf`.
+`audit product share on` adds only status counts to new agent sessions, in
+addition to normal session context. `share off`, changing the selection or
+recording a new action disables this for future sessions. Already disclosed
+context is not revoked. This is documentary review, not certification.
+
 ## Troubleshooting
 
 | Symptom | Check |

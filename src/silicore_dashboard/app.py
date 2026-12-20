@@ -46,6 +46,7 @@ from silicore_analysis import (
 )
 
 from .audit import AuditContextManager
+from .product_audit import ProductSession
 from .audit_report import make_report, write_report
 from .analysis import (
     AnalysisError,
@@ -106,7 +107,7 @@ from .workspace import download_workspace_file, validate_workspace_filename
 _COMMAND_HISTORY_LIMIT = 40
 _CREDITS_REFRESH_SECONDS = 60.0
 _AUDIT_SUBCOMMANDS = {"start", "status", "resume", "stop", "--export"}
-_AUDIT_LOCAL = {"status", "--export"}
+_AUDIT_LOCAL = {"status", "--export", "product"}
 _AGENT_COMMANDS = {
     "/status",
     "/new",
@@ -486,6 +487,7 @@ class SilicoreDashboardApp(App[None]):
         self._transcript = AgentTranscript()
         self._firmware_agent_calls: dict[str, str] = {}
         self._audit = AuditContextManager()
+        self._product = ProductSession()
         self._agent_settings = agent
         self._audit_journal: ContextStore | None = None
         self._audit_transition = False
@@ -1852,6 +1854,12 @@ class SilicoreDashboardApp(App[None]):
         if name != "audit":
             return False
         arguments = shlex.split(command)[1:]
+        if arguments[:1] == ["product"]:
+            result = await self._product.execute(
+                arguments[1:], self._audit, self._firmware_workspace, self.client
+            )
+            self._append_output(result)
+            return True
         if arguments and arguments[0] in _AUDIT_SUBCOMMANDS:
             await self._execute_audit_dossier(arguments[0], arguments[1:])
             return True
@@ -1869,17 +1877,17 @@ class SilicoreDashboardApp(App[None]):
         return True
 
     def _check_audit_path(self, path: Path) -> None:
-        if self._agent_settings is None or self._agent_settings.store_path is None:
-            return
-        store = self._agent_settings.store_path.resolve()
-        for protected in (
-            store,
-            *(store.with_name(store.name + s) for s in ("-wal", "-shm", "-journal")),
-        ):
-            if path.resolve() == protected or (
-                path.exists() and protected.exists() and path.samefile(protected)
-            ):
-                raise ValueError("export destination would overwrite the audit database")
+        journal = self._agent_settings.store_path if self._agent_settings else None
+        for database in (journal, self._product.path):
+            if database is None:
+                continue
+            store = database.resolve()
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                protected = store.with_name(store.name + suffix)
+                if path.resolve() == protected or (
+                    path.exists() and protected.exists() and path.samefile(protected)
+                ):
+                    raise ValueError("export destination would overwrite the audit database")
 
     async def _audit_checkpoint(self) -> None:
         if self._audit_journal is not None and self._audit_journal.active_audit is not None:
@@ -2157,6 +2165,7 @@ def _help_text(
         ),
         Text("  audit [FILE]  Show the audit context; optionally save it as JSON to a local FILE."),
         Text("    audit start TITLE | status | resume ID | stop  Manage a dossier (--llm-store)."),
+        Text("    audit product help  Manage local product evidence and human reviews."),
         Text("    audit --export FILE [--id ID] [--raw]  Export a validated JSON dossier."),
         Text(
             "    Refreshes project, software identity and digests, RTOS, execution state, cores,"

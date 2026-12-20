@@ -539,6 +539,14 @@ class AgentController:
         redactor = None if self._settings.test_data else self._settings.redactor
         with metrics.span("session.masking", session=session_id) as span:
             audit_document: JsonObject | None = None if audit is None else audit.to_agent_json()
+            if (
+                audit_document is not None
+                and self._audit is not None
+                and self._audit.product_coverage is not None
+            ):
+                audit_document["product_coverage"] = {
+                    key: count for key, count in self._audit.product_coverage.items()
+                }
             if skill_summary is not None:
                 if audit_document is None:
                     audit_document = {}
