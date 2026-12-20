@@ -3,12 +3,13 @@
 
 """Literal console rendering of agent events, independent of the dashboard toolkit."""
 
-import json
 from textwrap import shorten
 
 from rich.text import Text
 
 from ..audit import AuditContext, AuditObservation
+from ..display import format_structure, parse_structured_text
+from ..display import printable as printable
 from .contracts import ContextFact, JsonObject, JsonValue, TargetContext, ToolDefinition
 from .controller import ContextUsage, ModelListing, OpenedSession, TokenUsage
 from .orchestrator import (
@@ -31,14 +32,6 @@ MAX_TOOL_DESCRIPTION_CHARS = 120
 _TEXT_STYLE = "green"
 _ERROR_STYLE = "bold red"
 _INFO_STYLE = "bold cyan"
-
-
-def printable(text: str) -> str:
-    """Replace control and format characters, so model output cannot drive the terminal."""
-    return "".join(
-        character if character == "\t" or character.isprintable() else "\ufffd"
-        for character in text
-    )
 
 
 def _lines(text: str, style: str, indent: str = "") -> list[Text]:
@@ -397,18 +390,17 @@ class AgentTranscript:
             *_lines(f"Rationale: {plan.rationale}", "dim", "  "),
         ]
         for index, step in enumerate(plan.steps, start=1):
-            arguments = json.dumps(step.call.arguments, ensure_ascii=True, sort_keys=True)
             effects = ", ".join(effect.value for effect in step.effects)
-            lines.append(
-                Text(printable(f"  {index}. {step.call.name} {arguments} [{effects}]"), "yellow")
-            )
+            lines.append(Text(printable(f"  {index}. {step.call.name} [{effects}]"), "yellow"))
+            lines.extend(_lines(format_structure(step.call.arguments), "", "     "))
             lines.extend(_lines(step.purpose, "dim", "     "))
         return lines
 
     def _results(self, event: AgentToolResults) -> list[Text]:
         lines: list[Text] = []
         for result in event.results:
-            content = result.content
+            value = parse_structured_text(result.content)
+            content = format_structure(value) if not isinstance(value, str) else value
             hidden = len(content) - self._max_result_chars
             if hidden > 0:
                 content = f"{content[: self._max_result_chars]}… ({hidden} more characters)"

@@ -4,7 +4,7 @@
 """Simulated audit workflows driven end to end through the dashboard agent CLI.
 
 Each scenario runs the real dashboard, controller, orchestrator, policy, gateway,
-approval modal and store against a loopback pyGdbServer double and a scripted
+inline approval panel and store against a loopback pyGdbServer double and a scripted
 model. No GDB module, network model or target is involved.
 """
 

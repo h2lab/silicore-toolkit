@@ -391,14 +391,6 @@ warns that snapshot values and inferred arguments may be disclosed. Direct and
 reconstructed observations, multiple call contexts and overlapping SVD
 registers can describe the same instruction; counts are not execution counts.
 
-The dashboard's capture selector and **Send dump to agent** button are separate
-from this firmware workspace: they handle small, temporary `capture-thumb`
-snapshots, disassembled locally and disclosed only after explicit selection.
-They do not list persistent firmware images or send Ghidra analysis to the
-agent. Use `firmware list` or the agent's `firmware_list` for persistent images;
-`firmware suggest` remains a manual command for selected function evidence
-correlated with an SVD.
-
 Use `firmware correlate IMAGE_ID RESULT_FILE SVD_FILE` to correlate a saved
 provider result with a local CMSIS-SVD file. `RESULT_FILE` is relative to the
 image's `analysis/` directory (for example, `ghidra-v1.json`); the SVD path may
@@ -440,7 +432,7 @@ can also append a model interpretation for an exact function entry or SVD
 peripheral to the dashboard journal. It requires the saved analysis digest
 from `firmware_hardware_evidence` and, for SVD-dependent interpretations, its
 SVD digest. The dashboard checks identities and displays the interpretations
-and their history in **Functions** and **Devices**. These are unapproved
+and their history in **Symbols** and **Devices**. These are unapproved
 hypotheses, not changes to Ghidra or auditor-approved names. Free-text agent
 replies are not attributed retroactively; a model that does not call the tool
 does not populate the views. See [the dashboard workflow](server-dashboard.md#inspect-evidence-and-approve-names)

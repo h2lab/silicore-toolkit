@@ -313,10 +313,11 @@ The policy classifies the whole plan:
   source-disclosure flag);
 - **approval required**: memory and register reads, core selection, and
   commands whose effects cannot be proven (`gdb_command`, `ocd_command`,
-  `toolkit_command`, `mi_command`) open an approval dialog;
+  `toolkit_command`, `mi_command`) open an approval panel in the dashboard's
+  central output;
 - **denied**: never dispatched, and cannot be overridden.
 
-The dialog shows the plan, each call's policy reasons, the target context and
+The panel shows the plan, each call's policy reasons, the target context and
 the exact RPC invocations. Before accepting, check that:
 
 - the addresses and lengths match the request and stay within expected regions;
@@ -370,14 +371,10 @@ each call was rejected and can propose a read-only alternative.
 For binary analysis, install `silicore-toolkit[disassembly]` and ask the agent
 to read a small, specific target address range as Arm M-class Thumb code. The
 approved read is disassembled locally before its result is sent to the model.
-For a manual capture, enter `capture-thumb 0x08000ffc 16` in the command prompt;
-select the capture in the dashboard and choose **Send dump to agent** to
-disclose its local disassembly. Captures are snapshots and may become stale.
-Only explicitly selected code is disassembled, and captures are not sent
-automatically. GDB commands, including source mapping, remain
-subject to explicit approval. When matching instructions to source, load the
-matching project and debug symbols first; verify the target bytes against the
-build, since local source revisions and the loaded ELF are not automatically
+The read is a snapshot and may become stale. GDB commands, including source
+mapping, remain subject to explicit approval. When matching instructions to
+source, load the matching project and debug symbols first; verify the target
+bytes against the build, since local source revisions and the loaded ELF are not automatically
 proven to match the running firmware.
 
 ### Switch models during the audit

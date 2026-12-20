@@ -69,13 +69,19 @@ Report files are written by GDB on the server, and the destination directory
 must already exist. Explicit-range sampling requires the same consent flags
 as direct GDB; neither the client nor the server relaxes these rules.
 
-The left panel shows the active physical CPU core and its TCP endpoint above
-the logs. Its core selector lists the discovered CPUs and selects through
+The right target-information panel shows the active physical CPU core and its
+TCP endpoint. Its core selector lists the discovered CPUs and selects through
 `target.select_core`; it is disabled when inventory is unavailable. The display
-refreshes periodically and after a `dap core` command. A failed selection restores
-the confirmed active core and reports the error in the command-output panel.
-`dap core list`, `dap core`, and `dap core <id>` are also accepted directly at
-the command prompt for both pyOCD and OpenOCD.
+refreshes periodically and after a `dap core` command. A failed selection
+restores the confirmed active core and reports the error in the command-output
+panel. `dap core list`, `dap core`, and `dap core <id>` are also accepted
+directly at the command prompt for both pyOCD and OpenOCD.
+
+The left panel contains the GDB and OCD logs, plus LLM credits and usage. Its
+header arrow points left while open; click it to collapse the panel, when it
+points right. Wide layouts leave a narrow arrow rail and give the central panel
+more room while keeping the target panel fixed. Compact layouts reduce the logs
+panel to a short row.
 
 Enter `help` in the dashboard prompt for the client commands, the available
 pyGdbToolkit commands and subcommands, and links to the GDB and configured OCD
@@ -88,15 +94,19 @@ panel. This history is local to the client session.
 
 ## Firmware reverse engineering in the dashboard
 
+Structured tool calls and results, firmware metadata, evidence and journal entries
+are shown as indented keys and values. Long tool results remain bounded and
+indicate when their display is truncated. Ordinary non-JSON output remains text.
+
 The firmware workspace is local to the dashboard. Acquisition requires a
 connected, stopped target, but importing an existing image, viewing saved
-analysis and correlating it with a local SVD do not. Open **Reverse review**
-at the bottom of the dashboard to select the central **Firmware** tab, even
-when the server is disconnected. The central panel retains the **Output** tab
-alongside the reverse views; the target and log panels remain available. On a
-narrow terminal the panels stack vertically. Focus the tab bar and use the
-left and right arrow keys to reach tabs outside the visible width. The
-dashboard reports a connection failure when offline, but local operations
+analysis and correlating it with a local SVD do not. Select the central
+**Firmware** tab to open reverse review; activating it refreshes the image
+list, even when the server is disconnected. The central panel retains the
+**Output** tab alongside the reverse views; the target and log panels remain
+available. On a narrow terminal the panels stack vertically. Focus the tab bar
+and use the left and right arrow keys to reach tabs outside the visible width.
+The dashboard reports a connection failure when offline, but local operations
 remain available. Submitting a command or agent request selects **Output** so
 its response remains visible. `--firmware-workspace DIR` selects the local
 workspace.
@@ -171,16 +181,16 @@ not establish that a connected target runs that image.
 
 ### Inspect evidence and approve names
 
-Click **Reverse review**, expand **Image and sources** in the central
-**Firmware** tab if necessary, select the image and enter its provider identifier
-(`ghidra` for the standard provider). Enter a local SVD path or tick **Use
-connected target SVD**, then click **Load**. Do not select both SVD sources.
+Select the central **Firmware** tab, expand **Image and sources** if necessary,
+select the image and enter its provider identifier (`ghidra` for the standard
+provider). Enter a local SVD path or tick **Use connected target SVD**, then
+click **Load**. Do not select both SVD sources.
 The target SVD is retrieved from the server, not from its filesystem path.
 The settings collapse after a successful load; reopen them to change inputs.
-Opening the review refreshes the image list, as do successful agent dump and
-analysis operations. A new image is selected when no image is selected; an
-existing review is not replaced. If the selected image has no saved analysis
-yet, **Load** displays its manifest and says that analysis is still needed.
+Successful agent dump and analysis operations also refresh the list. Select an
+image after the initial load; a selected image remains selected on refresh.
+If it has no saved analysis yet, **Load** displays its manifest and says that
+analysis is still needed.
 **Refresh** also lists images created outside this dashboard. The SVD and
 skills path are optional; leave them empty to inspect the image manifest
 and provider-exported functions without hardware correlation. To use the
@@ -194,9 +204,11 @@ completed for the same image and analysis.
 The tabs show:
 
 - **Firmware**: manifest, artifacts, regions, unreadable blocks and hashes.
-- **Functions**: filter by name or hexadecimal entry address, select a function,
-  and inspect its instructions, calls, recovered CFG blocks and recorded LLM
-  interpretations. **Show evidence** switches to that function's evidence.
+- **Symbols**: filter by name or hexadecimal entry address, select a function,
+  inspect its instructions, calls, recovered CFG blocks and recorded LLM
+  interpretations, and save an auditor-selected local name and note. **Show
+  evidence** switches to that function's evidence. The original Ghidra name
+  remains visible, and the local name can also be used in the filter.
 - **Devices** and **Registers**: SVD-correlated peripheral and register activity
   per function; **Devices** also shows recorded LLM interpretations of peripherals.
 - **Evidence**: instruction addresses, operations, candidate fields, mapping
@@ -209,15 +221,11 @@ The tabs show:
 - **Agent**: paginated journal entries from conversations with successful
   observations of this image. A conversation may also discuss other images;
   arbitrary conversation text is not automatically attributed to individual functions.
-- **Symbols**: save an auditor-selected local name and a note for the function
-  selected in **Functions**. The original Ghidra name remains visible, and the
-  local name can also be used in the function filter.
-
 For example, ask the agent to analyze the dumped image, correlate it with the
 loaded target SVD, and explain functions that configure `GPIOA`. After approval
 of evidence disclosure, the agent can use `firmware_record_conclusion` to record
 each interpretation against an exact function entry or peripheral. Load the same
-image and SVD in **Firmware**: **Functions** and **Devices** refresh as
+image and SVD in **Firmware**: **Symbols** and **Devices** refresh as
 conclusions arrive. Each entry is explicitly an unapproved LLM interpretation,
 with its evidence, confidence, date, provider, session and context. The newest
 entry and prior, potentially contradictory entries are retained. A different or

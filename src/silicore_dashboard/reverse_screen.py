@@ -6,7 +6,6 @@
 import asyncio
 from collections.abc import Callable
 from dataclasses import asdict
-import json
 from pathlib import Path
 import re
 import sqlite3
@@ -29,11 +28,20 @@ from textual.widgets import (
 from silicore_analysis import FunctionHardwareAssessment
 
 from .analysis import AnalysisError
+from .display import format_structure, parse_structured_text
 from .firmware import FirmwareImage, FirmwareWorkspace
+from .llm.approval_panel import ApprovalPanel
 from .llm.context import RpcRequester, fetch_target_context
 from .llm.contracts import JsonObject
 from .llm.firmware_evidence import validate_svd_snapshot
-from .llm.store import ContextStore, FirmwareConclusion, HistoryEntry, ReverseSymbol, StoreError
+from .llm.store import (
+    ContextStore,
+    EntryKind,
+    FirmwareConclusion,
+    HistoryEntry,
+    ReverseSymbol,
+    StoreError,
+)
 from .reverse import (
     ReverseSnapshot,
     TargetSvd,
@@ -63,6 +71,7 @@ class ReversePanel(Vertical):
     ReversePanel .reverse-count { height: 1; }
     ReversePanel #reverse-status { height: auto; min-height: 1; max-height: 3; }
     ReversePanel #reverse-settings { height: auto; }
+    ReversePanel #reverse-symbol-editor { height: auto; }
     """
 
     def __init__(
@@ -94,6 +103,8 @@ class ReversePanel(Vertical):
         """Create central output and review tabs with explicit annotation actions."""
         with TabbedContent(id="central-tabs"):
             with TabPane("Output", id="central-output"):
+                yield ApprovalPanel()
+                yield Static("", id="agent-activity", markup=False)
                 yield RichLog(id="command-output", wrap=True, markup=False, highlight=False)
             with TabPane("Firmware", id="reverse-tab-image"):
                 with Collapsible(title="Image and sources", id="reverse-settings", collapsed=False):
@@ -115,12 +126,22 @@ class ReversePanel(Vertical):
                 yield RichLog(
                     id="reverse-image-view", wrap=True, markup=False, min_width=1, auto_scroll=False
                 )
-            with TabPane("Functions", id="reverse-tab-functions"):
+            with TabPane("Symbols", id="reverse-tab-symbols"):
                 yield Input(
                     placeholder="Filter function name or address", id="reverse-function-filter"
                 )
                 yield Select[int]([], prompt="Select a function", id="reverse-function")
                 yield Static("", id="reverse-function-count", classes="reverse-count")
+                with Collapsible(
+                    title="Edit local symbol", id="reverse-symbol-editor", collapsed=True
+                ):
+                    yield Static("", id="reverse-symbol-current")
+                    with Horizontal(classes="reverse-row"):
+                        yield Input(placeholder="Local name", id="reverse-symbol-name")
+                        yield Input(
+                            placeholder="Note / source (optional)", id="reverse-symbol-note"
+                        )
+                    yield Button("Save local name", id="reverse-symbol-save")
                 yield Button("Show evidence", id="reverse-function-evidence")
                 yield RichLog(
                     id="reverse-functions-view",
@@ -197,12 +218,6 @@ class ReversePanel(Vertical):
                 yield RichLog(
                     id="reverse-agent-view", wrap=True, markup=False, min_width=1, auto_scroll=False
                 )
-            with TabPane("Symbols", id="reverse-tab-symbols"):
-                yield Static("Select a function in Functions.", id="reverse-symbol-current")
-                yield Input(placeholder="Local name", id="reverse-symbol-name")
-                yield Input(placeholder="Note / source (optional)", id="reverse-symbol-note")
-                yield Button("Save local name", id="reverse-symbol-save")
-                yield Static("Names are local to the journal; Ghidra is not modified.")
         yield Static("Select an image in Firmware.", id="reverse-status", markup=False)
 
     async def on_mount(self) -> None:
@@ -262,6 +277,21 @@ class ReversePanel(Vertical):
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle explicit local review actions."""
+        if event.button.id not in {
+            "reverse-refresh",
+            "reverse-load",
+            "reverse-approve",
+            "reverse-remove",
+            "reverse-export",
+            "reverse-function-evidence",
+            "reverse-evidence-previous",
+            "reverse-evidence-next",
+            "reverse-agent-refresh",
+            "reverse-agent-previous",
+            "reverse-agent-next",
+            "reverse-symbol-save",
+        }:
+            return
         event.stop()
         try:
             if event.button.id == "reverse-refresh":
@@ -336,7 +366,7 @@ class ReversePanel(Vertical):
         try:
             await asyncio.to_thread((image.directory / "analysis" / f"{provider}-v1.json").stat)
         except FileNotFoundError:
-            self._write("#reverse-image-view", json.dumps(image.manifest, indent=2))
+            self._write("#reverse-image-view", format_structure(image.manifest))
             self._refresh_journal()
             self._status(f"Loaded {image.image_id}; no analysis yet. Run firmware analyze first.")
             return
@@ -398,7 +428,7 @@ class ReversePanel(Vertical):
 
     def _render_review(self, snapshot: ReverseSnapshot, annotations: JsonObject) -> None:
         self._clear_views()
-        self._write("#reverse-image-view", json.dumps(snapshot.image.manifest, indent=2))
+        self._write("#reverse-image-view", format_structure(snapshot.image.manifest))
         self._update_functions()
         self._evidence = []
         self._evidence_page = 0
@@ -416,18 +446,17 @@ class ReversePanel(Vertical):
                         f"{access.peripheral_name}.{access.register_name} @ 0x{access.address:x} "
                         f"{access.operation} function=0x{function_profile.function_start:x}",
                     )
-                    text = json.dumps(
+                    text = format_structure(
                         {
                             "function": function_profile.function_name,
                             "function_address": f"0x{function_profile.function_start:x}",
                             **asdict(access),
-                        },
-                        indent=2,
+                        }
                     )
                     search = f"{text} 0x{access.address:x} 0x{access.instruction_address:x}"
                     self._evidence.append((search.casefold(), text))
             for item in profile.unmatched_references:
-                text = f"Unmatched: {json.dumps(asdict(item))}"
+                text = f"Unmatched:\n{format_structure(asdict(item), indent='  ')}"
                 search = f"{text} 0x{item.address:x} 0x{item.function_start:x}".casefold()
                 self._evidence.append((search, text))
         self._render_peripherals()
@@ -450,11 +479,11 @@ class ReversePanel(Vertical):
         for assessment in snapshot.assessments:
             self._write(
                 "#reverse-proposals-view",
-                json.dumps(asdict(assessment), indent=2),
+                format_structure(asdict(assessment)),
             )
         if not self._proposals:
             self._write("#reverse-proposals-view", "No proposals; no matching enabled rules.")
-        self._write("#reverse-approved-view", json.dumps(annotations, indent=2))
+        self._write("#reverse-approved-view", format_structure(annotations))
 
     def _refresh_conclusions(self) -> None:
         snapshot = self._snapshot
@@ -623,11 +652,14 @@ class ReversePanel(Vertical):
             )
             self._journal_entries = entries
             for entry in entries[:_JOURNAL_PAGE_SIZE]:
+                payload: dict[str, object] = dict(entry.payload)
+                content = payload.get("content")
+                if entry.kind == EntryKind.TOOL_RESULT and isinstance(content, str):
+                    payload["content"] = parse_structured_text(content)
                 view.write(
                     Text(
                         f"#{entry.sequence} {entry.created_at} {entry.kind.value} "
-                        f"context={entry.context_id}\n"
-                        + json.dumps(entry.payload, indent=2, ensure_ascii=False)
+                        f"context={entry.context_id}\n" + format_structure(payload)
                     )
                 )
         self.query_one("#reverse-agent-previous", Button).disabled = len(self._journal_cursors) == 1
@@ -702,9 +734,7 @@ class ReversePanel(Vertical):
             else None
         )
         if function is None:
-            self.query_one("#reverse-symbol-current", Static).update(
-                "Select a function in Functions."
-            )
+            self.query_one("#reverse-symbol-current", Static).update("Select a function above.")
             if sync_editor:
                 self.query_one("#reverse-symbol-name", Input).value = ""
                 self.query_one("#reverse-symbol-note", Input).value = ""

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock
 from typing import Any
 
 import pytest
-from textual.widgets import Input, Select, Static, Tree
+from textual.widgets import Button, Input, RichLog, Select, Static, Tree
 from websockets.asyncio.server import ServerConnection, serve
 
 from silicore_dashboard.app import SilicoreDashboardApp, _help_text
@@ -39,6 +39,24 @@ _TOOLKIT_HELP: list[dict[str, Any]] = [
         "notes": ["Candidates are not physical capacities."],
     },
 ]
+
+
+def test_command_output_formats_complete_json_but_preserves_other_output() -> None:
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        async with app.run_test(size=(120, 40)) as pilot:
+            log = app.query_one("#command-output", RichLog)
+            log.clear()
+            app._append_rendered_output(
+                ['{"data":{"values":[1,2],"empty":{}}}', '{"invalid":', "\x1b[31mred\x1b[0m"]
+            )
+            await pilot.pause()
+            text = "\n".join(line.text for line in log.lines)
+            assert "data:\n  values:\n    - 1\n    - 2\n  empty:\n    (empty object)" in text
+            assert '{"invalid":' in text
+            assert "red" in text
+
+    asyncio.run(exercise())
 
 
 async def _respond(websocket: ServerConnection, request: dict[str, Any]) -> None:
@@ -562,7 +580,7 @@ def test_help_command_is_handled_locally() -> None:
 
 @pytest.mark.parametrize("size", [(150, 48), (80, 40)])
 def test_core_panel_selection_and_cli_refresh(size) -> None:
-    """The left panel follows confirmed RPC and console core selections."""
+    """The target panel follows confirmed RPC and console core selections."""
 
     async def exercise():
         active = 0
@@ -603,7 +621,7 @@ def test_core_panel_selection_and_cli_refresh(size) -> None:
             async with app.run_test(size=size) as pilot:
                 await pilot.pause(0.5)
                 selector = app.query_one("#core-select", Select)
-                assert selector.parent.id == "logs-column"
+                assert selector.parent.id == "target-column"
                 assert selector.value == 0
                 assert selections == []
                 assert "Active core: 0" in str(app.query_one("#core-current", Static).render())
@@ -618,6 +636,57 @@ def test_core_panel_selection_and_cli_refresh(size) -> None:
                 assert selector.value == 0
                 assert selections == [1]
                 assert "Active core: 0" in str(app.query_one("#core-current", Static).render())
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("size", [(150, 48), (80, 24)])
+def test_logs_column_can_be_collapsed_and_expanded(size) -> None:
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            logs_column = app.query_one("#logs-column")
+            toggle = app.query_one("#logs-toggle", Button)
+            output_column = app.query_one("#output-column")
+            target_column = app.query_one("#target-column")
+            target_region = target_column.region
+            expanded_output_width = output_column.region.width
+            expanded_size = (
+                logs_column.region.height
+                if app.default_screen.has_class("compact")
+                else logs_column.region.width
+            )
+            assert app.query_one("#logs-content").display
+            assert toggle.label.plain == "←"
+
+            await pilot.click("#logs-toggle")
+            await pilot.pause()
+            assert app.default_screen.has_class("logs-collapsed")
+            assert toggle.label.plain == "→"
+            assert not app.query_one("#logs-content").display
+            collapsed_size = (
+                logs_column.region.height
+                if app.default_screen.has_class("compact")
+                else logs_column.region.width
+            )
+            assert collapsed_size < expanded_size
+            if not app.default_screen.has_class("compact"):
+                assert output_column.region.width > expanded_output_width
+                assert target_column.region.x == target_region.x
+                assert target_column.region.width == target_region.width
+
+            await pilot.click("#logs-toggle")
+            await pilot.pause()
+            assert not app.default_screen.has_class("logs-collapsed")
+            assert toggle.label.plain == "←"
+            assert app.query_one("#logs-content").display
+            restored_size = (
+                logs_column.region.height
+                if app.default_screen.has_class("compact")
+                else logs_column.region.width
+            )
+            assert restored_size == expanded_size
 
     asyncio.run(exercise())
 
