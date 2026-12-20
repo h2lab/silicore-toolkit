@@ -432,7 +432,7 @@ can also append a model interpretation for an exact function entry or SVD
 peripheral to the dashboard journal. It requires the saved analysis digest
 from `firmware_hardware_evidence` and, for SVD-dependent interpretations, its
 SVD digest. The dashboard checks identities and displays the interpretations
-and their history in **Functions** and **Devices**. These are unapproved
+and their history in **Symbols** and **Devices**. These are unapproved
 hypotheses, not changes to Ghidra or auditor-approved names. Free-text agent
 replies are not attributed retroactively; a model that does not call the tool
 does not populate the views. See [the dashboard workflow](server-dashboard.md#inspect-evidence-and-approve-names)

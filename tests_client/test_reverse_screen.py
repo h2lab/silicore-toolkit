@@ -297,6 +297,10 @@ def test_reverse_journal_and_local_names_reopen(
                 assert "Possible GPIO setup" in text
                 tabs.active = "reverse-tab-symbols"
                 await pilot.pause()
+                symbol_editor = app.query_one("#reverse-symbol-editor", Collapsible)
+                assert symbol_editor.collapsed
+                symbol_editor.collapsed = False
+                await pilot.pause()
                 app.query_one("#reverse-symbol-name", Input).value = "gpio_setup"
                 app.query_one("#reverse-symbol-note", Input).value = "Auditor reviewed agent output"
                 await pilot.click("#reverse-symbol-save")
@@ -317,7 +321,7 @@ def test_reverse_journal_and_local_names_reopen(
                 reopened.query_one("#reverse-provider", Input).value = "fixture"
                 await pilot.click("#reverse-load")
                 await pilot.pause()
-                reopened.query_one("#central-tabs", TabbedContent).active = "reverse-tab-functions"
+                reopened.query_one("#central-tabs", TabbedContent).active = "reverse-tab-symbols"
                 await pilot.pause()
                 reopened.query_one("#reverse-function-filter", Input).value = "gpio_setup"
                 await pilot.pause()
@@ -362,7 +366,7 @@ def test_agent_conclusions_refresh_without_overwriting_auditor_work(
                 await pilot.click("#reverse-load")
                 await pilot.pause()
                 tabs = app.query_one("#central-tabs", TabbedContent)
-                tabs.active = "reverse-tab-functions"
+                tabs.active = "reverse-tab-symbols"
                 app.query_one("#reverse-symbol-name", Input).value = "unfinished auditor name"
                 base = FirmwareConclusionDraft(
                     image.image_id,
@@ -418,7 +422,7 @@ def test_agent_conclusions_refresh_without_overwriting_auditor_work(
                     )
                 )
                 await pilot.pause()
-                assert tabs.active == "reverse-tab-functions"
+                assert tabs.active == "reverse-tab-symbols"
                 assert (
                     app.query_one("#reverse-symbol-name", Input).value == "unfinished auditor name"
                 )
@@ -471,7 +475,7 @@ def test_dashboard_reverse_tabs_filter_and_approve_offline(
             await pilot.click("#reverse-load")
             await pilot.pause()
             assert "Loaded" in str(screen.query_one("#reverse-status", Static).render())
-            tabs.active = "reverse-tab-functions"
+            tabs.active = "reverse-tab-symbols"
             await pilot.pause()
             lines = screen.query_one("#reverse-functions-view", RichLog).lines
             text = "\n".join(line.text for line in lines)
@@ -625,10 +629,14 @@ def test_compact_dashboard_firmware_tab_refreshes_and_replaces_action_row(
             tabs.query_one("ContentTabs").focus()
             await pilot.press("right")
             await pilot.pause()
-            assert tabs.active == "reverse-tab-functions"
+            assert tabs.active == "reverse-tab-symbols"
+            symbol_tab = app.query_one("#reverse-tab-symbols")
+            assert not app.query("#reverse-tab-functions")
+            assert symbol_tab.query_one("#reverse-function-filter", Input)
+            assert symbol_tab.query_one("#reverse-symbol-save", Button)
             details = app.query_one("#reverse-functions-view", RichLog)
             viewport = app.query_one("#panels").scrollable_content_region
-            pane = app.query_one("#reverse-tab-functions").scrollable_content_region
+            pane = symbol_tab.scrollable_content_region
             assert details.region.intersection(viewport).intersection(pane).height >= 3
             assert "mov r0, 1" in "\n".join(line.text for line in details.lines)
             assert await pilot.click("#reverse-function-evidence")

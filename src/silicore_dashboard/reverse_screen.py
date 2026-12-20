@@ -63,6 +63,7 @@ class ReversePanel(Vertical):
     ReversePanel .reverse-count { height: 1; }
     ReversePanel #reverse-status { height: auto; min-height: 1; max-height: 3; }
     ReversePanel #reverse-settings { height: auto; }
+    ReversePanel #reverse-symbol-editor { height: auto; }
     """
 
     def __init__(
@@ -115,12 +116,22 @@ class ReversePanel(Vertical):
                 yield RichLog(
                     id="reverse-image-view", wrap=True, markup=False, min_width=1, auto_scroll=False
                 )
-            with TabPane("Functions", id="reverse-tab-functions"):
+            with TabPane("Symbols", id="reverse-tab-symbols"):
                 yield Input(
                     placeholder="Filter function name or address", id="reverse-function-filter"
                 )
                 yield Select[int]([], prompt="Select a function", id="reverse-function")
                 yield Static("", id="reverse-function-count", classes="reverse-count")
+                with Collapsible(
+                    title="Edit local symbol", id="reverse-symbol-editor", collapsed=True
+                ):
+                    yield Static("", id="reverse-symbol-current")
+                    with Horizontal(classes="reverse-row"):
+                        yield Input(placeholder="Local name", id="reverse-symbol-name")
+                        yield Input(
+                            placeholder="Note / source (optional)", id="reverse-symbol-note"
+                        )
+                    yield Button("Save local name", id="reverse-symbol-save")
                 yield Button("Show evidence", id="reverse-function-evidence")
                 yield RichLog(
                     id="reverse-functions-view",
@@ -197,12 +208,6 @@ class ReversePanel(Vertical):
                 yield RichLog(
                     id="reverse-agent-view", wrap=True, markup=False, min_width=1, auto_scroll=False
                 )
-            with TabPane("Symbols", id="reverse-tab-symbols"):
-                yield Static("Select a function in Functions.", id="reverse-symbol-current")
-                yield Input(placeholder="Local name", id="reverse-symbol-name")
-                yield Input(placeholder="Note / source (optional)", id="reverse-symbol-note")
-                yield Button("Save local name", id="reverse-symbol-save")
-                yield Static("Names are local to the journal; Ghidra is not modified.")
         yield Static("Select an image in Firmware.", id="reverse-status", markup=False)
 
     async def on_mount(self) -> None:
@@ -702,9 +707,7 @@ class ReversePanel(Vertical):
             else None
         )
         if function is None:
-            self.query_one("#reverse-symbol-current", Static).update(
-                "Select a function in Functions."
-            )
+            self.query_one("#reverse-symbol-current", Static).update("Select a function above.")
             if sync_editor:
                 self.query_one("#reverse-symbol-name", Input).value = ""
                 self.query_one("#reverse-symbol-note", Input).value = ""

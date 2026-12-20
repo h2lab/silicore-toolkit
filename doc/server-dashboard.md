@@ -200,9 +200,11 @@ completed for the same image and analysis.
 The tabs show:
 
 - **Firmware**: manifest, artifacts, regions, unreadable blocks and hashes.
-- **Functions**: filter by name or hexadecimal entry address, select a function,
-  and inspect its instructions, calls, recovered CFG blocks and recorded LLM
-  interpretations. **Show evidence** switches to that function's evidence.
+- **Symbols**: filter by name or hexadecimal entry address, select a function,
+  inspect its instructions, calls, recovered CFG blocks and recorded LLM
+  interpretations, and save an auditor-selected local name and note. **Show
+  evidence** switches to that function's evidence. The original Ghidra name
+  remains visible, and the local name can also be used in the filter.
 - **Devices** and **Registers**: SVD-correlated peripheral and register activity
   per function; **Devices** also shows recorded LLM interpretations of peripherals.
 - **Evidence**: instruction addresses, operations, candidate fields, mapping
@@ -215,15 +217,11 @@ The tabs show:
 - **Agent**: paginated journal entries from conversations with successful
   observations of this image. A conversation may also discuss other images;
   arbitrary conversation text is not automatically attributed to individual functions.
-- **Symbols**: save an auditor-selected local name and a note for the function
-  selected in **Functions**. The original Ghidra name remains visible, and the
-  local name can also be used in the function filter.
-
 For example, ask the agent to analyze the dumped image, correlate it with the
 loaded target SVD, and explain functions that configure `GPIOA`. After approval
 of evidence disclosure, the agent can use `firmware_record_conclusion` to record
 each interpretation against an exact function entry or peripheral. Load the same
-image and SVD in **Firmware**: **Functions** and **Devices** refresh as
+image and SVD in **Firmware**: **Symbols** and **Devices** refresh as
 conclusions arrive. Each entry is explicitly an unapproved LLM interpretation,
 with its evidence, confidence, date, provider, session and context. The newest
 entry and prior, potentially contradictory entries are retained. A different or
