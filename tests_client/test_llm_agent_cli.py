@@ -1573,7 +1573,7 @@ def test_usage_panel_shows_reported_tokens_after_each_request() -> None:
             async with app.run_test(size=(110, 45)) as pilot:
                 await pilot.pause()
                 assert "none open" in _tokens(app)
-                ids = [child.id for child in app.query_one("#logs-column").children]
+                ids = [child.id for child in app.query_one("#logs-content").children]
                 assert ids.index("llm-usage") > ids.index("llm-credits")
                 await until(pilot, lambda: app._connected)
                 await type_agent(pilot, app, "Summarize")
@@ -1594,7 +1594,7 @@ def test_credits_panel_sits_below_the_ocd_log_and_refreshes_after_each_request()
             app = AgentApp(server.url, AgentSettings(provider))
             async with app.run_test(size=(110, 45)) as pilot:
                 await until(pilot, lambda: "remaining 40.0%" in _credits(app))
-                column = app.query_one("#logs-column")
+                column = app.query_one("#logs-content")
                 ids = [child.id for child in column.children]
                 assert ids.index("llm-credits") > ids.index("ocd-log")
                 ocd = app.query_one("#ocd-log").region

@@ -18,6 +18,7 @@ from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.events import Key, Resize
 from textual.widgets import (
+    Button,
     Footer,
     Header,
     Input,
@@ -331,6 +332,19 @@ class SilicoreDashboardApp(App[None]):
         border: round $success;
         padding: 0 1;
     }
+    #logs-header {
+        height: 3;
+    }
+    #logs-title {
+        width: 1fr;
+    }
+    #logs-toggle {
+        width: 3;
+        min-width: 3;
+    }
+    #logs-content {
+        height: 1fr;
+    }
     .panel-title {
         height: 1;
         text-style: bold;
@@ -374,6 +388,22 @@ class SilicoreDashboardApp(App[None]):
         height: 1fr;
         border: tall $surface;
     }
+    Screen.logs-collapsed #logs-column {
+        width: 5;
+        min-width: 5;
+        padding: 0;
+    }
+    Screen.logs-collapsed #logs-title,
+    Screen.logs-collapsed #logs-content {
+        display: none;
+    }
+    Screen.logs-collapsed #logs-toggle {
+        width: 100%;
+        min-width: 0;
+    }
+    Screen.logs-collapsed #output-column {
+        width: 1fr;
+    }
     #prompts {
         dock: bottom;
         height: auto;
@@ -400,6 +430,10 @@ class SilicoreDashboardApp(App[None]):
     }
     Screen.compact #logs-column, Screen.compact #target-column {
         min-height: 10;
+    }
+    Screen.compact.logs-collapsed #logs-column {
+        height: 3;
+        min-height: 3;
     }
     Screen.compact #output-column {
         min-height: 16;
@@ -521,33 +555,34 @@ class SilicoreDashboardApp(App[None]):
         yield Header(show_clock=True)
         with Horizontal(id="panels"):
             with Vertical(id="logs-column"):
-                yield Static("CPU CORES", classes="panel-title")
-                yield Static("Active core: --", id="core-current", markup=False)
-                yield Select[int]([], prompt="Cores unavailable", id="core-select", disabled=True)
-                yield Static("GDB LOG", classes="panel-title")
-                yield RichLog(id="gdb-log", wrap=True, markup=False, highlight=False)
-                yield Static("OCD LOG", classes="panel-title")
-                yield RichLog(id="ocd-log", wrap=True, markup=False, highlight=False)
-                yield Static("LLM CREDITS", classes="panel-title")
-                yield Static(
-                    (
-                        "Reading provider credits…"
-                        if self._agent is not None
-                        else "Agent disabled: start with --llm <provider>"
-                    ),
-                    id="llm-credits",
-                    markup=False,
-                )
-                yield Static("LLM USAGE", classes="panel-title")
-                yield Static(
-                    (
-                        str(describe_tokens(None))
-                        if self._agent is not None
-                        else "Agent disabled: start with --llm <provider>"
-                    ),
-                    id="llm-usage",
-                    markup=False,
-                )
+                with Horizontal(id="logs-header"):
+                    yield Static("LOGS AND LLM", id="logs-title", classes="panel-title")
+                    yield Button("←", id="logs-toggle")
+                with Vertical(id="logs-content"):
+                    yield Static("GDB LOG", classes="panel-title")
+                    yield RichLog(id="gdb-log", wrap=True, markup=False, highlight=False)
+                    yield Static("OCD LOG", classes="panel-title")
+                    yield RichLog(id="ocd-log", wrap=True, markup=False, highlight=False)
+                    yield Static("LLM CREDITS", classes="panel-title")
+                    yield Static(
+                        (
+                            "Reading provider credits…"
+                            if self._agent is not None
+                            else "Agent disabled: start with --llm <provider>"
+                        ),
+                        id="llm-credits",
+                        markup=False,
+                    )
+                    yield Static("LLM USAGE", classes="panel-title")
+                    yield Static(
+                        (
+                            str(describe_tokens(None))
+                            if self._agent is not None
+                            else "Agent disabled: start with --llm <provider>"
+                        ),
+                        id="llm-usage",
+                        markup=False,
+                    )
             with Vertical(id="output-column"):
                 skills = self._agent_settings.skills_directory if self._agent_settings else None
                 journal = self._agent.conversation_store if self._agent is not None else None
@@ -558,6 +593,9 @@ class SilicoreDashboardApp(App[None]):
                     self._firmware_workspace, skills, self.client, journal, persistent
                 )
             with Vertical(id="target-column"):
+                yield Static("TARGET INFORMATION", classes="panel-title")
+                yield Static("Active core: --", id="core-current", markup=False)
+                yield Select[int]([], prompt="Cores unavailable", id="core-select", disabled=True)
                 yield Static("CONNECTED TARGET", classes="panel-title")
                 yield RichLog(id="target-summary", wrap=True, markup=False, highlight=False)
                 yield Static("Connecting…", id="target-state")
@@ -577,6 +615,24 @@ class SilicoreDashboardApp(App[None]):
                 id="agent-command",
             )
         yield Footer()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Toggle the logs and LLM column between expanded and compact layouts."""
+        if event.button.id != "logs-toggle":
+            return
+        event.stop()
+        target_column = self.query_one("#target-column")
+        if self.default_screen.has_class("logs-collapsed"):
+            self.default_screen.remove_class("logs-collapsed")
+            target_column.styles.width = (
+                "100%" if self.default_screen.has_class("compact") else "27%"
+            )
+            event.button.label = "←"
+        else:
+            if not self.default_screen.has_class("compact"):
+                target_column.styles.width = target_column.region.width
+            self.default_screen.add_class("logs-collapsed")
+            event.button.label = "→"
 
     async def on_mount(self) -> None:
         """Connect, subscribe to logs, and initialize the target dashboard."""
@@ -617,6 +673,10 @@ class SilicoreDashboardApp(App[None]):
             self.default_screen.add_class("compact")
         else:
             self.default_screen.remove_class("compact")
+        if self.default_screen.has_class("logs-collapsed"):
+            self.query_one("#target-column").styles.width = (
+                "100%" if event.size.width < 92 else "27%"
+            )
 
     def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
         """Refresh firmware images and keep central tabs visible when panels are stacked."""

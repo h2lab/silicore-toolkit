@@ -69,13 +69,19 @@ Report files are written by GDB on the server, and the destination directory
 must already exist. Explicit-range sampling requires the same consent flags
 as direct GDB; neither the client nor the server relaxes these rules.
 
-The left panel shows the active physical CPU core and its TCP endpoint above
-the logs. Its core selector lists the discovered CPUs and selects through
+The right target-information panel shows the active physical CPU core and its
+TCP endpoint. Its core selector lists the discovered CPUs and selects through
 `target.select_core`; it is disabled when inventory is unavailable. The display
-refreshes periodically and after a `dap core` command. A failed selection restores
-the confirmed active core and reports the error in the command-output panel.
-`dap core list`, `dap core`, and `dap core <id>` are also accepted directly at
-the command prompt for both pyOCD and OpenOCD.
+refreshes periodically and after a `dap core` command. A failed selection
+restores the confirmed active core and reports the error in the command-output
+panel. `dap core list`, `dap core`, and `dap core <id>` are also accepted
+directly at the command prompt for both pyOCD and OpenOCD.
+
+The left panel contains the GDB and OCD logs, plus LLM credits and usage. Its
+header arrow points left while open; click it to collapse the panel, when it
+points right. Wide layouts leave a narrow arrow rail and give the central panel
+more room while keeping the target panel fixed. Compact layouts reduce the logs
+panel to a short row.
 
 Enter `help` in the dashboard prompt for the client commands, the available
 pyGdbToolkit commands and subcommands, and links to the GDB and configured OCD
