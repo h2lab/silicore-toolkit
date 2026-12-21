@@ -57,6 +57,7 @@ from .contracts import (
 from .disassembly import DisassemblyError, disassemble_thumb
 from silicore_dashboard.analysis.indirect import load_indirect_result, save_indirect_result
 
+from .camelot_evidence import camelot_exchange_page
 from .firmware_evidence import (
     firmware_evidence_page,
     firmware_indirect_page,
@@ -1635,6 +1636,12 @@ class ToolGateway:
         if image is None:
             raise ValueError(f"firmware image not found: {image_id}")
         analysis, digest = await asyncio.to_thread(load_firmware_analysis, image, provider)
+        if view == "camelot_exchange":
+            if include_indirect:
+                raise ValueError("include_indirect applies only to reference and hardware views")
+            return await asyncio.to_thread(
+                camelot_exchange_page, image, analysis, digest, offset, limit, snapshot
+            )
         if include_indirect and view in ("input_sources", "sensitive_operations"):
             raise ValueError("include_indirect applies only to reference and hardware views")
         svd: object = None

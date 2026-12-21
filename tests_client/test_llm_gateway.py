@@ -10,12 +10,16 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 from threading import Event
 from typing import Any
 
 import pytest
+from elftools.elf.elffile import ELFFile
 
+from silicore_analysis.camelot import exchange_area_from_elf
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.contracts import (
     ActionEffect,
@@ -1499,6 +1503,131 @@ def test_firmware_input_and_operation_views_are_svd_free(tmp_path: Path) -> None
                 kinds = {item["kind"] for item in page["items"]}
                 assert {"memory_access", "copy"} <= kinds
         assert not any(method == "svd.correlation_snapshot" for method, _, _ in requester.requests)
+        (exchange,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "exchange",
+                    "firmware_hardware_evidence",
+                    {"image_id": image.image_id, "provider": "fixture", "view": "camelot_exchange"},
+                )
+            ),
+            _context(),
+        )
+        assert exchange.is_error and "requires one ELF" in exchange.content
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("bounds", ["matching", "missing", "inconsistent", "no_section", "pie"])
+def test_camelot_exchange_evidence_is_bound_to_the_analyzed_elf(
+    tmp_path: Path, bounds: str
+) -> None:
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc is required")
+    source = tmp_path / "exchange.c"
+    end = (
+        ""
+        if bounds == "missing"
+        else f".globl _e_svcexchange\\n.set _e_svcexchange,exchange+"
+        f"{128 if bounds == 'matching' else 127}\\n"
+    )
+    section = "" if bounds == "no_section" else '__attribute__((section(".svcexchange"), used)) '
+    source.write_text(
+        f"{section}char exchange[128];\n"
+        '__asm__(".globl _s_svcexchange\\n.set _s_svcexchange,exchange\\n'
+        f'{end}");\n'
+        "int main(void) { return 0; }\n"
+    )
+    elf_path = tmp_path / "exchange.elf"
+    mode = "-pie" if bounds == "pie" else "-no-pie"
+    subprocess.run(["gcc", mode, str(source), "-o", str(elf_path)], check=True)
+    expected_error = (
+        "exactly one .svcexchange"
+        if bounds == "no_section"
+        else (
+            "requires an executable ELF"
+            if bounds == "pie"
+            else "missing, ambiguous or disagree"
+        )
+    )
+    if bounds == "matching":
+        with elf_path.open("rb") as stream:
+            section = ELFFile(stream).get_section_by_name(".svcexchange")
+            expected_start = int(section["sh_addr"])
+    else:
+        with elf_path.open("rb") as stream:
+            with pytest.raises(ValueError, match=expected_error):
+                exchange_area_from_elf(ELFFile(stream))
+
+    async def exercise() -> None:
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(elf_path)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        (directory / "fixture-v1.json").write_text(
+            json.dumps(_static_analysis(image.image_id, firmware_input_digest(image)))
+        )
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        requester = RecordingRequester()
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        args = {"image_id": image.image_id, "provider": "fixture", "view": "camelot_exchange"}
+        (result,) = await gateway.execute(
+            _plan(ToolCall("exchange", "firmware_hardware_evidence", args)), _context()
+        )
+        if bounds != "matching":
+            assert result.is_error and expected_error in result.content
+            return
+        assert not result.is_error
+        page = json.loads(result.content)["result"]
+        assert page["analysis_input_sha256"] == firmware_input_digest(image)
+        assert page["items"] == [
+            {
+                "start": expected_start,
+                "end": expected_start + 128,
+                "size": 128,
+                "section": ".svcexchange",
+                "start_symbol": "_s_svcexchange",
+                "end_symbol": "_e_svcexchange",
+            }
+        ]
+        assert "does not identify the OS" in page["note"]
+        assert not any(method == "svd.correlation_snapshot" for method, _, _ in requester.requests)
+        (stale,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "stale",
+                    "firmware_hardware_evidence",
+                    {**args, "offset": 1, "snapshot": "0" * 64},
+                )
+            ),
+            _context(),
+        )
+        assert stale.is_error and "changed" in stale.content
+        (indirect,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "indirect",
+                    "firmware_hardware_evidence",
+                    {**args, "include_indirect": True},
+                )
+            ),
+            _context(),
+        )
+        assert indirect.is_error and "include_indirect" in indirect.content
+        artifact = image.directory / image.manifest["artifacts"][0]["path"]
+        artifact.write_bytes(artifact.read_bytes() + b"x")
+        (changed,) = await gateway.execute(
+            _plan(ToolCall("changed", "firmware_hardware_evidence", args)), _context()
+        )
+        assert changed.is_error
 
     asyncio.run(exercise())
 

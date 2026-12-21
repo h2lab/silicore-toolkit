@@ -173,9 +173,16 @@ statically-defined SVC exchange area. That area can carry IPC payloads as well
 as other syscall/event data, so the API name alone does not establish the
 payload's origin. It is not treated as an arbitrary pointer copy, and its
 payload is not assumed to be attacker-controlled. Discovery records the API
-call site; it does not recover the exchange area's address or configured size.
-Those must come from the build's `_s_svcexchange` symbol,
-`CONFIG_SVC_EXCHANGE_AREA_LEN` and final task layout.
+call site; it does not itself recover the exchange area's address or size.
+The agent can request the `camelot_exchange` view of
+`firmware_hardware_evidence` for an analyzed ELF. It checks that the allocated,
+writable `.svcexchange` section agrees with both `_s_svcexchange` and
+`_e_svcexchange`, and reports their half-open bounds and the exact ELF and
+analysis digests. Missing, ambiguous or inconsistent evidence is an error.
+This view works without an SVD; it neither proves the OS identity nor checks
+`CONFIG_SVC_EXCHANGE_AREA_LEN`, `layout.json`, final placement or target state.
+In particular, intermediate and final application ELFs may have different
+addresses; select and associate the desired artifact explicitly.
 Camelot-specific call rules live in `silicore_analysis.camelot`; additional
 OS classifiers can be registered in `silicore_analysis.flow`. Classifiers
 currently run without selecting or identifying an OS, so a matching name is
