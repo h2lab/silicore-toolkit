@@ -17,6 +17,15 @@ from .model import (
     Review,
     SecurityFinding,
 )
+from .threat import (
+    RTOS_SECURITY_PROPERTIES,
+    ComponentAssumption,
+    Controllability,
+    RtosSecurityProperties,
+    ThreatModel,
+    Trust,
+    project_threat_model,
+)
 
 __all__ = [
     "AnalysisEvidence",
@@ -27,8 +36,15 @@ __all__ = [
     "AuditProject",
     "AuditRequirement",
     "CorroboratedFinding",
+    "ComponentAssumption",
+    "Controllability",
     "Evidence",
     "RegisterReference",
     "Review",
+    "RTOS_SECURITY_PROPERTIES",
+    "RtosSecurityProperties",
     "SecurityFinding",
+    "ThreatModel",
+    "Trust",
+    "project_threat_model",
 ]

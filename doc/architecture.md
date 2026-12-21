@@ -86,6 +86,23 @@ Around the core application:
 The agent lifecycle is owned by `silicore_dashboard.llm.controller`
 independently of Textual, so other front ends can reuse it.
 
+### Threat assumptions
+
+`silicore_audit.threat` defines RTOS security properties separately from
+firmware observations. Camelot's Sentry kernel and Zephyr's kernel are
+assumed trusted when constructing a model; this is not evidence that a
+particular image is intact. Attacker controllability remains unknown unless
+explicitly specified. An optional compromised-application scenario marks
+declared applications as untrusted and attacker-controlled, but does not
+identify or verify individual runtime tasks. Other components remain unknown.
+Zephyr's kernel and application may share one ELF; the assumption does not
+establish isolation.
+
+The product journal can retain immutable numbered model revisions with
+optimistic concurrency checks. This is an initial API, not yet dashboard
+project management or a threat-aware assessment: existing findings and
+campaigns are not yet bound to these revisions.
+
 ## LLM attachment model and access control
 
 The LLM integration is provider-neutral: providers (GitHub Copilot,

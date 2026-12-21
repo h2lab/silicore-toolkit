@@ -4,16 +4,24 @@
 """The audit context aggregates the loaded project and pyGdbServer session state."""
 
 import asyncio
+from contextlib import closing
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
+import sqlite3
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
 from silicore_dashboard.app import SilicoreDashboardApp
-from silicore_audit import Review, store
+from silicore_audit import (
+    Controllability,
+    Review,
+    Trust,
+    project_threat_model,
+    store,
+)
 from silicore_dashboard.audit import (
     MAX_SVD_PERIPHERALS,
     AuditContext,
@@ -56,6 +64,83 @@ SVD = {
     ],
 }
 SERVER = {"ready": True, "ocd": {"executable": "openocd"}, "gdb": {"interpreter": "mi3"}}
+
+
+def test_rtos_threat_assumptions_distinguish_components_and_control() -> None:
+    """Keep kernel trust separate from the compromised application scenario."""
+    project = DEFAULT_PROJECT_REGISTRY.describe(
+        "camelot", PROJECT + b"\n[application.sample_c_app]\nprovides = ['sample-c-app.elf']\n"
+    )
+    model = project_threat_model(
+        "camelot-apps",
+        "Compromised applications",
+        "camelot",
+        project,
+        compromised_applications=True,
+    )
+    components = {component.name: component for component in model.components}
+    assert components["kernel"].trust == Trust.TRUSTED
+    assert components["kernel"].controllability == Controllability.UNKNOWN
+    assert components["hello"].trust == Trust.UNTRUSTED
+    assert components["hello"].controllability == Controllability.CONTROLLED
+    assert components["sample_c_app"].controllability == Controllability.CONTROLLED
+    assert components["runtime"].trust == Trust.UNKNOWN
+    assert components["runtime"].controllability == Controllability.UNKNOWN
+
+    zephyr = DEFAULT_PROJECT_REGISTRY.describe(
+        "zephyr",
+        b"version: '0.1.0'\ncmake:\n"
+        b"  application: {source-dir: /workspace/app}\n"
+        b"  board: {name: board}\n"
+        b"  zephyr: {version: '4.1', zephyr-base: /workspace/zephyr}\n",
+    )
+    other = project_threat_model("zephyr", "Zephyr", "zephyr", zephyr)
+    assert [(item.kind, item.trust) for item in other.components] == [
+        ("application", Trust.UNKNOWN),
+        ("kernel", Trust.TRUSTED),
+    ]
+    assert all(item.controllability == Controllability.UNKNOWN for item in other.components)
+    with pytest.raises(ValueError, match="Unsupported RTOS"):
+        project_threat_model("unknown", "Unknown", "unknown", project)
+
+
+def test_threat_models_are_versioned_in_existing_product_journal(tmp_path: Path) -> None:
+    """Append revisions without overwriting history or accepting stale writes."""
+    from silicore_audit import AuditProject
+
+    path = tmp_path / "product.sqlite"
+    store.create(path, AuditProject("device", "v1"))
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TABLE threat_models")
+    assert store.load_threat_models(path) == ()
+    project = DEFAULT_PROJECT_REGISTRY.describe("camelot", PROJECT)
+    first = project_threat_model("apps", "Initial", "camelot", project)
+    store.save_threat_model(path, first, 0)
+    second = replace(first, version=2, name="Revised")
+    store.save_threat_model(path, second, 1)
+    assert store.load_threat_models(path) == (first, second)
+    assert store.load(path) == AuditProject("device", "v1")
+    with pytest.raises(ValueError, match="changed"):
+        store.save_threat_model(path, second, 1)
+    with pytest.raises(ValueError, match="follow"):
+        store.save_threat_model(path, replace(second, version=4), 2)
+    assert store.load_threat_models(path) == (first, second)
+
+
+def test_threat_model_rejects_tampered_journal_key(tmp_path: Path) -> None:
+    """Do not silently rebind a saved assumption to another revision."""
+    from silicore_audit import AuditProject
+
+    path = tmp_path / "product.sqlite"
+    store.create(path, AuditProject("device", "v1"))
+    project = DEFAULT_PROJECT_REGISTRY.describe("camelot", PROJECT)
+    store.save_threat_model(path, project_threat_model("apps", "Initial", "camelot", project), 0)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE threat_models SET version = 2")
+    with pytest.raises(ValueError, match="does not match"):
+        store.load_threat_models(path)
+    with pytest.raises(ValueError, match="does not match"):
+        store.save_threat_model(path, project_threat_model("other", "Other", "camelot", project), 0)
 
 
 def _responses() -> dict[str, Any]:
