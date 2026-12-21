@@ -210,7 +210,7 @@ class DataFlowPath:
     callsite_addresses : tuple[int, ...]
         Ordered call-site addresses for interprocedural edges.
     dependency : DataFlowDependency
-        Observed relationship. ``call`` means call reachability only, not data flow.
+        Observed relationship. ``call`` means static call connectivity, not data flow.
     limitations : tuple[str, ...]
         Unresolved conditions or analysis limitations for this path.
     """

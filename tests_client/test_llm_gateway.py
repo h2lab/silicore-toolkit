@@ -1502,6 +1502,46 @@ def test_firmware_input_and_operation_views_are_svd_free(tmp_path: Path) -> None
             else:
                 kinds = {item["kind"] for item in page["items"]}
                 assert {"memory_access", "copy"} <= kinds
+        args = {
+            "image_id": image.image_id,
+            "provider": "fixture",
+            "view": "call_paths",
+            "limit": 1,
+        }
+        (first,) = await gateway.execute(
+            _plan(ToolCall("call-paths", "firmware_hardware_evidence", args)), _context()
+        )
+        assert not first.is_error
+        page = json.loads(first.content)["result"]
+        assert page["svd_sha256"] is None and page["next_offset"] == 1
+        assert "not call order" in page["note"] and "data dependency" in page["note"]
+        assert page["items"][0]["dependency"] == "call"
+        assert page["items"][0]["source"]["target_name"] == "zsock_recv"
+        assert page["items"][0]["function_addresses"] == [0x08000000]
+        assert page["call_graph_scan"]["unmapped_call_count"] == 2
+        (second,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "call-paths-next",
+                    "firmware_hardware_evidence",
+                    {**args, "offset": 1, "snapshot": page["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert not second.is_error
+        assert json.loads(second.content)["result"]["items"] != page["items"]
+        (indirect,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "call-paths-indirect",
+                    "firmware_hardware_evidence",
+                    {**args, "include_indirect": True},
+                )
+            ),
+            _context(),
+        )
+        assert indirect.is_error and "include_indirect applies only" in indirect.content
         assert not any(method == "svd.correlation_snapshot" for method, _, _ in requester.requests)
         (exchange,) = await gateway.execute(
             _plan(

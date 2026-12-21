@@ -3,18 +3,24 @@
 
 """Provider-neutral firmware result import and SVD correlation tests."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+import silicore_analysis.callgraph as callgraph
 from silicore_analysis import (
     AnalysisImportError,
+    CallReference,
     CorrelationError,
+    FirmwareAnalysis,
+    FunctionAnalysis,
     IndirectArgument,
     IndirectReference,
     SnapshotRead,
     SvdLoadError,
     correlate_mmio,
+    discover_call_paths,
     discover_static_inputs_and_operations,
     import_provider_result,
     load_svd_device,
@@ -215,6 +221,96 @@ def test_static_discovery_is_idempotent_with_camelot_calls() -> None:
     assert ("privileged_call", "sentry_uapi::send_ipc") in {
         (operation.kind, operation.target_name) for operation in discovered.sensitive_operations
     }
+
+
+def _call_graph_analysis() -> FirmwareAnalysis:
+    def function(start: int, *calls: CallReference) -> FunctionAnalysis:
+        return FunctionAnalysis(start, start + 0x20, f"function_{start:x}", (), (), calls, ())
+
+    analysis = import_provider_result(_provider_result())
+    return discover_static_inputs_and_operations(
+        replace(
+            analysis,
+            functions=(
+                function(
+                    0x100,
+                    CallReference(0x102, 0x900, "memcpy"),
+                    CallReference(0x104, 0x910, "recv"),
+                    CallReference(0x106, 0x200, "helper"),
+                    CallReference(0x108, 0x300, "alternate"),
+                ),
+                function(
+                    0x200,
+                    CallReference(0x202, 0x920, "memcpy"),
+                    CallReference(0x204, 0x100, "recursive"),
+                ),
+                function(0x300, CallReference(0x302, 0x200, "helper")),
+                function(
+                    0x400,
+                    CallReference(0x402, 0x930, "memcpy"),
+                    CallReference(0x404, 0x100, "caller"),
+                ),
+            ),
+        )
+    )
+
+
+def test_call_graph_candidates_preserve_edges_and_do_not_assert_data_flow() -> None:
+    analysis = _call_graph_analysis()
+    scan = discover_call_paths(analysis)
+
+    assert [
+        (path.function_addresses, path.callsite_addresses, path.sink.instruction_address)
+        for path in scan.paths
+    ] == [
+        ((0x100,), (), 0x102),
+        ((0x100, 0x200), (0x106,), 0x202),
+        ((0x100, 0x300, 0x200), (0x108, 0x302), 0x202),
+    ]
+    assert all(path.dependency == "call" for path in scan.paths)
+    assert all("data dependency" in path.limitations[0] for path in scan.paths)
+    assert scan.unmapped_count == 4 and scan.cyclic_edges == 2
+    assert scan.truncation_reasons == ()
+    assert analysis.data_flow_paths == ()
+    reordered = replace(
+        analysis,
+        functions=tuple(
+            replace(function, calls=tuple(reversed(function.calls)))
+            for function in reversed(analysis.functions)
+        ),
+        input_sources=analysis.input_sources * 2,
+        sensitive_operations=tuple(reversed(analysis.sensitive_operations)) * 2,
+    )
+    assert discover_call_paths(reordered) == scan
+
+
+def test_call_graph_reports_limits_and_ambiguous_entries(monkeypatch: pytest.MonkeyPatch) -> None:
+    analysis = _call_graph_analysis()
+    monkeypatch.setattr(callgraph, "_MAX_DEPTH", 1)
+    scan = discover_call_paths(analysis)
+    assert len(scan.paths) == 2 and scan.truncation_reasons == ("call depth limit reached",)
+    monkeypatch.setattr(callgraph, "_MAX_PATHS", 1)
+    scan = discover_call_paths(analysis)
+    assert "candidate path limit reached" in scan.truncation_reasons
+    duplicate = replace(analysis, functions=(*analysis.functions, analysis.functions[0]))
+    with pytest.raises(ValueError, match="duplicate function entry"):
+        discover_call_paths(duplicate)
+    monkeypatch.setattr(callgraph, "_MAX_CALLS", 1)
+    scan = discover_call_paths(analysis)
+    assert scan.paths == () and scan.unmapped_count is None
+    assert scan.truncation_reasons == ("graph limit reached",)
+
+
+def test_call_graph_reports_state_and_point_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    analysis = _call_graph_analysis()
+    monkeypatch.setattr(callgraph, "_MAX_STATES", 1)
+    scan = discover_call_paths(analysis)
+    assert scan.truncation_reasons == ("call-graph state limit reached",)
+    assert scan.states_examined == 1
+    monkeypatch.setattr(callgraph, "_MAX_POINTS", 1)
+    scan = discover_call_paths(analysis)
+    assert scan.truncation_reasons == ("point limit reached",)
+    assert scan.unmapped_count is None and scan.cyclic_edges is None
 
 
 @pytest.mark.parametrize("configured", [None, True, 0, "-1", "invalid"])

@@ -197,8 +197,20 @@ only a candidate and does not establish that the image actually uses Camelot.
 Ambiguous names such as `read`, unresolved indirect
 calls, uncatalogued APIs, application entry points and callbacks are not
 guessed. These candidates do not imply execution or vulnerability.
-`data_flow_paths` remains empty until data dependencies are actually traced;
-call reachability alone must not be reported as taint evidence.
+`discover_call_paths` and the agent's approved `call_paths` evidence view
+associate input and operation candidates in the same function or along
+provider-resolved calls to exact exported function entries. Results retain
+source and sink addresses, function and call-site sequences, analysis digests,
+and bounded scan counts, unmapped-target samples, cycle counts and truncation
+reasons. The scan limits functions, calls, points, states, paths and call
+depth; missing targets, unresolved indirect calls, skipped cycles and returns
+to callers mean coverage is incomplete. When scanning stops before building
+the graph, unknown counts are reported as null. Unmapped counts are unique
+exported call references with no exported target function, including normal
+external APIs. `call_paths` needs no SVD and rejects `include_indirect`.
+These candidates establish neither execution order, feasibility, attacker
+control nor data dependency. `data_flow_paths` remains empty until data
+dependencies are actually traced; call connectivity is not taint evidence.
 
 Each match retains the source instruction, referenced address, operation
 when the provider identifies one, peripheral/register names, candidate SVD

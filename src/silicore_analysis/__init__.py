@@ -3,6 +3,7 @@
 
 """Provider-independent firmware analysis models and correlation."""
 
+from .callgraph import CallPathScan, UnmappedCall, discover_call_paths
 from .correlation import (
     CorrelationError,
     FirmwareHardwareProfile,
@@ -51,10 +52,12 @@ __all__ = [
     "AnalysisImportError",
     "BasicBlock",
     "CallReference",
+    "CallPathScan",
     "CorrelationError",
     "DataFlowDependency",
     "DataFlowPath",
     "discover_static_inputs_and_operations",
+    "discover_call_paths",
     "FirmwareAnalysis",
     "FirmwareHardwareProfile",
     "FunctionAnalysis",
@@ -80,6 +83,7 @@ __all__ = [
     "SensitiveOperation",
     "SensitiveOperationKind",
     "UnmatchedMemoryReference",
+    "UnmappedCall",
     "apply_name_proposals",
     "correlate_mmio",
     "import_provider_result",

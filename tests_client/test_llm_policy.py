@@ -149,6 +149,9 @@ def test_firmware_evidence_obeys_svd_prohibition_without_blocking_raw_references
     raw = ToolCall("r", "firmware_hardware_evidence", {**args, "view": "references"})
     assert policy.evaluate(_plan(correlated), _context()).outcome is PolicyOutcome.DENY
     assert policy.evaluate(_plan(raw), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+    for view in ("input_sources", "sensitive_operations", "call_paths", "camelot_exchange"):
+        call = ToolCall("c", "firmware_hardware_evidence", {**args, "view": view})
+        assert policy.evaluate(_plan(call), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
 
 
 @pytest.mark.parametrize(

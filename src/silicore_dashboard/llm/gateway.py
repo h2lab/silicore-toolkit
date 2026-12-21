@@ -1683,13 +1683,14 @@ class ToolGateway:
             return await asyncio.to_thread(
                 camelot_exchange_page, image, analysis, digest, offset, limit, snapshot
             )
-        if include_indirect and view in ("input_sources", "sensitive_operations"):
+        if include_indirect and view in ("input_sources", "sensitive_operations", "call_paths"):
             raise ValueError("include_indirect applies only to reference and hardware views")
         svd: object = None
         if view not in (
             "references",
             "input_sources",
             "sensitive_operations",
+            "call_paths",
             "indirect_references",
             "indirect_failures",
         ):

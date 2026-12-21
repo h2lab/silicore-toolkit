@@ -376,7 +376,16 @@ class ProtectionPolicy:
         if call.name == "firmware_hardware_evidence":
             view = call.tool_call().arguments["view"]
             if (
-                view not in ("references", "indirect_references", "indirect_failures")
+                view
+                not in (
+                    "references",
+                    "input_sources",
+                    "sensitive_operations",
+                    "call_paths",
+                    "camelot_exchange",
+                    "indirect_references",
+                    "indirect_failures",
+                )
                 and "svd_peripherals" in self._denied_tools
             ):
                 return PolicyDecision(

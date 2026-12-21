@@ -721,11 +721,13 @@ _FIRMWARE_TOOLS = (
         "firmware_hardware_evidence",
         "Inspect static memory references or correlate them with the SVD loaded in the "
         "current GDB session, or inspect catalogued input and sensitive-operation candidates. "
-        "Views: input_sources, sensitive_operations, camelot_exchange, peripherals, matches, "
+        "Views: input_sources, sensitive_operations, call_paths, camelot_exchange, peripherals, matches, "
         "unmatched, references, "
         "indirect_matches, indirect_references, indirect_failures. Run "
         "firmware_resolve_indirect first for indirect views. References and failures "
-        "and input/operation/exchange views work without an SVD; matching views require one. "
+        "and input/operation/call-path/exchange views work without an SVD; matching views require one. "
+        "call_paths shows bounded provider-call connectivity or co-location, not data flow, "
+        "execution, call order or attacker control. "
         "camelot_exchange checks linker bounds against the exact ELF section, without proving "
         "OS identity, final placement or target state. Results are static "
         "evidence, not proof of runtime access. Indirect evidence can include snapshot "
@@ -746,6 +748,7 @@ _FIRMWARE_TOOLS = (
                 choices=(
                     "input_sources",
                     "sensitive_operations",
+                    "call_paths",
                     "camelot_exchange",
                     "peripherals",
                     "matches",
