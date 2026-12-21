@@ -28,6 +28,7 @@ from textual.widgets import (
 from silicore_analysis import FunctionHardwareAssessment
 
 from .analysis import AnalysisError
+from .audit import ProjectContext
 from .display import format_structure, parse_structured_text
 from .firmware import FirmwareImage, FirmwareWorkspace
 from .llm.approval_panel import ApprovalPanel
@@ -53,6 +54,7 @@ from .reverse import (
     verify_reverse_snapshot,
 )
 from .rpc import RpcError
+from .project_screen import ProductCommand, ProjectPanel
 
 _EVIDENCE_PAGE_SIZE = 100
 _JOURNAL_PAGE_SIZE = 20
@@ -81,6 +83,10 @@ class ReversePanel(Vertical):
         client: RpcRequester | None = None,
         journal: Callable[[], ContextStore] | None = None,
         journal_persistent: bool = False,
+        *,
+        project_command: ProductCommand,
+        project_context: Callable[[], ProjectContext | None],
+        product_path: Callable[[], Path | None],
     ) -> None:
         super().__init__()
         self._workspace = workspace
@@ -88,6 +94,9 @@ class ReversePanel(Vertical):
         self._client = client
         self._journal = journal
         self._journal_persistent = journal_persistent
+        self._project_command = project_command
+        self._project_context = project_context
+        self._product_path = product_path
         self._journal_cursors = [0]
         self._journal_entries: tuple[HistoryEntry, ...] = ()
         self._symbols: dict[str, ReverseSymbol] = {}
@@ -218,6 +227,8 @@ class ReversePanel(Vertical):
                 yield RichLog(
                     id="reverse-agent-view", wrap=True, markup=False, min_width=1, auto_scroll=False
                 )
+            with TabPane("Project", id="project-tab"):
+                yield ProjectPanel(self._project_command, self._project_context, self._product_path)
         yield Static("Select an image in Firmware.", id="reverse-status", markup=False)
 
     async def on_mount(self) -> None:

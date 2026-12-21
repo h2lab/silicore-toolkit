@@ -1,0 +1,385 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""Project and threat-model forms backed by dashboard product commands."""
+
+from collections.abc import Awaitable, Callable
+import json
+from pathlib import Path
+import sqlite3
+
+from rich.text import Text
+from textual.app import ComposeResult
+from textual.containers import Horizontal, Vertical
+from textual.widgets import Button, Checkbox, Collapsible, Input, RichLog, Select, Static
+
+from .audit import ProjectContext
+from .display import format_structure
+from .llm.store import StoreError
+from .rpc import RpcError
+
+ProductCommand = Callable[[list[str], Path | None], Awaitable[str]]
+
+
+class ProjectPanel(Vertical):
+    """Configure threat assumptions through the existing product command pipeline."""
+
+    DEFAULT_CSS = """
+    ProjectPanel { height: auto; }
+    ProjectPanel Input, ProjectPanel Select { width: 100%; }
+    ProjectPanel Collapsible { height: auto; }
+    ProjectPanel .project-row { height: 3; }
+    ProjectPanel .project-row Button { width: 1fr; min-width: 0; }
+    ProjectPanel #project-status, ProjectPanel #project-context {
+        height: auto; min-height: 1;
+    }
+    ProjectPanel #project-model-view { height: 12; min-height: 5; }
+    """
+
+    def __init__(
+        self,
+        command: ProductCommand,
+        project: Callable[[], ProjectContext | None],
+        product_path: Callable[[], Path | None],
+    ) -> None:
+        super().__init__()
+        self._command = command
+        self._project = project
+        self._product_path = product_path
+        self._models: dict[str, tuple[str, int]] = {}
+        self._components: dict[str, tuple[str, str, str, str]] = {}
+        self._models_product: Path | None = None
+        self._busy = False
+
+    def compose(self) -> ComposeResult:
+        """Create project, product and threat-model controls."""
+        yield Static(
+            "Load an RTOS project with the project command.", id="project-context", markup=False
+        )
+        yield Static("", id="project-status", markup=False)
+        with Collapsible(title="Product journal", id="project-product-section", collapsed=False):
+            yield Input(placeholder="Product SQLite path", id="project-product-path")
+            yield Input(placeholder="Product name (create)", id="project-product-name")
+            yield Input(placeholder="Product version (create)", id="project-product-version")
+            with Horizontal(classes="project-row"):
+                yield Button("Create", id="project-product-create")
+                yield Button("Open", id="project-product-open")
+                yield Button("Close", id="project-product-close")
+        with Collapsible(title="Create threat model", id="project-create-section", collapsed=False):
+            yield Input(placeholder="Model ID", id="project-new-id")
+            yield Input(placeholder="Model name", id="project-new-name")
+            yield Checkbox("Assume applications are attacker-controlled", id="project-compromised")
+            yield Button("Create model", id="project-model-create", variant="primary")
+        with Collapsible(
+            title="Review threat models", id="project-review-section", collapsed=False
+        ):
+            yield Select[str]([], prompt="Select a model revision", id="project-model")
+            yield Button("Refresh models", id="project-model-refresh")
+            yield RichLog(id="project-model-view", wrap=True, markup=False, auto_scroll=False)
+        with Collapsible(
+            title="Edit component assumption", id="project-component-section", collapsed=True
+        ):
+            yield Select[str]([], prompt="Select a component", id="project-component")
+            yield Select[str](
+                [("Trusted", "trusted"), ("Untrusted", "untrusted"), ("Unknown", "unknown")],
+                prompt="Trust",
+                id="project-trust",
+            )
+            yield Select[str](
+                [
+                    ("Controlled", "controlled"),
+                    ("Not controlled", "not_controlled"),
+                    ("Unknown", "unknown"),
+                ],
+                prompt="Attacker control",
+                id="project-control",
+            )
+            yield Button("Save assumption", id="project-component-save")
+        with Collapsible(
+            title="Declare a task assignment", id="project-task-section", collapsed=True
+        ):
+            yield Static("Auditor assertion only; task identity is not verified.")
+            yield Input(placeholder="Task name", id="project-task-name")
+            yield Select[str]([], prompt="Select an application", id="project-task-app")
+            with Horizontal(classes="project-row"):
+                yield Button("Bind task", id="project-task-bind")
+                yield Button("Unbind task", id="project-task-unbind")
+        with Collapsible(title="Duplicate model", id="project-copy-section", collapsed=True):
+            yield Input(placeholder="New model ID", id="project-copy-id")
+            yield Input(placeholder="New model name", id="project-copy-name")
+            yield Button("Duplicate", id="project-model-duplicate")
+
+    def _status(self, message: str) -> None:
+        self.query_one("#project-status", Static).update(message)
+
+    def _input(self, selector: str) -> str:
+        value = self.query_one(selector, Input).value.strip()
+        if not value:
+            raise ValueError(f"{self.query_one(selector, Input).placeholder} is required")
+        return value
+
+    def _selected(self) -> tuple[str, int]:
+        value = self.query_one("#project-model", Select).value
+        if not isinstance(value, str) or value not in self._models:
+            raise ValueError("select a threat model revision")
+        return self._models[value]
+
+    def _component(self) -> tuple[str, str, str, str]:
+        value = self.query_one("#project-component", Select).value
+        if not isinstance(value, str) or value not in self._components:
+            raise ValueError("select a component")
+        return self._components[value]
+
+    async def refresh_project(self) -> None:
+        """Refresh loaded project and saved model revisions when the tab is opened."""
+        project = self._project()
+        product = self._product_path()
+        self.query_one("#project-context", Static).update(
+            (
+                f"RTOS project: {project.rtos} · {project.local_root}"
+                if project
+                else "No RTOS project loaded."
+            )
+            + (f"\nProduct journal: {product}" if product else "\nNo product journal open.")
+        )
+        if project is not None:
+            for selector, value in (
+                ("#project-product-name", project.description.name),
+                ("#project-product-version", project.description.version),
+            ):
+                field = self.query_one(selector, Input)
+                if not field.value and value:
+                    field.value = value
+        if product is None:
+            self._models_product = None
+            self._models.clear()
+            self._clear_model()
+            with self.prevent(Select.Changed):
+                self.query_one("#project-model", Select).set_options([])
+            self._status("Create or open a product journal.")
+            return
+        try:
+            await self._refresh_models()
+            self._status("Select a model revision or create one from the loaded RTOS project.")
+        except (OSError, ValueError, StoreError, sqlite3.Error) as error:
+            self._models_product = None
+            self._models.clear()
+            self._clear_model()
+            with self.prevent(Select.Changed):
+                self.query_one("#project-model", Select).set_options([])
+            self._status(f"Error: {error}")
+
+    def _clear_model(self) -> None:
+        self._components.clear()
+        with self.prevent(Select.Changed):
+            self.query_one("#project-component", Select).set_options([])
+            self.query_one("#project-task-app", Select).set_options([])
+        self.query_one("#project-model-view", RichLog).clear()
+
+    async def _refresh_models(self, selected: tuple[str, int] | None = None) -> None:
+        product = self._product_path()
+        if product is None:
+            raise ValueError("create or open a product journal first")
+        if selected is None and self._models_product == product:
+            try:
+                selected = self._selected()
+            except ValueError:
+                selected = None
+        data: object = json.loads(await self._command(["threat", "list"], product))
+        if self._product_path() != product:
+            raise ValueError("product changed; reopen the project tab")
+        if not isinstance(data, list):
+            raise ValueError("invalid threat model list")
+        models: dict[str, tuple[str, int]] = {}
+        options = []
+        for item in data:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("id"), str)
+                or type(item.get("version")) is not int
+                or not isinstance(item.get("name"), str)
+            ):
+                raise ValueError("invalid threat model list entry")
+            key = json.dumps([item["id"], item["version"]])
+            models[key] = (item["id"], item["version"])
+            options.append((Text(f'{item["name"]} · {item["id"]} v{item["version"]}'), key))
+        self._models = models
+        self._models_product = product
+        selector = self.query_one("#project-model", Select)
+        selected_key = next((key for key, value in models.items() if value == selected), None)
+        with self.prevent(Select.Changed):
+            selector.set_options(options)
+            selector.value = selected_key if selected_key is not None else Select.NULL
+        self._clear_model()
+        if selected_key is not None:
+            await self._show_model()
+
+    async def _show_model(self) -> None:
+        product = self._current_product()
+        model_id, version = self._selected()
+        data: object = json.loads(
+            await self._command(["threat", "show", model_id, str(version)], product)
+        )
+        if self._product_path() != product:
+            raise ValueError("product changed; reopen the project tab")
+        value = self.query_one("#project-model", Select).value
+        if not isinstance(value, str) or self._models.get(value) != (model_id, version):
+            return
+        if not isinstance(data, dict) or not isinstance(data.get("model"), dict):
+            raise ValueError("invalid threat model result")
+        components = data["model"].get("components")
+        if not isinstance(components, list):
+            raise ValueError("invalid threat model components")
+        options = []
+        applications = []
+        entries: dict[str, tuple[str, str, str, str]] = {}
+        for item in components:
+            if not isinstance(item, dict) or not all(
+                isinstance(item.get(field), str)
+                for field in ("kind", "name", "trust", "controllability")
+            ):
+                raise ValueError("invalid threat model component")
+            kind, name = item["kind"], item["name"]
+            key = json.dumps([kind, name])
+            entries[key] = (kind, name, item["trust"], item["controllability"])
+            options.append((Text(f"{kind}: {name}"), key))
+            if kind == "application":
+                applications.append((Text(name), name))
+        self._components = entries
+        with self.prevent(Select.Changed):
+            self.query_one("#project-component", Select).set_options(options)
+            self.query_one("#project-task-app", Select).set_options(applications)
+            self.query_one("#project-trust", Select).value = Select.NULL
+            self.query_one("#project-control", Select).value = Select.NULL
+        view = self.query_one("#project-model-view", RichLog)
+        view.clear()
+        view.write(format_structure(data))
+
+    async def on_select_changed(self, event: Select.Changed) -> None:
+        """Display a selected revision or populate a component's classifications."""
+        if event.select.id == "project-model":
+            event.stop()
+            self._clear_model()
+            if event.value is Select.NULL:
+                return
+            try:
+                await self._show_model()
+                self._status("Assumptions only; task assignments are not verified.")
+            except (OSError, ValueError, StoreError, sqlite3.Error) as error:
+                self._status(f"Error: {error}")
+        elif event.select.id == "project-component":
+            event.stop()
+            if event.value is Select.NULL:
+                return
+            _, _, trust, control = self._component()
+            self.query_one("#project-trust", Select).value = trust
+            self.query_one("#project-control", Select).value = control
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        """Execute the corresponding prompt command and refresh the form."""
+        action = event.button.id
+        if action is None or not action.startswith("project-"):
+            return
+        event.stop()
+        if self._busy:
+            self._status("Wait for the current project operation.")
+            return
+        self._busy = True
+        try:
+            await self._act(action)
+        except (OSError, ValueError, StoreError, sqlite3.Error, RpcError) as error:
+            self._status(f"Error: {error}")
+        finally:
+            self._busy = False
+
+    async def _act(self, action: str) -> None:
+        if action == "project-model-refresh":
+            await self.refresh_project()
+            return
+        if action == "project-product-create":
+            args = [
+                "create",
+                self._input("#project-product-path"),
+                self._input("#project-product-name"),
+                self._input("#project-product-version"),
+            ]
+        elif action == "project-product-open":
+            args = ["open", self._input("#project-product-path")]
+        elif action == "project-product-close":
+            args = ["close"]
+        elif action == "project-model-create":
+            project = self._project()
+            if project is None:
+                raise ValueError("load an RTOS project first")
+            args = [
+                "threat",
+                "create",
+                self._input("#project-new-id"),
+                self._input("#project-new-name"),
+                project.rtos,
+                project.local_root,
+            ]
+            if self.query_one("#project-compromised", Checkbox).value:
+                args.append("--compromised-applications")
+        else:
+            model_id, version = self._selected()
+            args = ["threat"]
+            if action == "project-component-save":
+                kind, name, _, _ = self._component()
+                trust = self.query_one("#project-trust", Select).value
+                control = self.query_one("#project-control", Select).value
+                if not isinstance(trust, str) or not isinstance(control, str):
+                    raise ValueError("select trust and attacker control")
+                args += ["set", model_id, str(version), kind, name, trust, control]
+            elif action == "project-task-bind":
+                application = self.query_one("#project-task-app", Select).value
+                if not isinstance(application, str):
+                    raise ValueError("select an application")
+                args += [
+                    "bind-task",
+                    model_id,
+                    str(version),
+                    self._input("#project-task-name"),
+                    application,
+                ]
+            elif action == "project-task-unbind":
+                args += ["unbind-task", model_id, str(version), self._input("#project-task-name")]
+            elif action == "project-model-duplicate":
+                args += [
+                    "duplicate",
+                    model_id,
+                    str(version),
+                    self._input("#project-copy-id"),
+                    self._input("#project-copy-name"),
+                ]
+            else:
+                raise ValueError("unknown project action")
+        expected_path = self._current_product() if args[0] == "threat" else None
+        if args == ["close"]:
+            expected_path = self._product_path()
+        result = await self._command(args, expected_path)
+        if args[0] != "threat":
+            if args[0] in {"open", "create"}:
+                self.query_one("#project-product-section", Collapsible).collapsed = True
+            await self.refresh_project()
+            return
+        data: object = json.loads(result)
+        if not isinstance(data, dict) or not isinstance(data.get("model"), dict):
+            raise ValueError("invalid saved threat model")
+        model_id, version = data["model"].get("model_id"), data["model"].get("version")
+        if not isinstance(model_id, str) or type(version) is not int:
+            raise ValueError("invalid saved threat model identity")
+        if action == "project-model-create":
+            self.query_one("#project-create-section", Collapsible).collapsed = True
+        try:
+            await self._refresh_models((model_id, version))
+        except (OSError, ValueError, StoreError, sqlite3.Error) as error:
+            self._status(f"Saved {model_id} revision {version}, but refresh failed: {error}")
+            return
+        self._status(f"Saved {model_id} revision {version}. Assumptions are not verified facts.")
+
+    def _current_product(self) -> Path:
+        current = self._product_path()
+        if current is None or current != self._models_product:
+            raise ValueError("product changed; reopen the project tab")
+        return current

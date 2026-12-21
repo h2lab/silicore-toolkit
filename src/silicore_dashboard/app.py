@@ -100,6 +100,7 @@ from .llm.rendering import (
 from .llm.store import ContextStore, StoreError
 from .llm.skills import SkillBrowser
 from .project import load_project, supported_project_types
+from .project_screen import ProjectPanel
 from .rpc import JsonRpcClient, RpcError
 from .reverse_screen import ReversePanel
 from .workspace import download_workspace_file, validate_workspace_filename
@@ -614,7 +615,14 @@ class SilicoreDashboardApp(App[None]):
                     self._agent_settings is not None and self._agent_settings.store_path is not None
                 )
                 yield ReversePanel(
-                    self._firmware_workspace, skills, self.client, journal, persistent
+                    self._firmware_workspace,
+                    skills,
+                    self.client,
+                    journal,
+                    persistent,
+                    project_command=self._project_form_command,
+                    project_context=lambda: self._audit.project,
+                    product_path=lambda: self._product.path,
                 )
             with Vertical(id="target-column"):
                 yield Static("TARGET INFORMATION", classes="panel-title")
@@ -710,10 +718,17 @@ class SilicoreDashboardApp(App[None]):
         """Refresh firmware images and keep central tabs visible when panels are stacked."""
         if event.tabbed_content.id != "central-tabs":
             return
+        self.query_one("#reverse-status", Static).display = event.pane.id != "project-tab"
         if event.pane.id == "reverse-tab-image":
             self.run_worker(
                 self.query_one(ReversePanel).refresh_images(),
                 group="reverse-refresh",
+                exclusive=True,
+            )
+        elif event.pane.id == "project-tab":
+            self.run_worker(
+                self.query_one(ProjectPanel).refresh_project(),
+                group="project-refresh",
                 exclusive=True,
             )
         if event.pane.id != "central-output" and self.default_screen.has_class("compact"):
@@ -1848,7 +1863,18 @@ class SilicoreDashboardApp(App[None]):
             "suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]"
         )
 
-    async def _execute_product_command(self, command: str, args: list[str]) -> None:
+    async def _project_form_command(self, args: list[str], expected_path: Path | None) -> str:
+        command = shlex.join(["audit", "product", *args])
+        self._append_output(f"› {command}")
+        try:
+            return await self._execute_product_command(command, args, expected_path=expected_path)
+        except (AnalysisError, RpcError, OSError, ValueError, StoreError, sqlite3.Error) as error:
+            self._append_output(str(error), error=True)
+            raise
+
+    async def _execute_product_command(
+        self, command: str, args: list[str], *, expected_path: Path | None = None
+    ) -> str:
         if self._audit_transition:
             raise StoreError("wait for the audit snapshot to complete")
         journal = self._audit_journal
@@ -1866,7 +1892,12 @@ class SilicoreDashboardApp(App[None]):
                 else None
             )
             result = await self._product.execute(
-                args, self._audit, self._firmware_workspace, self.client, dossier
+                args,
+                self._audit,
+                self._firmware_workspace,
+                self.client,
+                dossier,
+                expected_path=expected_path,
             )
         except asyncio.CancelledError:
             self._finish_manual(operation, "cancelled", {})
@@ -1879,6 +1910,7 @@ class SilicoreDashboardApp(App[None]):
                 data = self._product.checkpoint(full=args[:1] in (["open"], ["create"]))
                 self._finish_manual(operation, "ok", {"product_audit": data, "output": result})
             self._append_output(result)
+            return result
         finally:
             self._manual_running -= 1
 

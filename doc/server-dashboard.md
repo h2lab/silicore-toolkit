@@ -411,6 +411,25 @@ when the recipient may see the unmasked data. PDF generation is separate.
 
 ### Threat-model assumptions
 
+After loading an RTOS project, select the central **Project** tab. In
+**Product journal**, create or open a local release journal. The form suggests
+the loaded project's name and version when available; choose the SQLite path
+explicitly. Under **Create threat model**, enter an ID and name and optionally
+select the compromised-applications scenario. The loaded project's RTOS and
+local declaration are used automatically.
+
+Use **Review threat models** to select a saved revision and inspect its
+assumptions. The remaining sections edit a component's trust and
+controllability, bind or unbind an explicitly named task, or duplicate the
+selected model. Each edit creates a new revision. Refresh the list after
+changes made elsewhere; changing the open product invalidates the displayed
+selection. Status and errors appear in the tab.
+
+The form executes the same `audit product` commands as the prompt, records them
+in an active dossier and shows their output in **Output**. Prompt commands
+remain available independently, including offline creation from a declaration.
+No target execution is performed by these forms.
+
 An open product journal can retain multiple versioned threat models. Create a
 model directly from a local RTOS declaration without connecting to a target:
 

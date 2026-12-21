@@ -6,12 +6,25 @@
 import asyncio
 import base64
 import hashlib
+import json
 from pathlib import Path
+import shlex
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from textual.widgets import (
+    Button,
+    Checkbox,
+    Collapsible,
+    Input,
+    RichLog,
+    Select,
+    Static,
+    TabbedContent,
+)
 
+from silicore_audit import store
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.project import ProjectLoadError, load_project, supported_project_types
 from silicore_dashboard.rpc import RpcError
@@ -153,6 +166,137 @@ def _make_project(
     for kconfig in kconfigs:
         (root / kconfig).parent.mkdir(parents=True, exist_ok=True)
         (root / kconfig).write_bytes(b"{}")
+
+
+@pytest.mark.parametrize("size", [(160, 55), (80, 35)])
+def test_project_tab_manages_models_using_product_commands(
+    tmp_path: Path, size: tuple[int, int]
+) -> None:
+    """The form and prompt share versioned product commands and explicit task assumptions."""
+    root = tmp_path / "sample project"
+    _make_project(root)
+    database = tmp_path / "product audit.sqlite"
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=tmp_path / "firmware")
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
+            await pilot.pause()
+
+            async def click(selector: str) -> None:
+                button = app.query_one(selector, Button)
+                await pilot.pause(0.1)
+                button.scroll_visible(animate=False, force=True, immediate=True)
+                await pilot.pause(0.1)
+                assert await pilot.click(selector)
+                await pilot.pause(0.2)
+
+            await click("#project-model-create")
+            assert "load an RTOS project first" in str(
+                app.query_one("#project-status", Static).render()
+            )
+            rpc = FakeProjectRpc()
+            app.client.request = rpc.request  # type: ignore[method-assign]
+            app._connected = True
+            await app.execute_command(shlex.join(["project", str(root), "camelot"]))
+            assert app._audit.project is not None
+            tabs = app.query_one("#central-tabs", TabbedContent)
+            tabs.active = "central-output"
+            await pilot.pause()
+            tabs.active = "project-tab"
+            await pilot.pause()
+            app.query_one("#project-product-path", Input).value = str(database)
+            app.query_one("#project-product-name", Input).value = "Device A"
+            app.query_one("#project-product-version", Input).value = "v1"
+            await click("#project-product-create")
+            assert database.exists()
+            app.query_one("#project-new-id", Input).value = "apps"
+            app.query_one("#project-new-name", Input).value = "Malicious applications"
+            app.query_one("#project-compromised", Checkbox).value = True
+            await click("#project-model-create")
+            first = store.load_threat_models(database)[0]
+            assert first.model_id == "apps"
+            assert first.components[0].trust == "trusted"
+            assert first.components[2].controllability == "controlled"
+            assert app.query_one("#project-model", Select).value == json.dumps(["apps", 1])
+
+            app.query_one("#project-component-section", Collapsible).collapsed = False
+            app.query_one("#project-component", Select).value = json.dumps(["application", "hello"])
+            await pilot.pause()
+            app.query_one("#project-trust", Select).value = "trusted"
+            await click("#project-component-save")
+            assert store.load_threat_models(database)[-1].version == 2
+            assert store.load_threat_models(database)[-1].components[2].trust == "trusted"
+
+            app.query_one("#project-task-section", Collapsible).collapsed = False
+            app.query_one("#project-task-name", Input).value = "task with spaces"
+            app.query_one("#project-task-app", Select).value = "hello"
+            await click("#project-task-bind")
+            assert store.load_threat_models(database)[-1].tasks[0].task == "task with spaces"
+            await click("#project-task-unbind")
+            assert store.load_threat_models(database)[-1].tasks == ()
+
+            app.query_one("#project-copy-section", Collapsible).collapsed = False
+            app.query_one("#project-copy-id", Input).value = "copy"
+            app.query_one("#project-copy-name", Input).value = "Alternative model"
+            await click("#project-model-duplicate")
+            assert store.load_threat_models(database)[-1].model_id == "copy"
+            assert app.query_one("#central-tabs", TabbedContent).active == "project-tab"
+            output = "\n".join(
+                line.text for line in app.query_one("#command-output", RichLog).lines
+            )
+            assert "audit product threat create" in output
+            assert "audit product threat bind-task" in output
+
+            app.query_one("#command", Input).value = (
+                "audit product threat bind-task copy 1 other hello"
+            )
+            app.query_one("#command", Input).focus()
+            await pilot.press("enter")
+            await pilot.pause(0.2)
+            assert store.load_threat_models(database)[-1].version == 2
+            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
+            await pilot.pause(0.2)
+            app.query_one("#project-model", Select).value = json.dumps(["copy", 2])
+            await pilot.pause(0.2)
+            text = "\n".join(
+                line.text for line in app.query_one("#project-model-view", RichLog).lines
+            )
+            assert "other" in text
+            assert "not verified" in text
+
+            app.query_one("#project-model", Select).value = json.dumps(["copy", 1])
+            await pilot.pause()
+            await click("#project-task-unbind")
+            assert "unknown task" in str(app.query_one("#project-status", Static).render()).lower()
+            assert store.load_threat_models(database)[-1].version == 2
+
+            other = tmp_path / "other.sqlite"
+            await app._execute_audit_command(f'audit product create "{other}" other v1')
+            app.query_one("#project-task-app", Select).value = "hello"
+            await click("#project-task-bind")
+            assert (
+                "product changed" in str(app.query_one("#project-status", Static).render()).lower()
+            )
+            with pytest.raises(ValueError, match="product changed"):
+                await app._project_form_command(
+                    ["threat", "bind-task", "copy", "2", "task", "hello"],
+                    database.resolve(),
+                )
+            assert store.load_threat_models(other) == ()
+            await app.execute_command(
+                shlex.join(
+                    ["audit", "product", "threat", "create", "copy", "Other", "camelot", str(root)]
+                )
+            )
+            tabs.active = "central-output"
+            await pilot.pause()
+            tabs.active = "project-tab"
+            await pilot.pause(0.2)
+            assert app.query_one("#project-model", Select).value is Select.NULL
+
+    asyncio.run(exercise())
 
 
 def test_supported_project_types_follow_the_shared_registry() -> None:

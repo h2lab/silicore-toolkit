@@ -730,9 +730,13 @@ class ProductSession:
         workspace: FirmwareWorkspace,
         client: RpcRequester,
         dossier: tuple[JsonObject, list[JsonObject]] | None = None,
+        *,
+        expected_path: Path | None = None,
     ) -> str:
         """Serialize operator commands and prevent cross-product writes."""
         async with self._lock:
+            if expected_path is not None and self.path != expected_path:
+                raise ValueError("product changed; reopen the project tab before continuing")
             return await self._execute(args, audit, workspace, client, dossier)
 
     async def _execute(
