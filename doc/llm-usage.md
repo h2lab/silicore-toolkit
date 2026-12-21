@@ -187,8 +187,14 @@ enter `/new` in the **agent prompt** before requesting project tools. `audit`
 refreshes and displays context but does not update an existing session. Use
 `/tools` to inspect the tools exposed to the current session.
 
-With a loaded project, the model can request bounded pages of local project
-metadata, including paths and artifact hashes, through `project_details`. These
+With a loaded RTOS or selected named project, the model can request bounded pages
+of local project metadata, including paths, artifact hashes and the selected
+threat model, through `project_details`. Use `project --show-threats-model`
+to inspect the selection and `project --select-threat-model ID` to change it.
+The selected model follows its latest revision and represents assumptions,
+not verified facts. Pages identify their model and revision; inspect again if
+these change. After `project --load`, metadata is historical and source access
+is not restored. These
 results are sent to the configured provider without a separate approval and are
 best-effort masked; this is independent of permission to read source files.
 The metadata does not prove which firmware is running or that sources match it.

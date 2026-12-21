@@ -12,6 +12,7 @@ import re
 import sqlite3
 
 from silicore_audit.model import AuditProject
+from silicore_audit.threat import ThreatModel
 from silicore_audit import store as product_store
 
 from .audit import ProjectContext
@@ -20,6 +21,7 @@ from .llm.store import ContextStore
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 _DATABASE = "project.sqlite"
+_THREAT_SELECTION = "dashboard_threat_selection_v1"
 
 
 @dataclass(frozen=True)
@@ -39,6 +41,97 @@ class SavedProject:
     def firmware(self) -> Path:
         """Return this project's firmware workspace."""
         return self.directory / "firmware"
+
+
+def _validate_project_identity(db: sqlite3.Connection, saved: SavedProject) -> None:
+    rows = db.execute("SELECT name, snapshot FROM dashboard_project_v1").fetchall()
+    if len(rows) != 1 or rows[0][0] != saved.name or json.loads(rows[0][1]) != saved.snapshot:
+        raise ValueError("project context changed; reload the project")
+
+
+def current_threat_model(saved: SavedProject) -> ThreatModel | None:
+    """Read the selected model's latest revision from one consistent project snapshot.
+
+    Parameters
+    ----------
+    saved : SavedProject
+        Selected named project.
+
+    Returns
+    -------
+    ThreatModel or None
+        Latest validated revision, or None when no model has been selected.
+
+    Raises
+    ------
+    ValueError
+        If the project, selection or its model history is invalid.
+    """
+    with closing(sqlite3.connect(saved.database.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        _validate_project_identity(db, saved)
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_THREAT_SELECTION,)
+        ).fetchone()
+        if exists is None:
+            return None
+        rows = db.execute(f"SELECT singleton, model_id FROM {_THREAT_SELECTION}").fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1 or rows[0][0] != 1 or not isinstance(rows[0][1], str) or not rows[0][1]:
+            raise ValueError("invalid project threat model selection")
+        models = product_store.read_threat_models(db)
+        selected = [model for model in models if model.model_id == rows[0][1]]
+        if not selected or any(model.rtos != saved.snapshot["rtos"] for model in selected):
+            raise ValueError("selected threat model is missing or does not match the project RTOS")
+        return max(selected, key=lambda model: model.version)
+
+
+def select_threat_model(saved: SavedProject, model_id: str) -> ThreatModel:
+    """Persist an existing model selection, following its latest revision.
+
+    Parameters
+    ----------
+    saved : SavedProject
+        Selected named project.
+    model_id : str
+        Identifier of an existing model for the same RTOS.
+
+    Returns
+    -------
+    ThreatModel
+        Selected latest revision at the time of the transaction.
+
+    Raises
+    ------
+    ValueError
+        If the project or model is invalid.
+    """
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise ValueError("threat model identifier is required")
+    with closing(sqlite3.connect(saved.database.absolute().as_uri() + "?mode=rw", uri=True)) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            _validate_project_identity(db, saved)
+            models = product_store.read_threat_models(db)
+            selected = [model for model in models if model.model_id == model_id]
+            if not selected:
+                raise ValueError("unknown threat model")
+            if any(model.rtos != saved.snapshot["rtos"] for model in selected):
+                raise ValueError("threat model RTOS does not match the project")
+            db.execute(
+                f"CREATE TABLE IF NOT EXISTS {_THREAT_SELECTION} "
+                "(singleton INTEGER PRIMARY KEY CHECK (singleton = 1), model_id TEXT NOT NULL)"
+            )
+            rows = db.execute(f"SELECT singleton FROM {_THREAT_SELECTION}").fetchall()
+            if len(rows) > 1 or (rows and rows[0][0] != 1):
+                raise ValueError("invalid project threat model selection")
+            db.execute(
+                f"INSERT INTO {_THREAT_SELECTION} VALUES (1, ?) "
+                "ON CONFLICT(singleton) DO UPDATE SET model_id = excluded.model_id",
+                (model_id,),
+            )
+            return max(selected, key=lambda model: model.version)
 
 
 class Projects:

@@ -5,6 +5,7 @@
 
 import asyncio
 import base64
+from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
@@ -107,7 +108,7 @@ from .project_firmware import (
     project_firmware_functions,
     project_firmware_inventory,
 )
-from .projects import Projects, SavedProject
+from .projects import Projects, SavedProject, current_threat_model, select_threat_model
 from .project_screen import ProjectPanel
 from .rpc import JsonRpcClient, RpcError
 from .reverse_screen import ReversePanel
@@ -1426,6 +1427,50 @@ class SilicoreDashboardApp(App[None]):
                 },
                 indent=2,
             )
+        if args[:1] in (["--show-threats-model"], ["--select-threat-model"]):
+            selecting = args[0] == "--select-threat-model"
+            if len(args) != (2 if selecting else 1):
+                raise ValueError(
+                    "Usage: project --show-threats-model | project --select-threat-model ID"
+                )
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("load a named project first")
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or (self.is_running and self.query_one(ReversePanel).busy)
+            ):
+                raise StoreError("wait for the current operation before accessing the threat model")
+            self._audit_transition = True
+            operation = self._begin_manual(shlex.join(["project", *args])) if selecting else None
+            try:
+                model = (
+                    await asyncio.to_thread(select_threat_model, saved, args[1])
+                    if selecting
+                    else await asyncio.to_thread(current_threat_model, saved)
+                )
+                result: JsonObject = {
+                    "project": saved.name,
+                    "model": None if model is None else asdict(model),
+                    "selection": "latest revision of selected model",
+                    "limitation": "Assumptions only; target state and task identity are not verified.",
+                }
+                if model is None:
+                    result["unavailable_reason"] = (
+                        "no threat model selected; use project --select-threat-model ID"
+                    )
+                if operation is not None:
+                    self._finish_manual(operation, "ok", {"threat_model_selection": result})
+                return json.dumps(result, indent=2)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                if operation is not None:
+                    self._finish_manual(operation, "error", {"message": str(error)})
+                raise
+            finally:
+                self._audit_transition = False
         if args[:1] == ["--firmware-review"]:
             if len(args) not in (2, 3):
                 raise ValueError("Usage: project --firmware-review LINK_ID [FUNCTION_ADDRESS]")
@@ -1572,6 +1617,7 @@ class SilicoreDashboardApp(App[None]):
         if len(args) not in (2, 3) or args[0] not in {"--create", "--load", "--reload"}:
             raise ValueError(
                 "Usage: project --list | --show | --load NAME | --reload NAME | "
+                "--show-threats-model | --select-threat-model ID | "
                 "--create NAME VERSION | "
                 "--import-llm FILE | --firmware | "
                 "--firmware-import KIND COMPONENT ARTIFACT | "
@@ -2567,6 +2613,8 @@ def _help_text(
             "  project --create NAME VERSION  Create a named project from the loaded RTOS project."
         ),
         Text("  project --list | --show | --load NAME  List, inspect and reopen projects offline."),
+        Text("  project --show-threats-model  Show the selected threat model's latest revision."),
+        Text("  project --select-threat-model ID  Select a model for this project."),
         Text(
             "  project --reload NAME  Reload the RTOS project and revalidate saved source access."
         ),

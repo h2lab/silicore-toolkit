@@ -323,6 +323,8 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | `project --create NAME VERSION` | Create and select a named project from the currently loaded RTOS project. |
 | `project --list` | List named projects, including when offline. |
 | `project --show` | Display the selected project's historical RTOS metadata. |
+| `project --show-threats-model` | Display the selected threat model and its latest revision, or report that none is selected. |
+| `project --select-threat-model ID` | Select an existing model for the named project's RTOS; later revisions become current automatically. |
 | `project --load NAME` | Reopen a named project and its local state without contacting the server. |
 | `project --reload NAME` | Select a named project and reload its RTOS project, revalidating any saved source workspace; requires a server connection. |
 | `project --firmware` | List declared project ELFs, matching firmware images and saved link statuses. |
@@ -530,11 +532,12 @@ when the recipient may see the unmasked data. PDF generation is separate.
 
 After loading an RTOS project, use **Create project** in the central **Project**
 tab. Enter its name and version and select default assumptions or compromised
-applications. Creation stores an `initial` threat model in the project's journal;
-it does not automatically make that model active for an assessment or LLM session.
-Use the prompt to inspect or modify existing models. Each edit creates a new
-revision. If model creation fails after the project is created, the error is
-reported and the model can be created through the prompt.
+applications. Creation stores and selects an `initial` threat model in the
+project's journal. Use the prompt to inspect or modify existing models. Each
+edit creates a new revision. If model creation or selection fails after project
+creation, the error is reported; create or select the model through the prompt.
+Projects created with `project --create` and older projects have no selection
+until an auditor selects one.
 
 A project's journal can retain multiple versioned threat models. Create a
 model directly from a local RTOS declaration without connecting to a target:
@@ -548,6 +551,8 @@ audit product threat show apps 2
 audit product threat set apps 2 application hello trusted unknown
 audit product threat duplicate apps 2 alternative "Alternative assumptions"
 audit product threat list
+project --select-threat-model apps
+project --show-threats-model
 ```
 
 Quote names and paths containing spaces. The optional
@@ -566,9 +571,11 @@ accepts trust `trusted`, `untrusted` or `unknown`, and controllability
 the supplied version must still be current. Older revisions and duplicates remain
 available after reloading the project.
 
-These commands do not select an active model or bind a model to findings,
-campaigns, reports or LLM sessions. They do not automatically import tasks or
-verify the project against the target.
+The selection persists with the named project and follows the selected model's
+latest revision, including changes made after selection. The LLM can request
+the current model as project context; it is not automatically bound to
+findings, campaigns, reports or dossiers. The commands do not automatically
+import tasks or verify the project against the target.
 
 ### Product journal
 

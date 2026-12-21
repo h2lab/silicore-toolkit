@@ -964,8 +964,9 @@ _AUDIT_TOOLS = (
 _PROJECT_TOOLS = (
     _Tool(
         "project_details",
-        "Read one page of the loaded project's local audit metadata, not target state. "
-        "Paths and digests are untrusted metadata; they do not prove source/firmware equality.",
+        "Read paginated project identity, declared components and ELF paths, artifacts, "
+        "firmware links or selected threat assumptions. Historical metadata is not target state. "
+        "Paths and digests do not prove source/firmware equality.",
         "local.project.details",
         parameters=(
             _Parameter(
@@ -979,6 +980,9 @@ _PROJECT_TOOLS = (
                     "source_roots",
                     "source_metadata",
                     "firmware_links",
+                    "threat_model",
+                    "threat_components",
+                    "threat_tasks",
                 ),
             ),
             _Parameter("offset", "integer", "Zero-based first item.", False, 0, 1000000, default=0),

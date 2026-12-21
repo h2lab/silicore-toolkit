@@ -205,5 +205,17 @@ class ProjectPanel(Vertical):
                 f"project {name} was created, but its initial policy failed: {error}; "
                 "create it via the prompt"
             ) from error
+        if self._saved_project() is not saved or self._product_path() != product:
+            raise ValueError(
+                f"project {name} and model initial were created, but the project changed; "
+                "select the model via the prompt"
+            )
+        try:
+            await self._manage(["--select-threat-model", "initial"])
+        except (OSError, ValueError, StoreError, sqlite3.Error, RpcError) as error:
+            raise ValueError(
+                f"project {name} and model initial were created, but selection failed: {error}; "
+                "select it via the prompt"
+            ) from error
         if await self.refresh_project():
-            self._status("Project and initial model saved. Assumptions are not verified facts.")
+            self._status("Project and initial model selected. Assumptions are not verified facts.")

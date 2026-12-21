@@ -280,6 +280,28 @@ def _read_threat_models(db: sqlite3.Connection) -> tuple[ThreatModel, ...]:
     return tuple(models)
 
 
+def read_threat_models(db: sqlite3.Connection) -> tuple[ThreatModel, ...]:
+    """Validate a product and read its threat models in the caller's transaction.
+
+    Parameters
+    ----------
+    db : sqlite3.Connection
+        Open journal connection with a transaction controlled by the caller.
+
+    Returns
+    -------
+    tuple[ThreatModel, ...]
+        Validated revisions ordered by identifier and revision.
+
+    Raises
+    ------
+    ValueError
+        If the product journal or a stored revision is invalid.
+    """
+    _read(db)
+    return _read_threat_models(db)
+
+
 def load_threat_models(path: Path) -> tuple[ThreatModel, ...]:
     """Read all model revisions from a product journal, including legacy journals.
 
@@ -300,5 +322,4 @@ def load_threat_models(path: Path) -> tuple[ThreatModel, ...]:
     """
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
-        _read(db)
-        return _read_threat_models(db)
+        return read_threat_models(db)

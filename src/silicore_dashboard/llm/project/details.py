@@ -5,13 +5,13 @@
 
 import json
 import sqlite3
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from silicore_dashboard.analysis import AnalysisError
 from silicore_dashboard.audit import ProjectContext, _json_object
 from silicore_dashboard.llm.contracts import JsonObject, JsonValue, ToolResult
 from silicore_dashboard.project_firmware import project_firmware_inventory
-from silicore_dashboard.projects import SavedProject
+from silicore_dashboard.projects import SavedProject, current_threat_model
 
 MAX_PROJECT_DETAILS_BYTES = 8192
 
@@ -31,7 +31,7 @@ def project_details(
     project : ProjectContext or None
         Active transferred project, if available.
     section : str
-        One of identity, components, artifacts, source_roots, source_metadata or firmware_links.
+        Project identity, component, artifact, source, firmware-link or threat-model section.
     offset : int
         Zero-based index of the first item.
     limit : int
@@ -59,6 +59,9 @@ def project_details(
             "source_roots",
             "source_metadata",
             "firmware_links",
+            "threat_model",
+            "threat_components",
+            "threat_tasks",
         )
         or isinstance(offset, bool)
         or not isinstance(offset, int)
@@ -68,6 +71,55 @@ def project_details(
         or not 1 <= limit <= 10
     ):
         raise ValueError("invalid project details section or page bounds")
+    if section in ("threat_model", "threat_components", "threat_tasks"):
+        if saved_project is None:
+            return {"section": section, "unavailable_reason": "no named project is selected"}
+        try:
+            model = current_threat_model(saved_project)
+        except (OSError, sqlite3.Error) as error:
+            raise ValueError(
+                f"cannot inspect project threat model ({type(error).__name__})"
+            ) from error
+        if model is None:
+            return {
+                "section": section,
+                "unavailable_reason": "no threat model selected; ask the auditor to select one",
+            }
+        metadata: JsonObject = {
+            "model_id": model.model_id,
+            "model_version": model.version,
+            "limitation": (
+                "Project assumptions only; task identity, compromise and target state are "
+                "not verified. Selection does not bind an audit dossier."
+            ),
+        }
+        if section == "threat_model":
+            threat_items: list[JsonValue] = [
+                {
+                    "model_id": model.model_id,
+                    "version": model.version,
+                    "name": model.name,
+                    "rtos": model.rtos,
+                    "declaration_name": model.declaration_name,
+                    "declaration_sha256": model.declaration_sha256,
+                    "component_count": len(model.components),
+                    "task_count": len(model.tasks),
+                }
+            ]
+        elif section == "threat_components":
+            threat_items = [
+                _json_object(asdict(item), "threat component") for item in model.components
+            ]
+        else:
+            threat_items = [_json_object(asdict(item), "threat task") for item in model.tasks]
+        return _page(
+            section,
+            offset,
+            limit,
+            len(threat_items),
+            threat_items[offset : offset + limit],
+            metadata=metadata,
+        )
     if section == "firmware_links":
         if saved_project is None:
             return {"section": section, "unavailable_reason": "no named project is selected"}
@@ -81,16 +133,26 @@ def project_details(
         total = len(links)
         items = links[offset : offset + limit]
     elif project is None:
-        return {
-            "section": section,
-            "unavailable_reason": "no active transferred project; saved sources are not authorized",
-        }
+        if saved_project is None or section in ("source_roots", "source_metadata"):
+            return {
+                "section": section,
+                "unavailable_reason": (
+                    "no active transferred project; saved sources are not authorized"
+                ),
+            }
+        return _saved_details(saved_project, section, offset, limit)
     else:
-        return _active_details(project, section, offset, limit)
+        return _active_details(project, section, offset, limit, saved_project)
     return _page(section, offset, limit, total, items)
 
 
-def _active_details(project: ProjectContext, section: str, offset: int, limit: int) -> JsonObject:
+def _active_details(
+    project: ProjectContext,
+    section: str,
+    offset: int,
+    limit: int,
+    saved_project: SavedProject | None,
+) -> JsonObject:
     workspace = project.source_workspace
     if section in ("source_roots", "source_metadata") and workspace is None:
         return {
@@ -102,6 +164,7 @@ def _active_details(project: ProjectContext, section: str, offset: int, limit: i
         items = [
             {
                 "rtos": project.rtos,
+                "dashboard_project": None if saved_project is None else saved_project.name,
                 "name": project.description.name,
                 "version": project.description.version,
                 "local_root": project.local_root,
@@ -141,7 +204,49 @@ def _active_details(project: ProjectContext, section: str, offset: int, limit: i
     return _page(section, offset, limit, total, items)
 
 
-def _page(section: str, offset: int, limit: int, total: int, items: list[JsonValue]) -> JsonObject:
+def _saved_details(saved: SavedProject, section: str, offset: int, limit: int) -> JsonObject:
+    snapshot = saved.snapshot
+    if section == "identity":
+        items: list[JsonValue] = [
+            {
+                "dashboard_project": saved.name,
+                "rtos": snapshot.get("rtos"),
+                "name": snapshot.get("name"),
+                "version": snapshot.get("version"),
+                "local_root": snapshot.get("local_root"),
+                "server_path": snapshot.get("server_path"),
+                "loaded_at": snapshot.get("loaded_at"),
+            }
+        ]
+    else:
+        value = snapshot.get(section)
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            raise ValueError("invalid saved project metadata")
+        items = value
+    return _page(
+        section,
+        offset,
+        limit,
+        len(items),
+        items[offset : offset + limit],
+        metadata={
+            "limitation": (
+                "Historical project metadata; source access is not restored and target identity "
+                "is not verified."
+            )
+        },
+    )
+
+
+def _page(
+    section: str,
+    offset: int,
+    limit: int,
+    total: int,
+    items: list[JsonValue],
+    *,
+    metadata: JsonObject | None = None,
+) -> JsonObject:
     selected: list[JsonValue] = []
     page: JsonObject = {
         "section": section,
@@ -156,6 +261,12 @@ def _page(section: str, offset: int, limit: int, total: int, items: list[JsonVal
         page["limitation"] = (
             "Historical associations do not verify target identity or source build provenance."
         )
+    if metadata is not None:
+        page.update(metadata)
+    if len(json.dumps({"result": page, "truncated": False}, ensure_ascii=True)) > (
+        MAX_PROJECT_DETAILS_BYTES
+    ):
+        raise ValueError("project metadata exceeds the 8192-byte result limit")
     for item in items:
         selected.append(item)
         page["has_more"] = offset + len(selected) < total

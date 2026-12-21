@@ -28,7 +28,7 @@ from silicore_audit import store
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.project import ProjectLoadError, load_project, supported_project_types
 from silicore_dashboard.project_screen import ProjectPanel
-from silicore_dashboard.projects import Projects
+from silicore_dashboard.projects import Projects, current_threat_model
 from silicore_dashboard.llm.store import ContextStore, StoreError
 from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, project_manifest
@@ -374,6 +374,8 @@ def test_project_tab_creates_initial_policy_and_reloads_project(
             assert database.exists()
             first = store.load_threat_models(database)[0]
             assert first.model_id == "initial"
+            assert app._saved_project is not None
+            assert current_threat_model(app._saved_project) == first
             assert first.components[0].trust == "trusted"
             assert first.components[2].controllability == control
             assert not app.query("#project-component-section")
@@ -383,6 +385,9 @@ def test_project_tab_creates_initial_policy_and_reloads_project(
             )
             assert store.load_threat_models(database)[-1].version == 2
             assert store.load_threat_models(database)[-1].components[2].trust == "trusted"
+            shown = json.loads(await app._manage_project(["--show-threats-model"]))
+            assert shown["model"]["model_id"] == "initial"
+            assert shown["model"]["version"] == 2
             app._audit.clear_project()
             tabs.active = "project-tab"
             await app.query_one(ProjectPanel).refresh_project()
@@ -428,6 +433,43 @@ def test_project_creation_reports_initial_policy_failure(
             assert "create it via the prompt" in status
             assert app._saved_project is not None
             assert store.load_threat_models(app._saved_project.database) == ()
+
+    asyncio.run(exercise())
+
+
+def test_project_creation_reports_initial_selection_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._audit.set_project(loaded)
+        async with app.run_test(size=(160, 55)) as pilot:
+            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
+            await pilot.pause()
+            panel = app.query_one(ProjectPanel)
+            manage = panel._manage
+
+            async def fail_selection(args: list[str]) -> str:
+                if args[0] == "--select-threat-model":
+                    raise ValueError("selection failed")
+                return await manage(args)
+
+            panel._manage = fail_selection
+            app.query_one("#project-create-section", Collapsible).collapsed = False
+            app.query_one("#project-managed-name", Input).value = "device"
+            app.query_one("#project-managed-version", Input).value = "1"
+            app.query_one("#project-managed-create", Button).press()
+            await pilot.pause(0.3)
+            status = str(app.query_one("#project-status", Static).render())
+            assert "model initial were created, but selection failed" in status
+            assert app._saved_project is not None
+            assert store.load_threat_models(app._saved_project.database)[0].model_id == "initial"
+            assert current_threat_model(app._saved_project) is None
 
     asyncio.run(exercise())
 
