@@ -10,11 +10,21 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+from threading import Event
 from unittest.mock import Mock
 
 from elftools.elf.elffile import ELFFile
 import pytest
-from textual.widgets import Button, Collapsible, Input, RichLog, Select, TabbedContent
+from textual.widgets import (
+    Button,
+    Checkbox,
+    Collapsible,
+    Input,
+    RichLog,
+    Select,
+    Static,
+    TabbedContent,
+)
 
 from silicore_audit import store
 from silicore_audit.model import ElfAnalysisEvidence
@@ -22,13 +32,14 @@ from silicore_dashboard.analysis import save_analysis_result
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.audit import ProjectContext
 from silicore_dashboard.audit_report import make_report, write_report
-from silicore_dashboard.firmware import FirmwareWorkspace, firmware_input_digest
-from silicore_dashboard.llm.store import ContextStore
+from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
+from silicore_dashboard.llm.store import ContextStore, StoreError
 from silicore_dashboard.llm.project.details import project_details
 from silicore_dashboard.project import load_project
 from silicore_dashboard.product_audit import _tools
 from silicore_dashboard.project_firmware import project_firmware_functions
 from silicore_dashboard.projects import Projects
+from silicore_dashboard.reverse_screen import ReversePanel
 from test_analysis import _analysis_result
 from test_audit import FakeRpc, _responses
 from test_firmware import _minimal_elf
@@ -355,6 +366,209 @@ def test_linked_functions_and_instruction_from_project_form(tmp_path: Path) -> N
             await click("#project-firmware-correlate")
             project = store.load(projects.root / "device" / "project.sqlite")
             assert project.report()["history"][0]["action"]["project_link_id"] == 1
+            await click("#project-firmware-review")
+            panel = app.query_one(ReversePanel)
+            assert app.query_one("#central-tabs", TabbedContent).active == "reverse-tab-symbols"
+            assert panel._snapshot is not None
+            assert app.query_one("#reverse-function", Select).value == 0x8001000
+
+    asyncio.run(workflow())
+
+
+def test_linked_reverse_review_offline_and_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    elf = "output/build/camelot_private/hello.elf"
+    (root / elf).write_bytes(_minimal_elf())
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    projects = Projects(tmp_path / "projects")
+
+    async def workflow() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._projects = projects
+        app._audit.set_project(loaded)
+        async with app.run_test(size=(160, 85)) as pilot:
+            await pilot.pause()
+            await app._manage_project(["--create", "device", "1"])
+            image = FirmwareWorkspace(projects.root / "device" / "firmware").import_image(
+                root / elf
+            )
+            analysis = _analysis_result(image, firmware_input_digest(image))
+            analysis["functions"] = [
+                {
+                    "start": address,
+                    "end": address + 4,
+                    "name": f"function_{address:x}",
+                    "instructions": [],
+                    "memory_references": [],
+                    "calls": [],
+                    "basic_blocks": [],
+                }
+                for address in (0x8001000, 0x8002000)
+            ]
+            save_analysis_result(image, "ghidra", analysis)
+            args = ["application", "hello", elf, image.image_id]
+            link = json.loads(await app._manage_project(["--firmware-link", *args, "ghidra"]))
+            empty = json.loads(await app._manage_project(["--firmware-link", *args]))
+            await app._manage_project(["--load", "device"])
+            app.client.request = Mock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+            assert app._audit.project is None
+            panel = app.query_one(ReversePanel)
+            app.query_one("#reverse-svd", Input).value = str(tmp_path / "nonexistent.svd")
+            app.query_one("#reverse-target-svd", Checkbox).value = True
+            app.query_one("#reverse-indirect", Checkbox).value = True
+            app.query_one("#reverse-function-filter", Input).value = "not a function"
+            saved = app._saved_project
+            assert saved is not None
+            with ContextStore(saved.database) as journal:
+                snapshot = await app._audit.refresh(FakeRpc(_responses()), detailed_svd=True)
+                journal.start_audit("Review", snapshot.to_json())
+                app._audit_journal = journal
+                await app._execute_manual_command(
+                    f"project --firmware-review {link['id']} 0x8002000"
+                )
+                assert panel._snapshot is not None
+                assert panel._snapshot.image.image_id == image.image_id
+                assert panel._snapshot.result_sha256 == link["analysis_sha256"]
+                assert panel._snapshot.profile is None
+                assert app.query_one("#reverse-function", Select).value == 0x8002000
+                assert not app.query_one("#reverse-target-svd", Checkbox).value
+                assert not app.query_one("#reverse-indirect", Checkbox).value
+                assert not app.query_one("#reverse-svd", Input).value
+                assert panel._project_link is not None
+                assert panel._project_link[1]["id"] == link["id"]
+                context = app.query_one("#reverse-link-context", Static)
+                assert "association #1" in str(context.render())
+                tabs = app.query_one("#central-tabs", TabbedContent)
+                tabs.active = "reverse-tab-image"
+                await pilot.pause()
+                image_text = "\n".join(
+                    line.text for line in app.query_one("#reverse-image-view", RichLog).lines
+                )
+                assert link["artifact_sha256"] in image_text
+                assert link["analysis_sha256"] in image_text
+                tabs.active = "reverse-tab-symbols"
+                await pilot.resize_terminal(80, 24)
+                await pilot.pause()
+                tabs.active = "reverse-tab-image"
+                await pilot.pause()
+                tabs.active = "reverse-tab-symbols"
+                await pilot.pause()
+                assert context.region.height == 1
+                details = app.query_one("#reverse-functions-view", RichLog)
+                viewport = app.query_one("#panels").scrollable_content_region
+                pane = app.query_one("#reverse-tab-symbols").scrollable_content_region
+                assert details.region.intersection(viewport).intersection(pane).height >= 2
+                await pilot.resize_terminal(160, 85)
+                await pilot.pause()
+                metadata, events = journal.read_audit()
+                assert any(
+                    event["kind"] == "manual_result"
+                    and "project_firmware_review" in event["payload"]["data"]
+                    for event in events
+                )
+                write_report(tmp_path / "review.json", make_report(metadata, events, None))
+                journal.stop_audit({})
+                app._audit_journal = None
+            previous = panel._snapshot
+            with pytest.raises(ValueError, match="no selected analysis"):
+                await app._manage_project(["--firmware-review", str(empty["id"])])
+            with pytest.raises(ValueError, match="absent or ambiguous"):
+                await app._manage_project(["--firmware-review", str(link["id"]), "0x12"])
+            assert panel._snapshot is previous
+            (root / elf).write_bytes(b"changed")
+            with pytest.raises(ValueError, match="stale_artifact"):
+                await app._manage_project(["--firmware-review", str(link["id"])])
+            with ContextStore(saved.database) as journal:
+                panel._journal = lambda: journal
+                with pytest.raises(ValueError, match="stale_artifact"):
+                    await panel._save_symbol()
+                panel._journal = None
+            (root / elf).write_bytes(_minimal_elf())
+            analysis["program"]["name"] = "replacement"  # type: ignore[index]
+            save_analysis_result(image, "ghidra", analysis)
+            with pytest.raises(ValueError, match="analysis is not current: changed"):
+                await app._manage_project(["--firmware-review", str(link["id"])])
+            analysis["program"]["name"] = "firmware"  # type: ignore[index]
+            save_analysis_result(image, "ghidra", analysis)
+
+            import silicore_dashboard.reverse_screen as reverse_screen
+
+            load = reverse_screen.load_reverse_snapshot
+
+            def replace_during_load(*args: object) -> object:
+                snapshot = load(*args)  # type: ignore[arg-type]
+                analysis["program"]["name"] = "changed during opening"  # type: ignore[index]
+                save_analysis_result(image, "ghidra", analysis)
+                return snapshot
+
+            with monkeypatch.context() as patch:
+                patch.setattr(reverse_screen, "load_reverse_snapshot", replace_during_load)
+                with pytest.raises(ValueError, match="analysis is not current: changed"):
+                    await app._manage_project(["--firmware-review", str(link["id"])])
+            assert panel._snapshot is previous
+            analysis["program"]["name"] = "firmware"  # type: ignore[index]
+            save_analysis_result(image, "ghidra", analysis)
+
+            entered, release = Event(), Event()
+            check_link = reverse_screen.current_project_firmware_link
+
+            def blocked_link(*args: object, **kwargs: object) -> object:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release association check")
+                return check_link(*args, **kwargs)  # type: ignore[arg-type]
+
+            with monkeypatch.context() as patch:
+                patch.setattr(reverse_screen, "current_project_firmware_link", blocked_link)
+                task = asyncio.create_task(
+                    app._manage_project(["--firmware-review", str(link["id"])])
+                )
+                try:
+                    assert await asyncio.to_thread(entered.wait, 10)
+                    with pytest.raises(StoreError, match="current operation"):
+                        await app._manage_project(["--load", "device"])
+                    app._saved_project = replace(saved)
+                finally:
+                    release.set()
+                with pytest.raises(ValueError, match="project or firmware association changed"):
+                    await task
+                app._saved_project = saved
+            assert panel._snapshot is previous
+
+            entered, release = Event(), Event()
+            list_images = panel._workspace.list_images
+            first = True
+
+            def slow_refresh() -> tuple[FirmwareImage, ...]:
+                nonlocal first
+                if first:
+                    first = False
+                    entered.set()
+                    if not release.wait(10):
+                        raise TimeoutError("test did not release image refresh")
+                    return ()
+                return list_images()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(panel._workspace, "list_images", slow_refresh)
+                refresh = asyncio.create_task(panel.refresh_images())
+                try:
+                    assert await asyncio.to_thread(entered.wait, 10)
+                    await app._manage_project(["--firmware-review", str(link["id"])])
+                finally:
+                    release.set()
+                await refresh
+            assert panel._snapshot is not None
+            assert app.query_one("#reverse-image", Select).value == image.image_id
+            await panel._load()
+            assert panel._snapshot is not None and panel._project_link is None
+            image.directory.rename(tmp_path / "removed-image")
+            with pytest.raises(ValueError, match="missing_image"):
+                await app._manage_project(["--firmware-review", str(link["id"])])
+            app.client.request.assert_not_called()  # type: ignore[attr-defined]
 
     asyncio.run(workflow())
 

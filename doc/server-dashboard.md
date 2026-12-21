@@ -341,6 +341,7 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | `project --firmware` | List declared project ELFs, matching firmware images and saved link statuses. |
 | `project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]` | Record an explicit ELF/image association and optionally bind a saved analysis snapshot. |
 | `project --firmware-functions LINK_ID [OFFSET]` | List a page of functions from the association's unchanged analysis. |
+| `project --firmware-review LINK_ID [FUNCTION_ADDRESS]` | Open the exact linked analysis in the interactive reverse view. |
 | `project --import-llm FILE` | Explicitly import a legacy conversation journal into the selected project's empty conversation journal. |
 
 For example:
@@ -414,6 +415,7 @@ To navigate from an association to functions and attach a specific instruction:
 
 ```text
 project --firmware-functions LINK_ID
+project --firmware-review LINK_ID [FUNCTION_ADDRESS]
 audit product attach project-correlate LINK_ID FUNCTION_ADDRESS INSTRUCTION_ADDRESS
 ```
 
@@ -429,6 +431,15 @@ instruction/DWARF details. None of these links proves execution or a source buil
 The agent can request `project_firmware_functions` for paginated function names
 after auditor approval, including after offline project reload; it uses the
 recorded analysis rather than a replacement.
+
+The linked reverse review is also available from the selected association in
+**Project**. It revalidates the association and displays its project, component
+and digests. An optional function address must identify exactly one function.
+Opening uses static analysis only: it clears previous SVD selections and does
+not contact the target or authorize source access. The displayed review is a
+snapshot and may subsequently become stale; its association is checked again
+before saving or exporting annotations. Loading an image manually opens a
+separate review without project-link provenance.
 
 Older conversation journals are not imported automatically. After selecting a
 new project, use `project --import-llm FILE` or the button in the **Project**

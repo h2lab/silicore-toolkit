@@ -102,7 +102,11 @@ class ProjectPanel(Vertical):
                     value="0", placeholder="Function page offset", id="project-firmware-offset"
                 )
                 yield Button("Show associated functions", id="project-firmware-functions")
-                yield Input(placeholder="Function address", id="project-firmware-function")
+                yield Input(
+                    placeholder="Function address (optional for review)",
+                    id="project-firmware-function",
+                )
+                yield Button("Open linked reverse review", id="project-firmware-review")
                 yield Input(placeholder="Instruction address", id="project-firmware-instruction")
                 yield Input(placeholder="Local SVD path (optional)", id="project-firmware-svd")
                 yield Input(
@@ -476,6 +480,7 @@ class ProjectPanel(Vertical):
         if action in (
             "project-firmware-attach",
             "project-firmware-functions",
+            "project-firmware-review",
             "project-firmware-correlate",
         ):
             saved = self._saved_project()
@@ -491,6 +496,14 @@ class ProjectPanel(Vertical):
                 view.clear()
                 view.write(format_structure(json.loads(result)))
                 self._status("Static analysis only; function names do not prove execution.")
+                return
+            if action == "project-firmware-review":
+                args = ["--firmware-review", selected]
+                function = self.query_one("#project-firmware-function", Input).value.strip()
+                if function:
+                    args.append(function)
+                await self._manage(args)
+                self._status("Linked review opened without target access.")
                 return
             args = ["attach", "project-firmware", selected]
             if action == "project-firmware-correlate":

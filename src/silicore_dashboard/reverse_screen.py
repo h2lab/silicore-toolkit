@@ -54,6 +54,7 @@ from .reverse import (
     verify_reverse_snapshot,
 )
 from .rpc import RpcError
+from .project_firmware import current_project_firmware_link
 from .project_screen import ProductCommand, ProjectCommand, ProjectPanel
 from .projects import SavedProject
 
@@ -73,6 +74,7 @@ class ReversePanel(Vertical):
     ReversePanel .reverse-row { height: 3; }
     ReversePanel .reverse-count { height: 1; }
     ReversePanel #reverse-status { height: auto; min-height: 1; max-height: 3; }
+    ReversePanel #reverse-link-context { height: 1; display: none; overflow: hidden; }
     ReversePanel #reverse-settings { height: auto; }
     ReversePanel #reverse-symbol-editor { height: auto; }
     """
@@ -112,6 +114,8 @@ class ReversePanel(Vertical):
         self._images: tuple[FirmwareImage, ...] = ()
         self._image: FirmwareImage | None = None
         self._snapshot: ReverseSnapshot | None = None
+        self._project_link: tuple[SavedProject, JsonObject] | None = None
+        self._image_generation = 0
         self._proposals: list[tuple[FunctionHardwareAssessment, int]] = []
         self._evidence: list[tuple[str, str]] = []
         self._evidence_page = 0
@@ -243,6 +247,7 @@ class ReversePanel(Vertical):
                     self._project_manage,
                     self._saved_project,
                 )
+        yield Static("", id="reverse-link-context", markup=False)
         yield Static("Select an image in Firmware.", id="reverse-status", markup=False)
 
     async def on_mount(self) -> None:
@@ -254,8 +259,14 @@ class ReversePanel(Vertical):
         """Return whether a local review operation is running."""
         return self._busy
 
+    @property
+    def has_linked_review(self) -> bool:
+        """Return whether the current review retains project-link provenance."""
+        return self._project_link is not None
+
     async def project_changed(self) -> None:
         """Discard UI selections from the previous project and reload its workspace."""
+        self._image_generation += 1
         self._clear_review()
         self.query_one(ProjectPanel).project_changed()
         self._journal_persistent = True
@@ -267,10 +278,14 @@ class ReversePanel(Vertical):
     async def _refresh_images(self) -> bool:
         selector = self.query_one("#reverse-image", Select)
         selected = selector.value
+        generation = self._image_generation
         try:
             images = tuple(await asyncio.to_thread(self._workspace.list_images))
         except (OSError, ValueError) as error:
-            self._status(f"Cannot list images: {error}")
+            if generation == self._image_generation:
+                self._status(f"Cannot list images: {error}")
+            return False
+        if generation != self._image_generation:
             return False
         self._images = images
         selector.set_options([(item.image_id, item.image_id) for item in images])
@@ -278,14 +293,18 @@ class ReversePanel(Vertical):
             selector.value = selected
         elif self._snapshot is not None:
             self._clear_review()
-        self._status(f"{len(images)} image(s) in {self._workspace.root}")
+        self._status(
+            f"{len(images)} image(s)"
+            if self._project_link is not None
+            else f"{len(images)} image(s) in {self._workspace.root}"
+        )
         return True
 
     async def refresh_images(
         self, image_id: str | None = None, analysis_ready: bool = False
     ) -> None:
         """Refresh images and select a newly acquired image if none is selected."""
-        if not await self._refresh_images():
+        if self._busy or not await self._refresh_images():
             return
         selector = self.query_one("#reverse-image", Select)
         if (
@@ -435,12 +454,134 @@ class ReversePanel(Vertical):
             "Static evidence does not establish runtime execution."
         )
 
+    async def open_project_firmware(
+        self, saved: SavedProject, link_id: int, function_address: int | None = None
+    ) -> JsonObject:
+        """Open an explicitly linked static analysis without contacting the target.
+
+        Parameters
+        ----------
+        saved : SavedProject
+            Currently selected project.
+        link_id : int
+            Association whose inputs and provider result must be current.
+        function_address : int or None
+            Optional exact function start address.
+
+        Returns
+        -------
+        JsonObject
+            Verified association and selected project identity.
+
+        Raises
+        ------
+        ValueError
+            If the selection, project, or analysis is invalid or changes during loading.
+        """
+        if self._busy or self._project_changing():
+            raise ValueError("wait for the current project or review operation")
+        self._busy = True
+        self._image_generation += 1
+        try:
+            if self._saved_project() is not saved or self._workspace.root != saved.firmware:
+                raise ValueError("project changed; reload the association")
+            link = await asyncio.to_thread(
+                current_project_firmware_link, saved, link_id, require_analysis=True
+            )
+            image_id, provider = link.get("image_id"), link.get("provider")
+            if not isinstance(image_id, str) or not isinstance(provider, str):
+                raise ValueError("invalid project firmware link identity")
+            images = tuple(await asyncio.to_thread(self._workspace.list_images))
+            image = next((item for item in images if item.image_id == image_id), None)
+            if image is None:
+                raise ValueError("project firmware image is unavailable")
+            snapshot = await asyncio.to_thread(load_reverse_snapshot, image, provider, None, None)
+            if (
+                snapshot.analysis.image_id != image_id
+                or snapshot.analysis.provider != provider
+                or snapshot.analysis.sha256 != link.get("artifact_sha256")
+                or snapshot.result_sha256 != link.get("analysis_sha256")
+            ):
+                raise ValueError("project firmware analysis changed; reload the association")
+            if (
+                function_address is not None
+                and sum(
+                    function.start == function_address for function in snapshot.analysis.functions
+                )
+                != 1
+            ):
+                raise ValueError("function address is absent or ambiguous in the linked analysis")
+            annotations = await asyncio.to_thread(read_annotations, snapshot)
+            current = await asyncio.to_thread(
+                current_project_firmware_link, saved, link_id, require_analysis=True
+            )
+            if self._saved_project() is not saved or self._project_changing() or current != link:
+                raise ValueError("project or firmware association changed during review loading")
+            self._clear_review()
+            try:
+                self._images = images
+                selector = self.query_one("#reverse-image", Select)
+                with self.prevent(Select.Changed):
+                    selector.set_options([(item.image_id, item.image_id) for item in images])
+                    selector.value = image_id
+                self.query_one("#reverse-provider", Input).value = provider
+                self.query_one("#reverse-svd", Input).value = ""
+                self.query_one("#reverse-target-svd", Checkbox).value = False
+                self.query_one("#reverse-indirect", Checkbox).value = False
+                self.query_one("#reverse-function-filter", Input).value = ""
+                self._image = image
+                self._snapshot = snapshot
+                self._project_link = (saved, link)
+                self._refresh_symbols()
+                self._refresh_conclusions()
+                self._render_review(snapshot, annotations)
+                self._write(
+                    "#reverse-image-view",
+                    "Project association verified on opening:\n"
+                    + format_structure({"project": saved.name, **link}),
+                )
+                if function_address is not None:
+                    self.query_one("#reverse-function", Select).value = function_address
+                    self._render_function()
+                self._refresh_journal()
+                self.query_one("#reverse-settings", Collapsible).collapsed = True
+                self.query_one("#reverse-link-context", Static).update(
+                    f"Snapshot may be stale · Project {saved.name} · association #{link_id} · "
+                    f"{link['kind']}/{link['component']} (details in Firmware)"
+                )
+                self.query_one("#reverse-link-context", Static).display = True
+                self._status("Linked static analysis loaded without SVD or target access.")
+                self.query_one("#central-tabs", TabbedContent).active = "reverse-tab-symbols"
+            except (OSError, ValueError, StoreError, sqlite3.Error):
+                self._clear_review()
+                raise
+            return {"project": saved.name, **link}
+        finally:
+            self._busy = False
+
+    async def _verify_project_link(self) -> None:
+        if self._project_link is None:
+            return
+        saved, link = self._project_link
+        link_id = link.get("id")
+        if self._saved_project() is not saved or type(link_id) is not int:
+            raise ValueError("project changed; reload the linked review")
+        assert isinstance(link_id, int)
+        current = await asyncio.to_thread(
+            current_project_firmware_link, saved, link_id, require_analysis=True
+        )
+        if self._saved_project() is not saved or current != link:
+            raise ValueError("project firmware association changed; reload the linked review")
+
     def _write(self, selector: str, text: str) -> None:
         self.query_one(selector, RichLog).write(Text(text))
 
     def _clear_review(self) -> None:
         self._image = None
         self._snapshot = None
+        self._project_link = None
+        self.query_one("#reverse-link-context", Static).update("")
+        self.query_one("#reverse-link-context", Static).display = False
         self._symbols.clear()
         self._conclusions = ()
         self._proposals.clear()
@@ -663,6 +804,7 @@ class ReversePanel(Vertical):
             raise ValueError("selected function is not part of this analysis")
         label = self.query_one("#reverse-symbol-name", Input).value.strip()
         note = self.query_one("#reverse-symbol-note", Input).value.strip()
+        await self._verify_project_link()
         target_svd = await self._current_target_svd(snapshot)
         await asyncio.to_thread(verify_reverse_snapshot, snapshot, target_svd)
         self._journal().save_reverse_symbol(
@@ -873,6 +1015,7 @@ class ReversePanel(Vertical):
         ):
             raise ValueError("load analysis and select a proposal")
         assessment, index = self._proposals[selected]
+        await self._verify_project_link()
         target_svd = await self._current_target_svd(snapshot)
         document = await asyncio.to_thread(
             approve_proposal, snapshot, assessment, index, target_svd
@@ -886,6 +1029,7 @@ class ReversePanel(Vertical):
         value = self.query_one("#reverse-export-path", Input).value.strip()
         if not value:
             raise ValueError("enter a new export filename")
+        await self._verify_project_link()
         target_svd = await self._current_target_svd(self._snapshot)
         count = await asyncio.to_thread(export_annotations, self._snapshot, Path(value), target_svd)
         self._status(f"Exported {count} approved annotation(s) to {value}")
@@ -900,6 +1044,7 @@ class ReversePanel(Vertical):
         ):
             raise ValueError("load analysis and select a proposal")
         assessment, _ = self._proposals[selected]
+        await self._verify_project_link()
         target_svd = await self._current_target_svd(snapshot)
         document = await asyncio.to_thread(
             remove_annotation, snapshot, assessment.function_start, target_svd

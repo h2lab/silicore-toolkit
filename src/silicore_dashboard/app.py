@@ -731,6 +731,9 @@ class SilicoreDashboardApp(App[None]):
         if event.tabbed_content.id != "central-tabs":
             return
         self.query_one("#reverse-status", Static).display = event.pane.id != "project-tab"
+        self.query_one("#reverse-link-context", Static).display = self.query_one(
+            ReversePanel
+        ).has_linked_review and event.pane.id not in {"project-tab", "central-output"}
         if event.pane.id == "reverse-tab-image":
             self.run_worker(
                 self.query_one(ReversePanel).refresh_images(),
@@ -1221,7 +1224,9 @@ class SilicoreDashboardApp(App[None]):
             if await self._execute_project_command(command):
                 project = self._audit.project
                 self._finish_manual(operation, "ok", {} if project is None else project.to_json())
-                await self._audit_checkpoint()
+                arguments = shlex.split(command)
+                if arguments[1:2] != ["--firmware-review"]:
+                    await self._audit_checkpoint()
                 return
             firmware = await self._execute_firmware_command(command)
             if firmware is not None:
@@ -1411,6 +1416,39 @@ class SilicoreDashboardApp(App[None]):
                 },
                 indent=2,
             )
+        if args[:1] == ["--firmware-review"]:
+            if len(args) not in (2, 3):
+                raise ValueError("Usage: project --firmware-review LINK_ID [FUNCTION_ADDRESS]")
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("load a named project first")
+            if not self.is_running:
+                raise ValueError("opening a review requires the dashboard interface")
+            panel = self.query_one(ReversePanel)
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or panel.busy
+            ):
+                raise StoreError("wait for the current operation before opening project firmware")
+            link_id = int(args[1])
+            address = int(args[2], 0) if len(args) == 3 else None
+            operation = self._begin_manual(shlex.join(["project", *args]))
+            self._manual_running += 1
+            try:
+                result = await panel.open_project_firmware(saved, link_id, address)
+            except asyncio.CancelledError:
+                self._finish_manual(operation, "cancelled", {})
+                raise
+            except (AnalysisError, OSError, ValueError, StoreError, sqlite3.Error) as error:
+                self._finish_manual(operation, "error", {"message": str(error)})
+                raise
+            finally:
+                self._manual_running -= 1
+            self._finish_manual(operation, "ok", {"project_firmware_review": result})
+            return json.dumps(result, indent=2)
         if args[:1] in (["--firmware"], ["--firmware-link"], ["--firmware-functions"]):
             if args[0] == "--firmware" and len(args) != 1:
                 raise ValueError("Usage: project --firmware")
@@ -1496,7 +1534,8 @@ class SilicoreDashboardApp(App[None]):
                 "Usage: project --list | --show | --load NAME | --create NAME VERSION | "
                 "--import-llm FILE | --firmware | "
                 "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
-                "--firmware-functions LINK_ID [OFFSET]"
+                "--firmware-functions LINK_ID [OFFSET] | "
+                "--firmware-review LINK_ID [FUNCTION_ADDRESS]"
             )
         if (args[0] == "--load" and len(args) != 2) or (args[0] == "--create" and len(args) != 3):
             raise ValueError("Usage: project --list | --load NAME | --create NAME VERSION")
