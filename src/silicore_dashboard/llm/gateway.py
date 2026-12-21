@@ -1767,6 +1767,7 @@ class ToolGateway:
                 "functions": len(functions),
                 "language_id": language if isinstance(language, str) else None,
                 "result_file": f"{provider.provider_id}-v1.json",
+                "limitations": result.get("limitations", []),
             }
         if call.name == "firmware_resolve_indirect":
             if not isinstance(provider, AnalysisIndirectProvider):

@@ -587,7 +587,9 @@ _TOOLS = (
     ),
     _Tool(
         "workspace_list",
-        "List names and entry types in the server workspace (workspace.list), without contents.",
+        "List names and entry types in the pyGdbServer working directory (workspace.list), "
+        "without contents. This is not the loaded project's source directory. Use glob "
+        "for project sources when available.",
         "workspace.list",
     ),
     _Tool(
@@ -806,9 +808,9 @@ _FIRMWARE_ANALYSIS_TOOLS = (
     _Tool(
         "firmware_analyze",
         "Analyze a local firmware image with the configured headless analysis provider. "
-        "Requires approval and persists a native project and analysis result. "
-        "For raw dumps, architecture is inferred from recorded session metadata when possible. "
-        "A timed-out or cancelled analysis may continue modifying the native project.",
+        "Requires approval and persists an analysis result; some providers also modify a "
+        "native project. Raw-dump support and architecture inference depend on the provider. "
+        "A timed-out or cancelled analysis may continue running.",
         "local.firmware.analyze",
         (ActionEffect.PERSISTENT_CHANGE,),
         (_Parameter("image_id", "string", "Local firmware image ID.", max_length=36),),
@@ -864,8 +866,9 @@ _SOURCE_TOOLS = (
     ),
     _Tool(
         "glob",
-        "Find source files; ** is recursive within a root. In workspace mode, path . lists "
-        "aliases only; select an alias to search files.",
+        "Find files in the loaded project's authorized local sources, not the server workspace; "
+        "** is recursive within a root. In workspace mode, path . lists aliases only; "
+        "select an alias to search files.",
         "local.source.glob",
         parameters=(
             _Parameter(

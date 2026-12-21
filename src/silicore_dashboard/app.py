@@ -162,6 +162,7 @@ def _firmware_suggestion_prompt(
         "image_id": analysis.image_id,
         "analysis_provider": analysis.provider,
         "analysis_input_sha256": analysis.sha256,
+        "analysis_limitations": analysis.limitations,
         "program": {
             "name": analysis.program.name,
             "format": analysis.program.format,
@@ -1642,7 +1643,7 @@ class SilicoreDashboardApp(App[None]):
                 "firmware import FILE [--address ADDRESS]",
                 "firmware candidates",
                 "firmware dump REGION_INDEX",
-                "firmware analyze IMAGE_ID (requires --enable-ghidra)",
+                "firmware analyze IMAGE_ID",
                 "firmware resolve-indirect IMAGE_ID",
                 "firmware functions IMAGE_ID [FILTER]",
                 "firmware decompile IMAGE_ID ADDRESS",
@@ -1871,6 +1872,8 @@ class SilicoreDashboardApp(App[None]):
                 except AnalysisImportError as error:
                     raise AnalysisError(f"invalid provider analysis result: {error}") from error
                 await asyncio.to_thread(verify_analysis_input, selected_image, analysis)
+                for limitation in analysis.limitations:
+                    self._append_output(f"Analysis limitation: {limitation}")
                 svd_path = Path(arguments[3]).expanduser()
                 try:
                     device = await asyncio.to_thread(load_svd_device, svd_path)
@@ -2051,7 +2054,7 @@ class SilicoreDashboardApp(App[None]):
 
             provider = self._analysis_provider
             if provider is None:
-                raise AnalysisError("Ghidra is disabled; relaunch with --enable-ghidra")
+                raise AnalysisError("firmware analysis provider is unavailable")
             if action == "analyze":
                 result = await asyncio.to_thread(provider.analyze, selected_image)
                 analysis_functions = result.get("functions")
@@ -2065,11 +2068,16 @@ class SilicoreDashboardApp(App[None]):
                     f"{len(analysis_functions)} function(s)"
                 )
                 self._append_output(f"Analysis result: {result_path}")
+                limitations = result.get("limitations", [])
+                if isinstance(limitations, list):
+                    for item in limitations:
+                        self._append_output(f"Analysis limitation: {item}")
                 return {
                     "image_id": selected_image.image_id,
                     "provider": provider.provider_id,
                     "analysis": str(result_path),
                     "functions": len(analysis_functions),
+                    "limitations": limitations,
                 }
 
             if action == "resolve-indirect":

@@ -146,7 +146,19 @@ actual target.
 
 ### Example: analyze an ELF or BIN without a target
 
-For an ELF, start the dashboard with `--enable-ghidra` as above, then enter:
+For an ELF without Java or Ghidra, install `silicore-toolkit[angr]` and start
+the dashboard normally. Angr is selected by default. Import and analyze the image:
+
+```text
+firmware import ./build/firmware.elf
+firmware analyze IMAGE_ID
+```
+
+Open the saved result in the reverse view. The angr inventory is incomplete,
+does not export memory references or track data flow, and does not provide
+decompilation. Its saved limitations must accompany its evidence. For an ELF
+with Ghidra's interactive function listing and decompiler, start the dashboard
+with `--enable-ghidra` as above, then enter:
 
 ```text
 firmware import ./build/firmware.elf

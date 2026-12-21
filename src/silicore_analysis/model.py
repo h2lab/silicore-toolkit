@@ -235,13 +235,16 @@ class FirmwareAnalysis:
     input_sources: tuple[InputSource, ...] = ()
     sensitive_operations: tuple[SensitiveOperation, ...] = ()
     data_flow_paths: tuple[DataFlowPath, ...] = ()
+    limitations: tuple[str, ...] = ()
 
 
-def _object(value: object, path: str, keys: set[str]) -> Mapping[str, object]:
+def _object(
+    value: object, path: str, keys: set[str], optional: set[str] | None = None
+) -> Mapping[str, object]:
     if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
         raise AnalysisImportError(f"{path} must be a JSON object with string keys")
     missing = keys - value.keys()
-    extra = value.keys() - keys
+    extra = value.keys() - keys - (optional or set())
     if missing:
         raise AnalysisImportError(
             f"{path} is missing required fields: {', '.join(sorted(missing))}"
@@ -379,6 +382,7 @@ def import_provider_result(value: object) -> FirmwareAnalysis:
         value,
         "result",
         {"schema_version", "provider", "input", "program", "functions"},
+        {"limitations"},
     )
     schema_version = result["schema_version"]
     if (
@@ -415,4 +419,11 @@ def import_provider_result(value: object) -> FirmwareAnalysis:
         _parse_function(item, f"result.functions[{index}]")
         for index, item in enumerate(_array(result["functions"], "result.functions"))
     )
-    return FirmwareAnalysis(provider, image_id, digest, program_info, functions)
+    limitations = (
+        _strings(result["limitations"], "result.limitations") if "limitations" in result else ()
+    )
+    if len(limitations) > 32 or any(len(item) > 1024 for item in limitations):
+        raise AnalysisImportError("result.limitations exceeds its size limit")
+    return FirmwareAnalysis(
+        provider, image_id, digest, program_info, functions, limitations=limitations
+    )

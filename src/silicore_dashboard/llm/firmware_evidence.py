@@ -324,6 +324,8 @@ def firmware_evidence_page(
     }
     if call_scan is not None:
         page["call_graph_scan"] = call_scan
+    if analysis.limitations:
+        page["analysis_limitations"] = list(analysis.limitations)
     if indirect is not None:
         page["indirect_result_sha256"] = indirect_digest
         page["indirect_scan"] = {
@@ -451,4 +453,6 @@ def firmware_indirect_page(
             "The bounded scan may omit unresolved expressions and indirect calls."
         ),
     }
+    if analysis.limitations:
+        page["analysis_limitations"] = list(analysis.limitations)
     return _page_records(page, records, offset, limit)

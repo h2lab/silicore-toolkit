@@ -669,7 +669,7 @@ advertised individually when a project is loaded:
 | `investigate_fault` | `command.execute` with the fixed `fault_info` command line | read memory |
 | `investigate_function` | local transferred-ELF technical sheet and authorized sources; dynamic mode additionally expands to `target_status` and `register_values` | observe; approved register access in dynamic mode |
 | `investigate_peripheral` | composite SVD, firmware evidence and optional knowledge search and individually prepared register reads | observe; read memory only when explicitly requested |
-| `workspace_list` | `workspace.list` with no RPC parameters | observe filenames and entry types |
+| `workspace_list` | `workspace.list` with no RPC parameters; lists the server working directory, not project sources | observe filenames and entry types |
 | `workspace_upload` | `workspace.upload` with a plain `filename` and generated UTF-8 `content`, encoded as base64 by the client | persistent change on the server |
 | `workspace_download` | chunked `workspace.download` with a plain `filename` | local file creation; metadata-only result |
 | `workspace_erase` | `workspace.erase` with plain `filename` | persistent change |

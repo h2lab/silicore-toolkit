@@ -459,6 +459,11 @@ class ReversePanel(Vertical):
         self._status(
             f"Loaded {image.image_id}; {len(snapshot.analysis.functions)} function(s). "
             "Static evidence does not establish runtime execution."
+            + (
+                " Analysis limitations are listed in Firmware."
+                if snapshot.analysis.limitations
+                else ""
+            )
         )
 
     async def open_project_firmware(
@@ -559,7 +564,14 @@ class ReversePanel(Vertical):
                     f"{link['kind']}/{link['component']} (details in Firmware)"
                 )
                 self.query_one("#reverse-link-context", Static).display = True
-                self._status("Linked static analysis loaded without SVD or target access.")
+                self._status(
+                    "Linked static analysis loaded without SVD or target access."
+                    + (
+                        " Analysis limitations are listed in Firmware."
+                        if snapshot.analysis.limitations
+                        else ""
+                    )
+                )
                 self.query_one("#central-tabs", TabbedContent).active = "reverse-tab-symbols"
             except (OSError, ValueError, StoreError, sqlite3.Error):
                 self._clear_review()
@@ -622,6 +634,11 @@ class ReversePanel(Vertical):
     def _render_review(self, snapshot: ReverseSnapshot, annotations: JsonObject) -> None:
         self._clear_views()
         self._write("#reverse-image-view", format_structure(snapshot.image.manifest))
+        if snapshot.analysis.limitations:
+            self._write(
+                "#reverse-image-view",
+                "Analysis limitations:\n" + "\n".join(snapshot.analysis.limitations),
+            )
         self._update_functions()
         self._evidence = []
         self._evidence_page = 0

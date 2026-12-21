@@ -180,6 +180,7 @@ def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
             assert '"image_id"' not in text
             result = _analysis_result(image, firmware_input_digest(image))
             result["provider"] = "fixture"
+            result["limitations"] = ["Memory references were not collected."]
             save_analysis_result(image, "fixture", result)
             app.query_one("#reverse-provider", Input).value = "fixture"
             call = ToolCall("analyze", "firmware_analyze", {"image_id": image.image_id})
@@ -193,6 +194,11 @@ def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
             )
             await pilot.pause(0.3)
             assert "Loaded" in str(app.query_one("#reverse-status", Static).render())
+            assert "limitations" in str(app.query_one("#reverse-status", Static).render())
+            text = "\n".join(
+                line.text for line in app.query_one("#reverse-image-view", RichLog).lines
+            )
+            assert "Memory references were not collected." in text
 
     asyncio.run(exercise())
 

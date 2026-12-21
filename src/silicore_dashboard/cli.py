@@ -11,6 +11,7 @@ from pathlib import Path
 import sys
 
 from .app import SilicoreDashboardApp
+from .analysis.angr import AngrProvider
 from .analysis.ghidra import GhidraProvider
 from .analysis.provider import AnalysisError, AnalysisProvider
 from .firmware import default_firmware_workspace
@@ -206,14 +207,14 @@ def analysis_provider(
     parser: argparse.ArgumentParser,
     arguments: argparse.Namespace,
     environ: Mapping[str, str],
-) -> AnalysisProvider | None:
-    """Build the optional analysis provider and validate its installation at startup."""
+) -> AnalysisProvider:
+    """Select angr by default or validate an explicitly enabled Ghidra installation."""
     home_option: Path | None = arguments.ghidra_home
     language_id: str | None = arguments.ghidra_language
     if not arguments.enable_ghidra:
         if home_option is not None or language_id is not None:
             parser.error("--ghidra-home and --ghidra-language require --enable-ghidra")
-        return None
+        return AngrProvider()
     home = home_option
     if home is None:
         configured_home = environ.get("GHIDRA_HOME", "").strip()

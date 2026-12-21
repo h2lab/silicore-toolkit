@@ -57,11 +57,24 @@ def agent_instructions(
         "For peripheral reads, gdb_interpretation groups that value and its single-bit fields. "
         "GDB byte order is a debugger setting, not proof of the hardware configuration. "
         "If byte order is unavailable or uncertain, report both interpretations instead of guessing. "
-        "Use the declared workspace tools for server workspace operations. "
+        "The server workspace is pyGdbServer's working directory, not the loaded project "
+        "or its authorized sources. Use workspace_list only for server workspace operations, "
+        "never to inspect project sources. "
         "Uploads, downloads and deletion require explicit auditor approval. "
         "A download saves a file locally for the auditor; its contents are not a tool result. "
         "Server paths are metadata, not client files to read. "
     )
+    if {"glob", "grep", "read"} <= {tool.name for tool in tools}:
+        instructions += (
+            "For loaded project sources, use glob to find files, grep to search text and read "
+            "to inspect files. Use project-relative paths or authorized source aliases. "
+        )
+    else:
+        instructions += (
+            "If asked to inspect project sources, explain that source tools are unavailable; "
+            "ask the auditor to load the project and enable provider source access as needed. "
+            "Do not substitute server workspace tools or bypass source access restrictions. "
+        )
     if any(tool.name == "skill_list" for tool in tools):
         instructions += (
             "For product audits, look up auditor and secure-review via skill_list if absent "

@@ -412,9 +412,9 @@ class ProtectionPolicy:
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,
                 (
-                    "analyzes the selected local image and persistently modifies its native "
-                    "analysis project and result; no target memory is read",
-                    "a timed-out or cancelled analysis may continue modifying the native project",
+                    "analyzes the selected local image and saves a result; some providers also "
+                    "modify a native analysis project; no target memory is read",
+                    "a timed-out or cancelled analysis may continue running",
                 ),
             )
         if call.name == "firmware_resolve_indirect":

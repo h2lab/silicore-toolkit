@@ -120,7 +120,8 @@ class Evidence:
             ),
             f"{len(functions)} functions ({empty} without instructions); "
             f"{external}/{calls} reported calls outside the function index; "
-            "static only, total image coverage unknown",
+            "static only, total image coverage unknown"
+            + ("; " + "; ".join(analysis.limitations) if analysis.limitations else ""),
         )
 
 

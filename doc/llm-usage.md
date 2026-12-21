@@ -211,6 +211,12 @@ or the backend's native filesystem tools: ask for them in natural language in
 the **agent prompt**, and silicore-dashboard validates and executes the proposed calls.
 Paths are relative to the loaded project root; `.` denotes that root.
 
+`workspace_list` is different: it lists pyGdbServer's working directory, not
+the loaded project or its sources. For project sources, ask the agent to use
+`glob`, `grep` and `read` instead. If these tools are not offered, load the
+project, grant the provider-specific source consent where required, and open a
+new agent session; do not use the server workspace as a substitute.
+
 For Copilot or an OpenAI-compatible endpoint, launch with explicit consent to
 disclose source results, for example:
 
