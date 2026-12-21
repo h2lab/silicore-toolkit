@@ -162,6 +162,13 @@ builds per-function profiles from provider-resolved memory references. Its
 local CMSIS-SVD loader produces the same register metadata shape without
 depending on target-side toolkit modules.
 
+The normalized in-memory model also defines `InputSource`,
+`SensitiveOperation` and `DataFlowPath` records for future technical flow
+evidence. Version-1 imports leave these collections empty; the current provider
+does not infer sources, sensitive operations or data-flow relationships. A
+call-reachable path, when later reported, must remain distinct from proven
+data-dependency evidence.
+
 Each match retains the source instruction, referenced address, operation
 when the provider identifies one, peripheral/register names, candidate SVD
 fields, mapping confidence and evidence. Exact register-base matches are

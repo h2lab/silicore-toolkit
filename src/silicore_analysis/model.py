@@ -121,6 +121,90 @@ class FunctionAnalysis:
 
 
 @dataclass(frozen=True)
+class InputSource:
+    """A statically identified firmware input point.
+
+    Attributes
+    ----------
+    kind : Literal["network", "uart", "usb", "file", "application",
+                   "ipc", "callback", "driver", "unknown"]
+        Technical input category; it does not indicate attacker control.
+    function_address : int
+        Entry address of the function containing the input point.
+    instruction_address : int
+        Address of the input instruction or call site.
+    target_name : str or None
+        Provider-resolved input API or entry-point name, if available.
+    """
+
+    kind: Literal[
+        "network", "uart", "usb", "file", "application", "ipc", "callback", "driver", "unknown"
+    ]
+    function_address: int
+    instruction_address: int
+    target_name: str | None
+
+
+@dataclass(frozen=True)
+class SensitiveOperation:
+    """A statically identified operation relevant to data-flow analysis.
+
+    Attributes
+    ----------
+    kind : Literal["memory_access", "copy", "allocation",
+                   "persistent_write", "privileged_call",
+                   "control_flow_transfer"]
+        Technical operation category; it does not indicate a vulnerability.
+    function_address : int
+        Entry address of the function containing the operation.
+    instruction_address : int
+        Address of the operation or call site.
+    target_name : str or None
+        Provider-resolved operation name, if available.
+    """
+
+    kind: Literal[
+        "memory_access",
+        "copy",
+        "allocation",
+        "persistent_write",
+        "privileged_call",
+        "control_flow_transfer",
+    ]
+    function_address: int
+    instruction_address: int
+    target_name: str | None
+
+
+@dataclass(frozen=True)
+class DataFlowPath:
+    """Technical evidence connecting an input point to a sensitive operation.
+
+    Attributes
+    ----------
+    source : InputSource
+        Identified input point.
+    sink : SensitiveOperation
+        Identified sensitive operation.
+    function_addresses : tuple[int, ...]
+        Ordered function entry addresses along the candidate path.
+    callsite_addresses : tuple[int, ...]
+        Ordered call-site addresses for interprocedural edges.
+    dependency : Literal["data", "control", "call", "unknown"]
+        Observed relationship. ``call`` means call reachability only, not data flow.
+    limitations : tuple[str, ...]
+        Unresolved conditions or analysis limitations for this path.
+    """
+
+    source: InputSource
+    sink: SensitiveOperation
+    function_addresses: tuple[int, ...]
+    callsite_addresses: tuple[int, ...]
+    dependency: Literal["data", "control", "call", "unknown"]
+    limitations: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class FirmwareAnalysis:
     """Imported analysis result bound to its provider and firmware digest."""
 
@@ -129,6 +213,9 @@ class FirmwareAnalysis:
     sha256: str
     program: ProgramInfo
     functions: tuple[FunctionAnalysis, ...]
+    input_sources: tuple[InputSource, ...] = ()
+    sensitive_operations: tuple[SensitiveOperation, ...] = ()
+    data_flow_paths: tuple[DataFlowPath, ...] = ()
 
 
 def _object(value: object, path: str, keys: set[str]) -> Mapping[str, object]:

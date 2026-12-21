@@ -124,6 +124,14 @@ def test_import_and_correlate_resolved_indirect_reference() -> None:
     assert profile.unmatched_references == ()
 
 
+def test_v1_import_does_not_infer_input_or_data_flow_evidence() -> None:
+    analysis = import_provider_result(_provider_result())
+
+    assert analysis.input_sources == ()
+    assert analysis.sensitive_operations == ()
+    assert analysis.data_flow_paths == ()
+
+
 def test_correlate_combines_reconstructed_contexts_and_unmatched_evidence() -> None:
     analysis = import_provider_result(_provider_result())
     reconstructed = IndirectReference(
