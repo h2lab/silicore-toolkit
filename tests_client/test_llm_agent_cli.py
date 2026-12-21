@@ -1280,6 +1280,110 @@ def test_project_details_are_available_without_source_consent_and_masked(tmp_pat
     asyncio.run(exercise())
 
 
+def test_agent_can_inspect_saved_firmware_links_without_restoring_sources(tmp_path: Path) -> None:
+    from silicore_dashboard.project import load_project
+    from silicore_dashboard.project_firmware import link_project_firmware
+    from test_firmware import _minimal_elf
+    from test_project import FakeProjectRpc, _make_project
+
+    async def exercise() -> None:
+        root = tmp_path / "source"
+        _make_project(root)
+        elf = "output/build/camelot_private/hello.elf"
+        (root / elf).write_bytes(_minimal_elf())
+        audit = AuditContextManager()
+        context = audit.set_project(await load_project(FakeProjectRpc(), root, "camelot"))
+        saved = Projects(tmp_path / "projects").create("device", "1", context)
+        image = FirmwareWorkspace(saved.firmware).import_image(root / elf)
+        link_project_firmware(saved, "application", "hello", elf, image.image_id)
+        audit.clear_project()
+        provider = TrackedProvider(
+            _calls(
+                ToolCall("p1", "project_details", {"section": "firmware_links"}),
+                ToolCall("p2", "project_details", {"section": "source_roots"}),
+            ),
+            _answer("ok"),
+        )
+        recorder = Recorder()
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+                audit=audit,
+                saved_project=lambda: saved,
+            )
+            try:
+                outcome = await controller.submit("Inspect saved associations")
+                assert outcome.reason == "completed" and not recorder.requests
+                session = provider.sessions[0]
+                names = {tool.name for tool in session.tools}
+                assert "project_details" in names
+                assert "read" not in names and "elf_inspect" not in names
+                results = session.inputs[1]
+                assert isinstance(results, ToolResults)
+                page = json.loads(results.results[0].content)["result"]
+                assert page["items"][0]["image_id"] == image.image_id
+                assert page["items"][0]["status"] == "current"
+                assert "do not verify target" in page["limitation"]
+                unavailable = json.loads(results.results[1].content)["result"]
+                assert "not authorized" in unavailable["unavailable_reason"]
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
+def test_agent_rejects_changed_saved_project_before_disclosure(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        audit = AuditContextManager()
+        context = audit.set_project(
+            LoadedProject(
+                "zephyr",
+                tmp_path,
+                "/srv/project",
+                (),
+                ProjectDescription("demo", None, ()),
+                {},
+            )
+        )
+        saved = Projects(tmp_path / "projects").create("device", "1", context)
+        audit.clear_project()
+        selected = [saved]
+        provider = TrackedProvider(
+            _calls(ToolCall("p1", "project_details", {"section": "firmware_links"})),
+            _answer("ok"),
+        )
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=None,
+                sink=lambda event: None,
+                audit=audit,
+                saved_project=lambda: selected[0],
+            )
+            try:
+                await controller.ensure_session()
+                selected[0] = replace(saved, snapshot=dict(saved.snapshot))
+                await controller.submit("Inspect saved associations")
+                results = provider.sessions[0].inputs[1]
+                assert isinstance(results, ToolResults)
+                assert results.results[0].is_error
+                assert "project changed" in results.results[0].content
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
 def test_catalogue_profile_remains_fixed_until_a_new_session(tmp_path: Path) -> None:
     async def exercise() -> None:
         audit = AuditContextManager()

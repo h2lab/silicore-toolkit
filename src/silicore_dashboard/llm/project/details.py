@@ -4,27 +4,40 @@
 """Paged, size-bounded disclosure of locally recorded project metadata."""
 
 import json
+import sqlite3
 from dataclasses import replace
 
+from silicore_dashboard.analysis import AnalysisError
 from silicore_dashboard.audit import ProjectContext, _json_object
 from silicore_dashboard.llm.contracts import JsonObject, JsonValue, ToolResult
+from silicore_dashboard.project_firmware import project_firmware_inventory
+from silicore_dashboard.projects import SavedProject
 
 MAX_PROJECT_DETAILS_BYTES = 8192
 
 
-def project_details(project: ProjectContext, section: str, offset: int, limit: int) -> JsonObject:
+def project_details(
+    project: ProjectContext | None,
+    section: str,
+    offset: int,
+    limit: int,
+    *,
+    saved_project: SavedProject | None = None,
+) -> JsonObject:
     """Return one bounded page of project metadata for the agent.
 
     Parameters
     ----------
-    project : ProjectContext
-        Local project snapshot bound to the conversation.
+    project : ProjectContext or None
+        Active transferred project, if available.
     section : str
-        One of identity, components, artifacts, source_roots or source_metadata.
+        One of identity, components, artifacts, source_roots, source_metadata or firmware_links.
     offset : int
         Zero-based index of the first item.
     limit : int
         Maximum items to return, between 1 and 10.
+    saved_project : SavedProject or None
+        Named project snapshot; its source authorization is not restored.
 
     Returns
     -------
@@ -38,7 +51,15 @@ def project_details(project: ProjectContext, section: str, offset: int, limit: i
         If the section or page bounds are invalid, or one item cannot fit.
     """
     if (
-        section not in ("identity", "components", "artifacts", "source_roots", "source_metadata")
+        section
+        not in (
+            "identity",
+            "components",
+            "artifacts",
+            "source_roots",
+            "source_metadata",
+            "firmware_links",
+        )
         or isinstance(offset, bool)
         or not isinstance(offset, int)
         or not 0 <= offset <= 1000000
@@ -47,6 +68,29 @@ def project_details(project: ProjectContext, section: str, offset: int, limit: i
         or not 1 <= limit <= 10
     ):
         raise ValueError("invalid project details section or page bounds")
+    if section == "firmware_links":
+        if saved_project is None:
+            return {"section": section, "unavailable_reason": "no named project is selected"}
+        try:
+            inventory = project_firmware_inventory(saved_project)
+        except (AnalysisError, OSError, sqlite3.Error) as error:
+            raise ValueError(f"cannot inspect project firmware links: {error}") from error
+        links = inventory["links"]
+        if not isinstance(links, list):
+            raise ValueError("invalid project firmware inventory")
+        total = len(links)
+        items = links[offset : offset + limit]
+    elif project is None:
+        return {
+            "section": section,
+            "unavailable_reason": "no active transferred project; saved sources are not authorized",
+        }
+    else:
+        return _active_details(project, section, offset, limit)
+    return _page(section, offset, limit, total, items)
+
+
+def _active_details(project: ProjectContext, section: str, offset: int, limit: int) -> JsonObject:
     workspace = project.source_workspace
     if section in ("source_roots", "source_metadata") and workspace is None:
         return {
@@ -94,6 +138,10 @@ def project_details(project: ProjectContext, section: str, offset: int, limit: i
         ]
     else:
         raise ValueError("workspace metadata is unavailable")
+    return _page(section, offset, limit, total, items)
+
+
+def _page(section: str, offset: int, limit: int, total: int, items: list[JsonValue]) -> JsonObject:
     selected: list[JsonValue] = []
     page: JsonObject = {
         "section": section,
@@ -104,6 +152,10 @@ def project_details(project: ProjectContext, section: str, offset: int, limit: i
         "has_more": offset < total,
         "byte_limited": False,
     }
+    if section == "firmware_links":
+        page["limitation"] = (
+            "Historical associations do not verify target identity or source build provenance."
+        )
     for item in items:
         selected.append(item)
         page["has_more"] = offset + len(selected) < total

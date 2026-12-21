@@ -970,7 +970,9 @@ class ToolGateway:
                             raise GatewayError("invalid project metadata arguments", tuple(results))
                         try:
                             with trace.span("gateway.call", kind="project", **labels):
-                                details = self._project_details(section, offset, limit)
+                                details = await asyncio.to_thread(
+                                    self._project_details, section, offset, limit
+                                )
                         except ValueError as error:
                             results.append(
                                 ToolResult(

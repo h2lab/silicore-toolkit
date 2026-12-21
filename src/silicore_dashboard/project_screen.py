@@ -13,6 +13,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, Checkbox, Collapsible, Input, RichLog, Select, Static
 
+from .analysis import AnalysisError
 from .audit import ProjectContext
 from .display import format_structure
 from .llm.store import StoreError
@@ -60,6 +61,7 @@ class ProjectPanel(Vertical):
         self._models_product: Path | None = None
         self._firmware_project: Path | None = None
         self._firmware_executables: dict[str, tuple[str, str, str]] = {}
+        self._firmware_links: set[str] = set()
         self._busy = False
 
     def compose(self) -> ComposeResult:
@@ -89,6 +91,8 @@ class ProjectPanel(Vertical):
             yield Select[str]([], prompt="Select a firmware image", id="project-firmware-image")
             yield Input(placeholder="Analysis provider (optional)", id="project-firmware-provider")
             yield Button("Link selected ELF and image", id="project-firmware-link")
+            yield Select[str]([], prompt="Select a saved association", id="project-firmware-saved")
+            yield Button("Attach association as evidence", id="project-firmware-attach")
             yield RichLog(id="project-firmware-view", wrap=True, markup=False)
         with Collapsible(title="Create threat model", id="project-create-section", collapsed=False):
             yield Input(placeholder="Model ID", id="project-new-id")
@@ -143,6 +147,7 @@ class ProjectPanel(Vertical):
         self._models.clear()
         self._firmware_project = None
         self._firmware_executables.clear()
+        self._firmware_links.clear()
         self.query_one("#project-firmware-provider", Input).value = ""
         self._clear_model()
         self.query_one("#project-details-view", RichLog).clear()
@@ -151,6 +156,7 @@ class ProjectPanel(Vertical):
             self.query_one("#project-model", Select).set_options([])
             self.query_one("#project-firmware-elf", Select).set_options([])
             self.query_one("#project-firmware-image", Select).set_options([])
+            self.query_one("#project-firmware-saved", Select).set_options([])
         self.query_one("#project-context", Static).update(
             "Project changed; refresh the Project tab."
         )
@@ -238,19 +244,23 @@ class ProjectPanel(Vertical):
     async def _refresh_firmware(self) -> None:
         self._firmware_project = None
         self._firmware_executables.clear()
+        self._firmware_links.clear()
         self.query_one("#project-firmware-view", RichLog).clear()
         with self.prevent(Select.Changed):
             self.query_one("#project-firmware-elf", Select).set_options([])
             self.query_one("#project-firmware-image", Select).set_options([])
+            self.query_one("#project-firmware-saved", Select).set_options([])
         saved = self._saved_project()
         if saved is None:
             raise ValueError("load a named project first")
         data: object = json.loads(await self._manage(["--firmware"]))
         if not isinstance(data, dict):
             raise ValueError("invalid project firmware inventory")
-        executables, images = data.get("executables"), data.get("images")
-        if not isinstance(executables, list) or not isinstance(images, list):
+        executables, images, links = data.get("executables"), data.get("images"), data.get("links")
+        if not all(isinstance(value, list) for value in (executables, images, links)):
             raise ValueError("invalid project firmware inventory")
+        assert isinstance(executables, list) and isinstance(images, list)
+        assert isinstance(links, list)
         options: list[tuple[str, str]] = []
         for item in executables:
             if not isinstance(item, dict):
@@ -268,11 +278,24 @@ class ProjectPanel(Vertical):
                 raise ValueError("invalid firmware image identity")
             image_id = image["image_id"]
             image_options.append((image_id, image_id))
+        link_options: list[tuple[str, str]] = []
+        for link in links:
+            if not isinstance(link, dict) or type(link.get("id")) is not int:
+                raise ValueError("invalid project firmware link")
+            key = str(link["id"])
+            self._firmware_links.add(key)
+            label = (
+                f"#{key} {link.get('kind')}/{link.get('component')} "
+                f"image {link.get('image_id')} ({link.get('status')}, "
+                f"analysis {link.get('analysis_status')})"
+            )
+            link_options.append((label, key))
         if self._saved_project() != saved:
             raise ValueError("project changed; refresh the firmware inventory")
         with self.prevent(Select.Changed):
             self.query_one("#project-firmware-elf", Select).set_options(options)
             self.query_one("#project-firmware-image", Select).set_options(image_options)
+            self.query_one("#project-firmware-saved", Select).set_options(link_options)
         self._firmware_project = saved.database.resolve()
         view = self.query_one("#project-firmware-view", RichLog)
         view.clear()
@@ -396,7 +419,7 @@ class ProjectPanel(Vertical):
         self._busy = True
         try:
             await self._act(action)
-        except (OSError, ValueError, StoreError, sqlite3.Error, RpcError) as error:
+        except (AnalysisError, OSError, ValueError, StoreError, sqlite3.Error, RpcError) as error:
             self._status(f"Error: {error}")
         finally:
             self._busy = False
@@ -425,6 +448,18 @@ class ProjectPanel(Vertical):
             await self._manage(args)
             await self._refresh_firmware()
             self._status("Association saved; artifact identity does not verify the target.")
+            return
+        if action == "project-firmware-attach":
+            saved = self._saved_project()
+            if saved is None or saved.database.resolve() != self._firmware_project:
+                raise ValueError("project changed; refresh the firmware inventory")
+            selected = self.query_one("#project-firmware-saved", Select).value
+            if not isinstance(selected, str) or selected not in self._firmware_links:
+                raise ValueError("select a saved firmware association")
+            result = await self._command(
+                ["attach", "project-firmware", selected], self._firmware_project
+            )
+            self._status(result)
             return
         if action == "project-saved-refresh":
             await self._refresh_saved()

@@ -390,7 +390,24 @@ analysis is not silently substituted for the recorded snapshot. Checking the loc
 ELF reads it under the saved project root but does not restore source access.
 These links establish neither target identity nor that the sources built the ELF.
 During an active dossier, creating a link also records its provenance in the
-session journal. Existing links remain available offline.
+session journal. Existing links remain available offline. The agent can request
+the paginated `project_details` section `firmware_links`; each link includes
+its current artifact and analysis status. A reloaded historical project does
+not grant source access or imply an active target context.
+
+Select a saved association in the **Project** tab and attach it as product
+evidence, or use:
+
+```text
+audit product attach project-firmware LINK_ID
+```
+
+The attachment rechecks the exact link and its selected analysis, and refuses
+changed or unavailable inputs. It records the link ID, component, ELF path and
+digest, image ID, and optional provider and analysis digest. An image-only
+association creates firmware evidence; a provider association creates analysis
+evidence. The result is a historical snapshot, not proof of target identity,
+source authorization, source build provenance or complete analysis.
 
 Older conversation journals are not imported automatically. After selecting a
 new project, use `project --import-llm FILE` or the button in the **Project**
@@ -672,6 +689,8 @@ requires approval. `audit_requirements` returns controls and statuses;
 counts and limited descriptions (not files). `audit_propose` requires an
 eligible ID, a confidence level, rationale and proposed observation. Its
 result stays in the session journal, never in the list of human decisions.
+For project-firmware evidence, `audit_evidence` also identifies the named project
+and link ID as historical; use `project_details` to revalidate the association.
 Optional `supporting_evidence_ids` are decimal strings referencing additional
 current evidence. `audit_observation` reads an auditor-supplied recorded finding
 ID with bounded historical evidence metadata and staleness, under the same

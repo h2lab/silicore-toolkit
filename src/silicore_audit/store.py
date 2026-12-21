@@ -21,6 +21,7 @@ from .model import (
     CorroboratedFinding,
     Evidence,
     ElfAnalysisEvidence,
+    ProjectFirmwareEvidence,
     RegisterReference,
     Review,
     SecurityFinding,
@@ -73,13 +74,25 @@ def _read(db: sqlite3.Connection) -> AuditProject:
                     raise ValueError("invalid audit artifacts")
                 location = data.pop("location", None)
                 elf = data.pop("elf", None)
+                has_project_link = "project_link_id" in data or "project_name" in data
+                project_link_id = data.pop("project_link_id", None)
+                project_name = data.pop("project_name", None)
                 if location is None:
                     if elf is not None:
                         raise ValueError("ELF evidence requires an analysis location")
-                    action = Evidence(
-                        artifacts=tuple(AuditArtifact(**a) for a in artifacts), **data
-                    )
+                    artifact_items = tuple(AuditArtifact(**a) for a in artifacts)
+                    if not has_project_link:
+                        action = Evidence(artifacts=artifact_items, **data)
+                    else:
+                        action = ProjectFirmwareEvidence(
+                            artifacts=artifact_items,
+                            project_name=project_name,
+                            project_link_id=project_link_id,
+                            **data,
+                        )
                 else:
+                    if has_project_link:
+                        raise ValueError("instruction evidence cannot contain a project link")
                     if not isinstance(location, dict):
                         raise ValueError("invalid analysis location")
                     location["operands"] = tuple(location["operands"])

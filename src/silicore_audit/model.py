@@ -125,6 +125,21 @@ class Evidence:
 
 
 @dataclass(frozen=True)
+class ProjectFirmwareEvidence(Evidence):
+    """A historical association with an explicit named-project link."""
+
+    project_name: str
+    project_link_id: int
+
+    def __post_init__(self) -> None:
+        """Validate both the evidence and its project link identity."""
+        super().__post_init__()
+        _text(self.project_name)
+        if type(self.project_link_id) is not int or self.project_link_id < 1:
+            raise ValueError("invalid project firmware link ID")
+
+
+@dataclass(frozen=True)
 class RegisterReference:
     """A static SVD match for one instruction, including mapping uncertainty."""
 

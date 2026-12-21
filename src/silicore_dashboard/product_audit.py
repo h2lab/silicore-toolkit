@@ -37,7 +37,12 @@ from silicore_audit import (
     store,
 )
 from silicore_audit.report import export
-from silicore_audit.model import CONTROLS, CONTROLS_VERSION, ElfAnalysisEvidence
+from silicore_audit.model import (
+    CONTROLS,
+    CONTROLS_VERSION,
+    ElfAnalysisEvidence,
+    ProjectFirmwareEvidence,
+)
 
 from .audit import AuditContext, AuditContextManager, ProjectContext
 from .firmware import FirmwareWorkspace, firmware_input_digest
@@ -45,12 +50,14 @@ from .llm.contracts import JsonObject, JsonValue
 from .llm.firmware_evidence import load_firmware_analysis
 from .llm.sources import SourceBrowser
 from .project import RpcRequester
+from .project_firmware import project_firmware_inventory
 from .projects import SavedProject
 from .reverse import load_reverse_snapshot, verify_reverse_snapshot
 
 HELP = """audit product attach project | sources | target LABEL
 audit product attach manifest RTOS ROOT
 audit product attach firmware IMAGE_ID COMPONENT | analysis IMAGE_ID COMPONENT PROVIDER
+audit product attach project-firmware LINK_ID
 audit product attach instruction IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [SVD_FILE]
 audit product attach correlate IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [--svd FILE] [--source PROJECT_PATH]
 audit product attach identity IMAGE_ID COMPONENT RESULT_EVENT
@@ -156,6 +163,12 @@ def _tools(project: AuditProject) -> Callable[[str, JsonObject], JsonObject]:
                     "artifacts": len(evidence.artifacts),
                     "limitation": evidence.limitation[:320],
                 }
+                if isinstance(evidence, ProjectFirmwareEvidence):
+                    item["project_firmware"] = {
+                        "project": evidence.project_name,
+                        "link_id": evidence.project_link_id,
+                        "status": "historical; revalidate before use",
+                    }
                 if isinstance(evidence, AnalysisEvidence):
                     location = evidence.location
                     item["location"] = {
@@ -468,6 +481,57 @@ def _local(
             raise ValueError(HELP)
 
 
+def _project_firmware_evidence(saved: SavedProject, link_id: int) -> Evidence:
+    inventory = project_firmware_inventory(saved)
+    links = inventory["links"]
+    if not isinstance(links, list):
+        raise ValueError("invalid project firmware inventory")
+    link = next(
+        (item for item in links if isinstance(item, dict) and item.get("id") == link_id),
+        None,
+    )
+    if link is None:
+        raise ValueError("unknown project firmware link")
+    if link.get("status") != "current":
+        raise ValueError(f"project firmware link is not current: {link.get('status')}")
+    provider = link.get("provider")
+    analysis_status = link.get("analysis_status")
+    if provider is not None and analysis_status != "current":
+        raise ValueError(f"project firmware analysis is not current: {analysis_status}")
+    kind, component, artifact, digest, image = (
+        link.get("kind"),
+        link.get("component"),
+        link.get("artifact_path"),
+        link.get("artifact_sha256"),
+        link.get("image_id"),
+    )
+    if not all(isinstance(value, str) for value in (kind, component, artifact, digest, image)):
+        raise ValueError("invalid project firmware link identity")
+    assert isinstance(kind, str)
+    assert isinstance(component, str)
+    assert isinstance(artifact, str)
+    assert isinstance(digest, str)
+    assert isinstance(image, str)
+    artifacts: tuple[AuditArtifact, ...] = (
+        AuditArtifact(component, f"project ELF: {artifact}", digest),
+        AuditArtifact(component, f"firmware image: {image}", digest),
+    )
+    if provider is not None:
+        analysis_digest = link.get("analysis_sha256")
+        if not isinstance(provider, str) or not isinstance(analysis_digest, str):
+            raise ValueError("invalid project firmware analysis identity")
+        artifacts += (AuditArtifact(component, f"{provider} result", analysis_digest),)
+    return ProjectFirmwareEvidence(
+        "analysis" if provider is not None else "firmware",
+        f"project {saved.name}, link {link_id}, {kind}/{component}",
+        artifacts,
+        "Explicit association of matching local ELF snapshots; not proof of target identity, "
+        "source build provenance, analysis completeness or source authorization.",
+        saved.name,
+        link_id,
+    )
+
+
 def _threat_model(models: tuple[ThreatModel, ...], model_id: str, version: str) -> ThreatModel:
     number = int(version)
     selected = next(
@@ -739,12 +803,13 @@ class ProductSession:
         dossier: tuple[JsonObject, list[JsonObject]] | None = None,
         *,
         expected_path: Path | None = None,
+        saved_project: SavedProject | None = None,
     ) -> str:
         """Serialize operator commands and prevent cross-product writes."""
         async with self._lock:
             if expected_path is not None and self.path != expected_path:
                 raise ValueError("product changed; reopen the project tab before continuing")
-            return await self._execute(args, audit, workspace, client, dossier)
+            return await self._execute(args, audit, workspace, client, dossier, saved_project)
 
     async def _execute(
         self,
@@ -753,6 +818,7 @@ class ProductSession:
         workspace: FirmwareWorkspace,
         client: RpcRequester,
         dossier: tuple[JsonObject, list[JsonObject]] | None,
+        saved_project: SavedProject | None,
     ) -> str:
         match args:
             case [] | ["help"]:
@@ -773,6 +839,12 @@ class ProductSession:
             case ["attach", "identity", image_id, component, sequence]:
                 action = await asyncio.to_thread(
                     _identity, image_id, component, int(sequence), workspace, dossier
+                )
+            case ["attach", "project-firmware", link_id]:
+                if saved_project is None or saved_project.database.resolve() != path:
+                    raise ValueError("selected named project changed; reload it before continuing")
+                action = await asyncio.to_thread(
+                    _project_firmware_evidence, saved_project, int(link_id)
                 )
             case ["attach", *params]:
                 action = await asyncio.to_thread(_local, params, workspace, audit.project)

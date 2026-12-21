@@ -509,6 +509,7 @@ class SilicoreDashboardApp(App[None]):
                 audit=self._audit,
                 firmware_workspace=self._firmware_workspace,
                 analysis_provider=self._analysis_provider,
+                saved_project=lambda: self._saved_project,
             )
         )
         self._connected = False
@@ -2090,6 +2091,7 @@ class SilicoreDashboardApp(App[None]):
                 self.client,
                 dossier,
                 expected_path=expected_path,
+                saved_project=self._saved_project,
             )
         except asyncio.CancelledError:
             self._finish_manual(operation, "cancelled", {})
