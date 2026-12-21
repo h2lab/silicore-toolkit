@@ -100,6 +100,7 @@ from .llm.rendering import (
 from .llm.store import ContextStore, StoreError, import_journal
 from .llm.skills import SkillBrowser
 from .project import load_project, supported_project_types
+from .project_firmware import link_project_firmware, project_firmware_inventory
 from .projects import Projects, SavedProject
 from .project_screen import ProjectPanel
 from .rpc import JsonRpcClient, RpcError
@@ -1405,6 +1406,50 @@ class SilicoreDashboardApp(App[None]):
                 },
                 indent=2,
             )
+        if args[:1] in (["--firmware"], ["--firmware-link"]):
+            if args[0] == "--firmware" and len(args) != 1:
+                raise ValueError("Usage: project --firmware")
+            if args[0] == "--firmware-link" and len(args) not in (5, 6):
+                raise ValueError(
+                    "Usage: project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]"
+                )
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("load a named project first")
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or (self.is_running and self.query_one(ReversePanel).busy)
+            ):
+                raise StoreError("wait for the current operation before accessing project firmware")
+            self._audit_transition = True
+            try:
+                if args[0] == "--firmware":
+                    result = await asyncio.to_thread(project_firmware_inventory, saved)
+                else:
+                    provider = args[5] if len(args) == 6 else None
+                    operation = self._begin_manual(shlex.join(["project", *args]))
+                    try:
+                        result = await asyncio.to_thread(
+                            link_project_firmware,
+                            saved,
+                            args[1],
+                            args[2],
+                            args[3],
+                            args[4],
+                            provider,
+                        )
+                    except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                        self._finish_manual(operation, "error", {"message": str(error)})
+                        raise
+                    self._finish_manual(
+                        operation, "ok", {"project_firmware": {"project": saved.name, **result}}
+                    )
+                return json.dumps(result, indent=2)
+            finally:
+                self._audit_transition = False
         if len(args) == 2 and args[0] == "--import-llm":
             saved = self._saved_project
             if saved is None:
@@ -1431,7 +1476,8 @@ class SilicoreDashboardApp(App[None]):
         if len(args) not in (2, 3) or args[0] not in {"--create", "--load"}:
             raise ValueError(
                 "Usage: project --list | --show | --load NAME | --create NAME VERSION | "
-                "--import-llm FILE"
+                "--import-llm FILE | --firmware | "
+                "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]"
             )
         if (args[0] == "--load" and len(args) != 2) or (args[0] == "--create" and len(args) != 3):
             raise ValueError("Usage: project --list | --load NAME | --create NAME VERSION")
@@ -2382,6 +2428,11 @@ def _help_text(
             "  project --create NAME VERSION  Create a named project from the loaded RTOS project."
         ),
         Text("  project --list | --show | --load NAME  List, inspect and reopen projects offline."),
+        Text("  project --firmware  List project ELF candidates and saved firmware links."),
+        Text(
+            "  project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]  "
+            "Link a matching ELF and optional analysis."
+        ),
         Text("  project --import-llm FILE  Import an old conversation journal explicitly."),
         Text("    Reopened RTOS context is historical; reloading it does not verify the target."),
         Text("  audit [FILE]  Show the audit context; optionally save it as JSON to a local FILE."),

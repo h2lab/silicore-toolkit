@@ -338,6 +338,8 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | `project --list` | List named projects, including when offline. |
 | `project --show` | Display the selected project's historical RTOS metadata. |
 | `project --load NAME` | Reopen a named project and its local state without contacting the server. |
+| `project --firmware` | List declared project ELFs, matching firmware images and saved link statuses. |
+| `project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]` | Record an explicit ELF/image association and optionally bind a saved analysis snapshot. |
 | `project --import-llm FILE` | Explicitly import a legacy conversation journal into the selected project's empty conversation journal. |
 
 For example:
@@ -365,6 +367,30 @@ that the target runs the transferred artifacts.
 End the agent session with `/end` and stop an active audit dossier before
 switching projects. A nonempty in-memory conversation journal cannot be
 discarded by switching projects; create or load a project before using it.
+
+To connect a declared project ELF to an existing firmware image, import that ELF
+with `firmware import FILE`, optionally run `firmware analyze IMAGE_ID`, then
+inspect and select the intended candidate:
+
+```text
+project --firmware
+project --firmware-link application hello output/build/camelot_private/hello.elf IMAGE_ID ghidra
+```
+
+Replace the component, artifact path, image ID and optional provider with values
+from your project and inventory. The **Project** tab provides the same inventory
+and explicit selection. Only a complete ELF digest match can be linked; duplicate
+matching images are shown separately and are never selected automatically. An
+association without a provider identifies an image but not an analysis.
+
+Links are retained in the project database and rechecked when the inventory is
+requested. The local project ELF may be current, changed, missing or unavailable;
+the image or saved provider result may also be missing or changed. A replaced
+analysis is not silently substituted for the recorded snapshot. Checking the local
+ELF reads it under the saved project root but does not restore source access.
+These links establish neither target identity nor that the sources built the ELF.
+During an active dossier, creating a link also records its provenance in the
+session journal. Existing links remain available offline.
 
 Older conversation journals are not imported automatically. After selecting a
 new project, use `project --import-llm FILE` or the button in the **Project**

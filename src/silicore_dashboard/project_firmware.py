@@ -1,0 +1,376 @@
+# SPDX-FileCopyrightText: 2026 H2Lab Development Team
+# SPDX-License-Identifier: Apache-2.0
+
+"""Explicit links between project executables and firmware analysis snapshots."""
+
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import sqlite3
+import stat
+
+from .analysis import AnalysisError
+from .firmware import (
+    MAX_FIRMWARE_FILE_SIZE,
+    FirmwareImage,
+    FirmwareWorkspace,
+    firmware_input_digest,
+)
+from .llm.contracts import JsonObject, JsonValue
+from .llm.firmware_evidence import load_firmware_analysis
+from .projects import SavedProject
+
+_TABLE = "dashboard_firmware_links_v1"
+
+
+@dataclass(frozen=True)
+class _Executable:
+    kind: str
+    component: str
+    path: str
+    sha256: str | None
+
+
+def _executables(project: SavedProject) -> tuple[_Executable, ...]:
+    components = project.snapshot.get("components")
+    artifacts = project.snapshot.get("artifacts")
+    if not isinstance(components, list) or not isinstance(artifacts, list):
+        raise ValueError("invalid saved project components or artifacts")
+    digests: dict[str, str] = {}
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            raise ValueError("invalid saved project artifact")
+        path, digest = artifact.get("path"), artifact.get("sha256")
+        if not isinstance(path, str) or not isinstance(digest, str) or path in digests:
+            raise ValueError("invalid or duplicate saved project artifact")
+        digests[path] = digest
+    result: list[_Executable] = []
+    for component in components:
+        if not isinstance(component, dict):
+            raise ValueError("invalid saved project component")
+        kind, name, executables = (
+            component.get("kind"),
+            component.get("name"),
+            component.get("executables"),
+        )
+        if (
+            not isinstance(kind, str)
+            or not isinstance(name, str)
+            or not isinstance(executables, list)
+            or not all(isinstance(item, str) for item in executables)
+        ):
+            raise ValueError("invalid saved project component executables")
+        for path in executables:
+            assert isinstance(path, str)
+            if PurePosixPath(path).suffix.lower() == ".elf":
+                result.append(_Executable(kind, name, path, digests.get(path)))
+    if len(set(result)) != len(result):
+        raise ValueError("duplicate saved project executable")
+    return tuple(result)
+
+
+def _local_status(project: SavedProject, executable: _Executable) -> tuple[str, str | None]:
+    if executable.sha256 is None:
+        return "not_transferred", "no transferred artifact digest was recorded"
+    root = project.snapshot.get("local_root")
+    relative = PurePosixPath(executable.path)
+    if (
+        not isinstance(root, str)
+        or relative.is_absolute()
+        or ".." in relative.parts
+        or relative.as_posix() != executable.path
+        or "\\" in executable.path
+    ):
+        return "unavailable", "invalid project artifact path"
+    try:
+        base = Path(root).resolve(strict=True)
+        path = base.joinpath(*relative.parts).resolve(strict=True)
+        path.relative_to(base)
+        with path.open("rb") as source:
+            before = source.fileno()
+            info = os.fstat(before)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FIRMWARE_FILE_SIZE:
+                return "unavailable", "artifact is not a supported regular file"
+            digest = hashlib.sha256()
+            size = 0
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                size += len(block)
+                if size > MAX_FIRMWARE_FILE_SIZE:
+                    return "unavailable", "artifact exceeds the maximum supported size"
+                digest.update(block)
+            after = os.fstat(before)
+            if size != info.st_size or (info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
+                after.st_size,
+                after.st_mtime_ns,
+                after.st_ctime_ns,
+            ):
+                return "unavailable", "artifact changed during verification"
+    except FileNotFoundError:
+        return "missing", "local project artifact is missing"
+    except (OSError, ValueError, RuntimeError) as error:
+        return "unavailable", str(error)
+    if digest.hexdigest() != executable.sha256:
+        return "changed", "local artifact digest differs from the transferred artifact"
+    return "current", None
+
+
+def _images(project: SavedProject) -> tuple[FirmwareImage, ...]:
+    if project.firmware.is_symlink() or not project.firmware.is_dir():
+        raise ValueError("project firmware workspace must be an existing directory, not a link")
+    return FirmwareWorkspace(project.firmware).list_images()
+
+
+def _elf_digest(image: FirmwareImage) -> str | None:
+    artifacts = image.manifest["artifacts"]
+    if len(artifacts) != 1 or artifacts[0]["format"] != "elf":
+        return None
+    return firmware_input_digest(image)
+
+
+def _check_project(db: sqlite3.Connection, project: SavedProject) -> None:
+    rows = db.execute("SELECT name, snapshot FROM dashboard_project_v1").fetchall()
+    if len(rows) != 1 or rows[0][0] != project.name or json.loads(rows[0][1]) != project.snapshot:
+        raise ValueError("project context changed; reload the project before continuing")
+
+
+def _records(project: SavedProject) -> list[JsonObject]:
+    if project.database.is_symlink():
+        raise ValueError("project database must not be a symbolic link")
+    with closing(
+        sqlite3.connect(project.database.absolute().as_uri() + "?mode=ro", uri=True)
+    ) as db:
+        _check_project(db, project)
+        exists = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_TABLE,)
+        ).fetchone()
+        if exists is None:
+            return []
+        rows = db.execute(
+            f"SELECT id, created_at, kind, component, artifact_path, artifact_sha256, "
+            f"image_id, provider, analysis_sha256 FROM {_TABLE} ORDER BY id"
+        ).fetchall()
+    return [
+        {
+            "id": row[0],
+            "created_at": row[1],
+            "kind": row[2],
+            "component": row[3],
+            "artifact_path": row[4],
+            "artifact_sha256": row[5],
+            "image_id": row[6],
+            "provider": row[7],
+            "analysis_sha256": row[8],
+        }
+        for row in rows
+    ]
+
+
+def project_firmware_inventory(project: SavedProject) -> JsonObject:
+    """Return executable candidates and revalidated historical associations.
+
+    Parameters
+    ----------
+    project : SavedProject
+        Selected project whose saved context and firmware workspace are inspected.
+
+    Returns
+    -------
+    JsonObject
+        Executables, image candidates and saved links with explicit current statuses.
+
+    Raises
+    ------
+    ValueError
+        If the project context or a firmware image is invalid.
+    OSError
+        If the firmware workspace cannot be read.
+    sqlite3.Error
+        If the project database cannot be read.
+    """
+    executables = _executables(project)
+    images = _images(project)
+    digests = {image.image_id: _elf_digest(image) for image in images}
+    by_id = {image.image_id: image for image in images}
+    statuses = {item: _local_status(project, item) for item in executables}
+    entries: list[JsonValue] = [
+        {
+            "kind": item.kind,
+            "component": item.component,
+            "path": item.path,
+            "sha256": item.sha256,
+            "local_status": statuses[item][0],
+            "local_reason": statuses[item][1],
+            "matching_images": [
+                image_id
+                for image_id, digest in digests.items()
+                if digest == item.sha256 and digest is not None
+            ],
+        }
+        for item in executables
+    ]
+    links: list[JsonValue] = []
+    for record in _records(project):
+        matched = next(
+            (
+                item
+                for item in executables
+                if item.kind == record["kind"]
+                and item.component == record["component"]
+                and item.path == record["artifact_path"]
+                and item.sha256 == record["artifact_sha256"]
+            ),
+            None,
+        )
+        image_id = record["image_id"]
+        image = by_id.get(image_id) if isinstance(image_id, str) else None
+        local_status, reason = statuses[matched] if matched is not None else ("changed", None)
+        status = (
+            "missing_image"
+            if image is None
+            else (
+                "changed"
+                if matched is None or digests[image.image_id] != record["artifact_sha256"]
+                else "current"
+            )
+        )
+        if status == "current" and local_status != "current":
+            status = "stale_artifact" if local_status == "changed" else "unavailable_artifact"
+        provider, expected = record["provider"], record["analysis_sha256"]
+        analysis_status = "not_selected"
+        analysis_reason: str | None = None
+        if isinstance(provider, str) and image is not None:
+            try:
+                _, actual = load_firmware_analysis(image, provider)
+                analysis_status = "current" if actual == expected else "changed"
+            except (OSError, ValueError, AnalysisError) as error:
+                analysis_status = "unavailable"
+                analysis_reason = str(error)
+        elif isinstance(provider, str):
+            analysis_status = "unavailable"
+            analysis_reason = "firmware image is missing"
+        links.append(
+            {
+                **record,
+                "status": status,
+                "local_status": local_status,
+                "local_reason": reason,
+                "analysis_status": analysis_status,
+                "analysis_reason": analysis_reason,
+            }
+        )
+    return {
+        "project": project.name,
+        "executables": entries,
+        "images": [
+            {"image_id": image.image_id, "elf_sha256": digests[image.image_id]} for image in images
+        ],
+        "links": links,
+        "limitation": "Artifact matches do not establish target identity or source build provenance.",
+    }
+
+
+def link_project_firmware(
+    project: SavedProject,
+    kind: str,
+    component: str,
+    artifact_path: str,
+    image_id: str,
+    provider: str | None = None,
+) -> JsonObject:
+    """Persist an explicit matching ELF and optional verified analysis snapshot.
+
+    Parameters
+    ----------
+    project : SavedProject
+        Selected project containing the executable and firmware workspace.
+    kind : str
+        Declared component kind.
+    component : str
+        Declared component name.
+    artifact_path : str
+        Project-relative executable path.
+    image_id : str
+        Explicitly selected firmware image identifier.
+    provider : str or None
+        Analysis provider to bind, or None to link the image alone.
+
+    Returns
+    -------
+    JsonObject
+        Immutable link with artifact, image and optional analysis identities.
+
+    Raises
+    ------
+    ValueError
+        If the executable, image, digest or analysis does not match.
+    OSError
+        If the project or firmware files cannot be read.
+    sqlite3.Error
+        If the association cannot be recorded.
+    """
+    executable = next(
+        (
+            item
+            for item in _executables(project)
+            if (item.kind, item.component, item.path) == (kind, component, artifact_path)
+        ),
+        None,
+    )
+    if executable is None or executable.sha256 is None:
+        raise ValueError("select a declared executable with a transferred artifact digest")
+    image = next((item for item in _images(project) if item.image_id == image_id), None)
+    if image is None:
+        raise ValueError("unknown firmware image")
+    if _elf_digest(image) != executable.sha256:
+        raise ValueError("firmware ELF digest does not match the project artifact")
+    analysis_digest = None if provider is None else load_firmware_analysis(image, provider)[1]
+    local_status, local_reason = _local_status(project, executable)
+    timestamp = datetime.now(UTC).isoformat(timespec="seconds")
+    if project.database.is_symlink():
+        raise ValueError("project database must not be a symbolic link")
+    with (
+        closing(sqlite3.connect(project.database.absolute().as_uri() + "?mode=rw", uri=True)) as db,
+        db,
+    ):
+        db.execute("BEGIN IMMEDIATE")
+        _check_project(db, project)
+        db.execute(
+            f"CREATE TABLE IF NOT EXISTS {_TABLE} ("
+            "id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, kind TEXT NOT NULL, "
+            "component TEXT NOT NULL, artifact_path TEXT NOT NULL, artifact_sha256 TEXT NOT NULL, "
+            "image_id TEXT NOT NULL, provider TEXT, analysis_sha256 TEXT)"
+        )
+        cursor = db.execute(
+            f"INSERT INTO {_TABLE} "
+            "(created_at, kind, component, artifact_path, artifact_sha256, image_id, "
+            "provider, analysis_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                timestamp,
+                kind,
+                component,
+                artifact_path,
+                executable.sha256,
+                image_id,
+                provider,
+                analysis_digest,
+            ),
+        )
+        link_id = cursor.lastrowid
+    return {
+        "id": link_id,
+        "created_at": timestamp,
+        "kind": kind,
+        "component": component,
+        "artifact_path": artifact_path,
+        "artifact_sha256": executable.sha256,
+        "image_id": image_id,
+        "provider": provider,
+        "analysis_sha256": analysis_digest,
+        "local_status": local_status,
+        "local_reason": local_reason,
+        "limitation": "Artifact matches do not establish target identity or source build provenance.",
+    }
