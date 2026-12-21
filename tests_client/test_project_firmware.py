@@ -147,6 +147,90 @@ def test_project_firmware_associations_survive_reload_and_detect_stale_inputs(
     asyncio.run(workflow())
 
 
+def test_declared_project_elf_import_is_explicit_and_unlinked(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    elf = "output/build/camelot_private/hello.elf"
+    (root / elf).write_bytes(_minimal_elf())
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    projects = Projects(tmp_path / "projects")
+
+    async def workflow() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._append_output = Mock()
+        app._projects = projects
+        app._audit.set_project(loaded)
+        await app._manage_project(["--create", "device", "1"])
+        app.client.request = Mock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+        saved = app._saved_project
+        assert saved is not None
+        await app.execute_command(f"project --firmware-import application hello {elf}")
+        result = json.loads(app._append_output.call_args.args[0])
+        assert result["image_id"]
+        assert result["artifact_sha256"] == hashlib.sha256((root / elf).read_bytes()).hexdigest()
+        assert result["analysis"] is None and result["link_id"] is None
+        image = FirmwareWorkspace(saved.firmware).get_image(result["image_id"])
+        assert image is not None
+        assert firmware_input_digest(image) == result["artifact_sha256"]
+        inventory = json.loads(await app._manage_project(["--firmware"]))
+        assert inventory["links"] == []
+        assert any(item["image_id"] == image.image_id for item in inventory["images"])
+        app.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+        with pytest.raises(ValueError, match="declared executable"):
+            await app._manage_project(["--firmware-import", "application", "unknown", elf])
+        (root / elf).write_bytes(b"changed")
+        with pytest.raises(ValueError, match="not current: changed"):
+            await app._manage_project(["--firmware-import", "application", "hello", elf])
+
+        reopened = SilicoreDashboardApp("ws://127.0.0.1:1")
+        reopened._append_output = Mock()
+        reopened._projects = projects
+        reopened.client.request = Mock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+        await reopened._manage_project(["--load", "device"])
+        await reopened.execute_command(f"project --firmware-import application hello {elf}")
+        reopened.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+    asyncio.run(workflow())
+
+
+def test_project_panel_imports_selected_elf_without_linking(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    elf = "output/build/camelot_private/hello.elf"
+    (root / elf).write_bytes(_minimal_elf())
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    projects = Projects(tmp_path / "projects")
+
+    async def workflow() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._append_output = Mock()
+        app._projects = projects
+        app._audit.set_project(loaded)
+        async with app.run_test(size=(160, 70)) as pilot:
+            await pilot.pause()
+            await app._manage_project(["--create", "device", "1"])
+            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
+            app.query_one("#project-firmware-section", Collapsible).collapsed = False
+            await pilot.pause()
+            app.query_one("#project-firmware-refresh", Button).press()
+            await pilot.pause(0.2)
+            selector = app.query_one("#project-firmware-elf", Select)
+            selector.value = json.dumps(["application", "hello", elf])
+            app.query_one("#project-firmware-import", Button).press()
+            await pilot.pause(0.3)
+            image_id = app.query_one("#project-firmware-image", Select).value
+            assert isinstance(image_id, str)
+            assert image_id != Select.NULL
+            data = "\n".join(
+                line.text for line in app.query_one("#project-firmware-view", RichLog).lines
+            )
+            assert image_id in data
+            assert "links:" in data and "(empty list)" in data
+
+    asyncio.run(workflow())
+
+
 @pytest.mark.parametrize("damage", ["artifact_changed", "artifact_missing", "manifest_invalid"])
 def test_independent_project_images_remain_accessible_when_another_is_corrupt(
     tmp_path: Path, damage: str

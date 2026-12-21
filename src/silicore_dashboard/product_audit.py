@@ -680,7 +680,7 @@ def _identity(
     if dossier is None:
         raise ValueError("start an audit dossier before attaching an identity result")
     metadata, events = dossier
-    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    image = workspace.get_image(image_id)
     if image is None:
         raise ValueError("unknown firmware image")
     if len(image.manifest["artifacts"]) != 1 or image.manifest["artifacts"][0]["format"] != "elf":

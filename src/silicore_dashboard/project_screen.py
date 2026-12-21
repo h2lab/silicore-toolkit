@@ -88,6 +88,7 @@ class ProjectPanel(Vertical):
         ):
             yield Button("Refresh ELF and firmware inventory", id="project-firmware-refresh")
             yield Select[str]([], prompt="Select a declared ELF", id="project-firmware-elf")
+            yield Button("Import selected ELF", id="project-firmware-import")
             yield Select[str]([], prompt="Select a firmware image", id="project-firmware-image")
             yield Input(placeholder="Analysis provider (optional)", id="project-firmware-provider")
             yield Button("Link selected ELF and image", id="project-firmware-link")
@@ -269,7 +270,7 @@ class ProjectPanel(Vertical):
             selector.set_options([(name, name) for name in data])
             selector.value = saved.name if saved is not None and saved.name in data else Select.NULL
 
-    async def _refresh_firmware(self) -> None:
+    async def _refresh_firmware(self, *, select_image: str | None = None) -> None:
         self._firmware_project = None
         self._firmware_executables.clear()
         self._firmware_links.clear()
@@ -325,6 +326,11 @@ class ProjectPanel(Vertical):
         with self.prevent(Select.Changed):
             self.query_one("#project-firmware-elf", Select).set_options(options)
             self.query_one("#project-firmware-image", Select).set_options(image_options)
+            image_selector = self.query_one("#project-firmware-image", Select)
+            if select_image is not None and any(
+                image_id == select_image for _, image_id in image_options
+            ):
+                image_selector.value = select_image
             self.query_one("#project-firmware-saved", Select).set_options(link_options)
         self._firmware_project = saved.database.resolve()
         view = self.query_one("#project-firmware-view", RichLog)
@@ -478,6 +484,26 @@ class ProjectPanel(Vertical):
             await self._manage(args)
             await self._refresh_firmware()
             self._status("Association saved; artifact identity does not verify the target.")
+            return
+        if action == "project-firmware-import":
+            saved = self._saved_project()
+            if saved is None or saved.database.resolve() != self._firmware_project:
+                raise ValueError("project changed; refresh the firmware inventory")
+            executable = self.query_one("#project-firmware-elf", Select).value
+            if not isinstance(executable, str) or executable not in self._firmware_executables:
+                raise ValueError("select a declared ELF")
+            result = json.loads(
+                await self._manage(["--firmware-import", *self._firmware_executables[executable]])
+            )
+            image_id = result.get("image_id") if isinstance(result, dict) else None
+            if not isinstance(image_id, str):
+                raise ValueError("invalid project firmware import result")
+            if self._saved_project() != saved:
+                raise ValueError("project changed during import; refresh the firmware inventory")
+            await self._refresh_firmware(select_image=image_id)
+            self._status(
+                f"ELF imported as {image_id}; select it and explicitly create an association."
+            )
             return
         if action in (
             "project-firmware-attach",

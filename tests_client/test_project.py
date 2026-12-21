@@ -269,7 +269,11 @@ def test_named_project_reopens_offline_and_isolates_data(
             button.scroll_visible(animate=False, force=True, immediate=True)
             await pilot.pause(0.1)
             assert await pilot.click("#project-details-show")
-            await pilot.pause()
+            await until(
+                pilot,
+                lambda: bool(reopened.query_one("#project-details-view", RichLog).lines)
+                or "Error:" in str(reopened.query_one("#project-status", Static).render()),
+            )
             assert reopened.query_one("#project-details-view", RichLog).lines
             reopened.query_one("#project-new-id", Input).value = "offline"
             reopened.query_one("#project-new-name", Input).value = "Offline model"

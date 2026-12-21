@@ -339,6 +339,7 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | `project --show` | Display the selected project's historical RTOS metadata. |
 | `project --load NAME` | Reopen a named project and its local state without contacting the server. |
 | `project --firmware` | List declared project ELFs, matching firmware images and saved link statuses. |
+| `project --firmware-import KIND COMPONENT ARTIFACT` | Import one declared ELF into the selected project's firmware workspace; does not analyze or link it. |
 | `project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]` | Record an explicit ELF/image association and optionally bind a saved analysis snapshot. |
 | `project --firmware-functions LINK_ID [OFFSET]` | List a page of functions from the association's unchanged analysis. |
 | `project --firmware-review LINK_ID [FUNCTION_ADDRESS]` | Open the exact linked analysis in the interactive reverse view. |
@@ -370,12 +371,14 @@ End the agent session with `/end` and stop an active audit dossier before
 switching projects. A nonempty in-memory conversation journal cannot be
 discarded by switching projects; create or load a project before using it.
 
-To connect a declared project ELF to an existing firmware image, import that ELF
-with `firmware import FILE`, optionally run `firmware analyze IMAGE_ID`, then
-inspect and select the intended candidate:
+To connect a declared project ELF, import it into the selected project's firmware
+workspace with `project --firmware-import`, optionally run
+`firmware analyze IMAGE_ID`, then inspect and select the intended candidate:
 
 ```text
 project --firmware
+project --firmware-import application hello output/build/camelot_private/hello.elf
+firmware analyze IMAGE_ID
 project --firmware-link application hello output/build/camelot_private/hello.elf IMAGE_ID ghidra
 ```
 
@@ -384,6 +387,12 @@ from your project and inventory. The **Project** tab provides the same inventory
 and explicit selection. Only a complete ELF digest match can be linked; duplicate
 matching images are shown separately and are never selected automatically. An
 association without a provider identifies an image but not an analysis.
+Use **Import selected ELF** to copy a declared project ELF into that project's
+firmware workspace without running analysis or creating a link. The prompt
+command has the same behavior; analyze the resulting image separately if desired,
+then select the image and explicitly create the association.
+If the source ELF changes during the copy, the imported image is retained for
+inspection but the command reports the mismatch and does not create an association.
 
 Links are retained in the project database and rechecked when the inventory is
 requested. The local project ELF may be current, changed, missing or unavailable;

@@ -185,7 +185,8 @@ def project_firmware_inventory(project: SavedProject) -> JsonObject:
     Raises
     ------
     ValueError
-        If the project context or a firmware image is invalid.
+        If the project context or firmware workspace is invalid. Invalid images are
+        reported individually without hiding valid project images.
     OSError
         If the firmware workspace cannot be read.
     sqlite3.Error
@@ -283,6 +284,94 @@ def project_firmware_inventory(project: SavedProject) -> JsonObject:
         "images": image_entries,
         "links": links,
         "limitation": "Artifact matches do not establish target identity or source build provenance.",
+    }
+
+
+def import_project_firmware(
+    project: SavedProject, kind: str, component: str, artifact_path: str
+) -> JsonObject:
+    """Import one declared project ELF into its named firmware workspace.
+
+    The operation does not analyze or associate the ELF. The auditor must
+    explicitly select the imported image and create a link separately.
+
+    Parameters
+    ----------
+    project : SavedProject
+        Selected project whose declared ELF is imported.
+    kind : str
+        Declared component kind.
+    component : str
+        Declared component name.
+    artifact_path : str
+        Project-relative ELF path from the transferred manifest.
+
+    Returns
+    -------
+    JsonObject
+        Imported image identity and the project ELF digest.
+
+    Raises
+    ------
+    ValueError
+        If the selected artifact is undeclared, stale or not a valid ELF.
+    OSError
+        If the artifact or project firmware workspace cannot be read or written.
+    sqlite3.Error
+        If the saved project context cannot be validated.
+    """
+    _records(project)
+    executable = next(
+        (
+            item
+            for item in _executables(project)
+            if (item.kind, item.component, item.path) == (kind, component, artifact_path)
+        ),
+        None,
+    )
+    if executable is None or executable.sha256 is None:
+        raise ValueError("select a declared executable with a transferred artifact digest")
+    status, reason = _local_status(project, executable)
+    if status != "current":
+        raise ValueError(f"project ELF is not current: {status}: {reason}")
+    root = project.snapshot.get("local_root")
+    relative = PurePosixPath(executable.path)
+    if (
+        not isinstance(root, str)
+        or relative.is_absolute()
+        or ".." in relative.parts
+        or relative.as_posix() != executable.path
+        or "\\" in executable.path
+    ):
+        raise ValueError("invalid project artifact path")
+    base = Path(root).resolve(strict=True)
+    source = base.joinpath(*relative.parts).resolve(strict=True)
+    source.relative_to(base)
+    if source.suffix.lower() != ".elf":
+        raise ValueError("project firmware import requires a declared ELF")
+    image = _workspace(project).import_image(source)
+    actual_digest = _elf_digest(image)
+    if actual_digest != executable.sha256:
+        raise ValueError(
+            "project ELF changed during import; image retained but not associated "
+            f"(expected {executable.sha256}, imported {actual_digest})"
+        )
+    status, reason = _local_status(project, executable)
+    if status != "current":
+        raise ValueError(
+            f"project ELF changed during import; image retained but not associated: "
+            f"{status}: {reason}"
+        )
+    return {
+        "project": project.name,
+        "kind": executable.kind,
+        "component": executable.component,
+        "artifact_path": executable.path,
+        "artifact_sha256": executable.sha256,
+        "image_id": image.image_id,
+        "analysis": None,
+        "link_id": None,
+        "limitation": "Imported only; no analysis, association or target identity is asserted.",
     }
 
 

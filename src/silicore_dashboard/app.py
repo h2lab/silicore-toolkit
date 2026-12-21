@@ -101,6 +101,7 @@ from .llm.store import ContextStore, StoreError, import_journal
 from .llm.skills import SkillBrowser
 from .project import load_project, supported_project_types
 from .project_firmware import (
+    import_project_firmware,
     link_project_firmware,
     project_firmware_functions,
     project_firmware_inventory,
@@ -1225,7 +1226,13 @@ class SilicoreDashboardApp(App[None]):
                 project = self._audit.project
                 self._finish_manual(operation, "ok", {} if project is None else project.to_json())
                 arguments = shlex.split(command)
-                if arguments[1:2] != ["--firmware-review"]:
+                if tuple(arguments[1:2]) not in {
+                    ("--firmware",),
+                    ("--firmware-import",),
+                    ("--firmware-link",),
+                    ("--firmware-functions",),
+                    ("--firmware-review",),
+                }:
                     await self._audit_checkpoint()
                 return
             firmware = await self._execute_firmware_command(command)
@@ -1449,9 +1456,16 @@ class SilicoreDashboardApp(App[None]):
                 self._manual_running -= 1
             self._finish_manual(operation, "ok", {"project_firmware_review": result})
             return json.dumps(result, indent=2)
-        if args[:1] in (["--firmware"], ["--firmware-link"], ["--firmware-functions"]):
+        if args[:1] in (
+            ["--firmware"],
+            ["--firmware-import"],
+            ["--firmware-link"],
+            ["--firmware-functions"],
+        ):
             if args[0] == "--firmware" and len(args) != 1:
                 raise ValueError("Usage: project --firmware")
+            if args[0] == "--firmware-import" and len(args) != 4:
+                raise ValueError("Usage: project --firmware-import KIND COMPONENT ARTIFACT")
             if args[0] == "--firmware-link" and len(args) not in (5, 6):
                 raise ValueError(
                     "Usage: project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]"
@@ -1473,6 +1487,16 @@ class SilicoreDashboardApp(App[None]):
             try:
                 if args[0] == "--firmware":
                     result = await asyncio.to_thread(project_firmware_inventory, saved)
+                elif args[0] == "--firmware-import":
+                    operation = self._begin_manual(shlex.join(["project", *args]))
+                    try:
+                        result = await asyncio.to_thread(
+                            import_project_firmware, saved, args[1], args[2], args[3]
+                        )
+                    except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                        self._finish_manual(operation, "error", {"message": str(error)})
+                        raise
+                    self._finish_manual(operation, "ok", {"project_firmware_import": result})
                 elif args[0] == "--firmware-functions":
                     offset = int(args[2]) if len(args) == 3 else 0
                     operation = self._begin_manual(shlex.join(["project", *args]))
@@ -1533,6 +1557,7 @@ class SilicoreDashboardApp(App[None]):
             raise ValueError(
                 "Usage: project --list | --show | --load NAME | --create NAME VERSION | "
                 "--import-llm FILE | --firmware | "
+                "--firmware-import KIND COMPONENT ARTIFACT | "
                 "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
                 "--firmware-functions LINK_ID [OFFSET] | "
                 "--firmware-review LINK_ID [FUNCTION_ADDRESS]"
@@ -2488,6 +2513,10 @@ def _help_text(
         ),
         Text("  project --list | --show | --load NAME  List, inspect and reopen projects offline."),
         Text("  project --firmware  List project ELF candidates and saved firmware links."),
+        Text(
+            "  project --firmware-import KIND COMPONENT ARTIFACT  "
+            "Import one declared ELF without analyzing or linking it."
+        ),
         Text(
             "  project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]  "
             "Link a matching ELF and optional analysis."
