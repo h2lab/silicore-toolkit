@@ -340,6 +340,7 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | `project --load NAME` | Reopen a named project and its local state without contacting the server. |
 | `project --firmware` | List declared project ELFs, matching firmware images and saved link statuses. |
 | `project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]` | Record an explicit ELF/image association and optionally bind a saved analysis snapshot. |
+| `project --firmware-functions LINK_ID [OFFSET]` | List a page of functions from the association's unchanged analysis. |
 | `project --import-llm FILE` | Explicitly import a legacy conversation journal into the selected project's empty conversation journal. |
 
 For example:
@@ -408,6 +409,26 @@ digest, image ID, and optional provider and analysis digest. An image-only
 association creates firmware evidence; a provider association creates analysis
 evidence. The result is a historical snapshot, not proof of target identity,
 source authorization, source build provenance or complete analysis.
+
+To navigate from an association to functions and attach a specific instruction:
+
+```text
+project --firmware-functions LINK_ID
+audit product attach project-correlate LINK_ID FUNCTION_ADDRESS INSTRUCTION_ADDRESS
+```
+
+The **Project** tab offers the same operations. A selected provider result is
+required, and its digest and the ELF association are checked again during each
+operation. The instruction must belong to the selected function. Add `--svd
+FILE` for an optional local SVD, or `--source PROJECT_PATH` to record the digest
+of an explicitly selected source whose name matches a DWARF location. Source
+access requires the matching actively transferred project; reloading historical
+metadata does not authorize sources. The resulting evidence retains the project
+link, component and ELF path and digest, image and analysis identities, and
+instruction/DWARF details. None of these links proves execution or a source build.
+The agent can request `project_firmware_functions` for paginated function names
+after auditor approval, including after offline project reload; it uses the
+recorded analysis rather than a replacement.
 
 Older conversation journals are not imported automatically. After selecting a
 new project, use `project --import-llm FILE` or the button in the **Project**

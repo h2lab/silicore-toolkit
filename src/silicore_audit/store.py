@@ -21,6 +21,7 @@ from .model import (
     CorroboratedFinding,
     Evidence,
     ElfAnalysisEvidence,
+    ProjectElfAnalysisEvidence,
     ProjectFirmwareEvidence,
     RegisterReference,
     Review,
@@ -91,8 +92,6 @@ def _read(db: sqlite3.Connection) -> AuditProject:
                             **data,
                         )
                 else:
-                    if has_project_link:
-                        raise ValueError("instruction evidence cannot contain a project link")
                     if not isinstance(location, dict):
                         raise ValueError("invalid analysis location")
                     location["operands"] = tuple(location["operands"])
@@ -103,6 +102,10 @@ def _read(db: sqlite3.Connection) -> AuditProject:
                     artifact_items = tuple(AuditArtifact(**a) for a in artifacts)
                     parsed_location = AnalysisLocation(**location)
                     if elf is None:
+                        if has_project_link:
+                            raise ValueError(
+                                "project instruction evidence requires ELF correlation"
+                            )
                         action = AnalysisEvidence(
                             artifacts=artifact_items, location=parsed_location, **data
                         )
@@ -112,12 +115,23 @@ def _read(db: sqlite3.Connection) -> AuditProject:
                         elf["symbols"] = tuple(elf["symbols"])
                         elf["locations"] = tuple(ElfLocation(**item) for item in elf["locations"])
                         elf["limitations"] = tuple(elf["limitations"])
-                        action = ElfAnalysisEvidence(
-                            artifacts=artifact_items,
-                            location=parsed_location,
-                            elf=ElfAddressEvidence(**elf),
-                            **data,
-                        )
+                        parsed_elf = ElfAddressEvidence(**elf)
+                        if has_project_link:
+                            action = ProjectElfAnalysisEvidence(
+                                artifacts=artifact_items,
+                                location=parsed_location,
+                                elf=parsed_elf,
+                                project_name=project_name,
+                                project_link_id=project_link_id,
+                                **data,
+                            )
+                        else:
+                            action = ElfAnalysisEvidence(
+                                artifacts=artifact_items,
+                                location=parsed_location,
+                                elf=parsed_elf,
+                                **data,
+                            )
             elif "classification" in data:
                 if "supporting_evidence_ids" in data:
                     data["supporting_evidence_ids"] = tuple(data["supporting_evidence_ids"])

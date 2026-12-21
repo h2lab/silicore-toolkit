@@ -219,6 +219,21 @@ class ElfAnalysisEvidence(AnalysisEvidence):
 
 
 @dataclass(frozen=True)
+class ProjectElfAnalysisEvidence(ElfAnalysisEvidence):
+    """Instruction correlation bound to an explicit project association."""
+
+    project_name: str
+    project_link_id: int
+
+    def __post_init__(self) -> None:
+        """Validate the instruction correlation and project link identity."""
+        super().__post_init__()
+        _text(self.project_name)
+        if type(self.project_link_id) is not int or self.project_link_id < 1:
+            raise ValueError("invalid project firmware link ID")
+
+
+@dataclass(frozen=True)
 class Review:
     """A local auditor's decision, not an agent-generated conclusion."""
 

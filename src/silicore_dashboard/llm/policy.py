@@ -418,7 +418,14 @@ class ProtectionPolicy:
                     "a timed-out or cancelled data-flow scan may continue running",
                 ),
             )
-        if call.name in ("firmware_functions", "firmware_decompile"):
+        if call.name == "project_firmware_functions" and self._denied_tools & {
+            "firmware_functions",
+            "project_details",
+        }:
+            return PolicyDecision(
+                PolicyOutcome.DENY, ("underlying project or firmware disclosure is prohibited",)
+            )
+        if call.name in ("firmware_functions", "firmware_decompile", "project_firmware_functions"):
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,
                 (

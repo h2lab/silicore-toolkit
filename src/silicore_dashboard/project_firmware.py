@@ -273,6 +273,130 @@ def project_firmware_inventory(project: SavedProject) -> JsonObject:
     }
 
 
+def current_project_firmware_link(
+    project: SavedProject, link_id: int, *, require_analysis: bool = False
+) -> JsonObject:
+    """Return one revalidated association, rejecting stale or missing inputs.
+
+    Parameters
+    ----------
+    project : SavedProject
+        Selected named project.
+    link_id : int
+        Explicit association identifier.
+    require_analysis : bool
+        Require an unchanged provider result.
+
+    Returns
+    -------
+    JsonObject
+        The exact saved association and its current status.
+
+    Raises
+    ------
+    ValueError
+        If the link or its required analysis cannot be used.
+    """
+    if type(link_id) is not int or link_id < 1:
+        raise ValueError("invalid project firmware link ID")
+    links = project_firmware_inventory(project)["links"]
+    if not isinstance(links, list):
+        raise ValueError("invalid project firmware inventory")
+    link = next(
+        (item for item in links if isinstance(item, dict) and item.get("id") == link_id),
+        None,
+    )
+    if link is None:
+        raise ValueError("unknown project firmware link")
+    if link.get("status") != "current":
+        raise ValueError(f"project firmware link is not current: {link.get('status')}")
+    provider = link.get("provider")
+    status = link.get("analysis_status")
+    if provider is not None and status != "current":
+        raise ValueError(f"project firmware analysis is not current: {status}")
+    if require_analysis and (not isinstance(provider, str) or status != "current"):
+        raise ValueError("project firmware link has no selected analysis")
+    return link
+
+
+def project_firmware_functions(
+    project: SavedProject, link_id: int, offset: int = 0, limit: int = 10
+) -> JsonObject:
+    """Return a bounded page of functions from the association's exact analysis.
+
+    Parameters
+    ----------
+    project : SavedProject
+        Named project to inspect.
+    link_id : int
+        Explicit association with a selected analysis.
+    offset : int
+        Zero-based function index.
+    limit : int
+        Maximum number of functions, between one and ten.
+
+    Returns
+    -------
+    JsonObject
+        A bounded page with analysis provenance and limitations.
+
+    Raises
+    ------
+    ValueError
+        If the page or association is invalid or changes during inspection.
+    """
+    if type(offset) is not int or not 0 <= offset <= 1000000:
+        raise ValueError("invalid function page offset")
+    if type(limit) is not int or not 1 <= limit <= 10:
+        raise ValueError("invalid function page limit")
+    link = current_project_firmware_link(project, link_id, require_analysis=True)
+    image_id, provider = link.get("image_id"), link.get("provider")
+    if not isinstance(image_id, str) or not isinstance(provider, str):
+        raise ValueError("invalid project firmware link identity")
+    image = next((item for item in _images(project) if item.image_id == image_id), None)
+    if image is None:
+        raise ValueError("project firmware image is unavailable")
+    analysis, digest = load_firmware_analysis(image, provider)
+    if digest != link.get("analysis_sha256") or analysis.sha256 != link.get("artifact_sha256"):
+        raise ValueError("project firmware analysis changed; reload the association")
+    items: list[JsonValue] = []
+    page: JsonObject = {
+        "section": "firmware_functions",
+        "project": project.name,
+        "link_id": link_id,
+        "image_id": image_id,
+        "provider": provider,
+        "analysis_sha256": digest,
+        "offset": offset,
+        "limit": limit,
+        "total": len(analysis.functions),
+        "items": items,
+        "has_more": offset < len(analysis.functions),
+        "byte_limited": False,
+        "limitation": "Static provider functions; target execution and source provenance unverified.",
+    }
+    for function in analysis.functions[offset : offset + limit]:
+        items.append(
+            {
+                "name": function.name,
+                "start": function.start,
+                "end": function.end,
+                "instruction_count": len(function.instructions),
+            }
+        )
+        page["has_more"] = offset + len(items) < len(analysis.functions)
+        if len(json.dumps({"result": page, "truncated": False}, ensure_ascii=True)) > 8192:
+            items.pop()
+            if not items:
+                raise ValueError("one function exceeds the 8192-byte result limit")
+            page["has_more"] = True
+            page["byte_limited"] = True
+            break
+    if current_project_firmware_link(project, link_id, require_analysis=True) != link:
+        raise ValueError("project firmware association changed during inspection")
+    return page
+
+
 def link_project_firmware(
     project: SavedProject,
     kind: str,

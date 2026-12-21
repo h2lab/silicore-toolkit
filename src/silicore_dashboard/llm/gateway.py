@@ -369,6 +369,7 @@ class ToolGateway:
         sources: SourceBrowser | None = None,
         sources_current: Callable[[], bool] | None = None,
         project_details: Callable[[str, int, int], JsonObject] | None = None,
+        project_firmware_functions: Callable[[int, int, int], JsonObject] | None = None,
         product_tools: Callable[[str, JsonObject], JsonObject] | None = None,
         project_current: Callable[[], bool] | None = None,
         elf: ElfInspector | None = None,
@@ -399,6 +400,7 @@ class ToolGateway:
         self._sources = sources
         self._sources_current = sources_current
         self._project_details = project_details
+        self._project_firmware_functions = project_firmware_functions
         self._product_tools = product_tools
         self._project_current = project_current
         self._elf = elf
@@ -942,6 +944,51 @@ class ToolGateway:
                         results.append(
                             trace.result(step, call.call_id, product_data, command=False)
                         )
+                        continue
+                    if call.method == "local.project.firmware_functions":
+                        if (
+                            self._project_firmware_functions is None
+                            or self._project_current is None
+                            or not self._project_current()
+                        ):
+                            raise GatewayError(
+                                "loaded project changed or firmware association is unavailable; "
+                                "open a new agent session",
+                                tuple(results),
+                            )
+                        arguments = call.tool_call().arguments
+                        link_id, offset, limit = (
+                            arguments["link_id"],
+                            arguments["offset"],
+                            arguments["limit"],
+                        )
+                        if any(type(value) is not int for value in (link_id, offset, limit)):
+                            raise GatewayError("invalid project firmware arguments", tuple(results))
+                        assert isinstance(link_id, int)
+                        assert isinstance(offset, int) and isinstance(limit, int)
+                        try:
+                            with trace.span("gateway.call", kind="project", **labels):
+                                page = await asyncio.wait_for(
+                                    asyncio.to_thread(
+                                        self._project_firmware_functions, link_id, offset, limit
+                                    ),
+                                    timeout=call.timeout,
+                                )
+                        except TimeoutError:
+                            results.append(
+                                _failure(call.call_id, "project firmware access timed out")
+                            )
+                            break
+                        except (AnalysisError, OSError, sqlite3.Error, ValueError) as error:
+                            results.append(_failure(call.call_id, str(error)))
+                            break
+                        if not self._project_current():
+                            raise GatewayError(
+                                "loaded project changed during firmware access; "
+                                "open a new agent session",
+                                tuple(results),
+                            )
+                        results.append(trace.result(step, call.call_id, page, command=False))
                         continue
                     if call.method == "local.project.details":
                         if (

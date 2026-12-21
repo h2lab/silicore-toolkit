@@ -100,7 +100,11 @@ from .llm.rendering import (
 from .llm.store import ContextStore, StoreError, import_journal
 from .llm.skills import SkillBrowser
 from .project import load_project, supported_project_types
-from .project_firmware import link_project_firmware, project_firmware_inventory
+from .project_firmware import (
+    link_project_firmware,
+    project_firmware_functions,
+    project_firmware_inventory,
+)
 from .projects import Projects, SavedProject
 from .project_screen import ProjectPanel
 from .rpc import JsonRpcClient, RpcError
@@ -1407,13 +1411,15 @@ class SilicoreDashboardApp(App[None]):
                 },
                 indent=2,
             )
-        if args[:1] in (["--firmware"], ["--firmware-link"]):
+        if args[:1] in (["--firmware"], ["--firmware-link"], ["--firmware-functions"]):
             if args[0] == "--firmware" and len(args) != 1:
                 raise ValueError("Usage: project --firmware")
             if args[0] == "--firmware-link" and len(args) not in (5, 6):
                 raise ValueError(
                     "Usage: project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]"
                 )
+            if args[0] == "--firmware-functions" and len(args) not in (2, 3):
+                raise ValueError("Usage: project --firmware-functions LINK_ID [OFFSET]")
             saved = self._saved_project
             if saved is None:
                 raise ValueError("load a named project first")
@@ -1429,6 +1435,17 @@ class SilicoreDashboardApp(App[None]):
             try:
                 if args[0] == "--firmware":
                     result = await asyncio.to_thread(project_firmware_inventory, saved)
+                elif args[0] == "--firmware-functions":
+                    offset = int(args[2]) if len(args) == 3 else 0
+                    operation = self._begin_manual(shlex.join(["project", *args]))
+                    try:
+                        result = await asyncio.to_thread(
+                            project_firmware_functions, saved, int(args[1]), offset
+                        )
+                    except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                        self._finish_manual(operation, "error", {"message": str(error)})
+                        raise
+                    self._finish_manual(operation, "ok", {"project_firmware_functions": result})
                 else:
                     provider = args[5] if len(args) == 6 else None
                     operation = self._begin_manual(shlex.join(["project", *args]))
@@ -1478,7 +1495,8 @@ class SilicoreDashboardApp(App[None]):
             raise ValueError(
                 "Usage: project --list | --show | --load NAME | --create NAME VERSION | "
                 "--import-llm FILE | --firmware | "
-                "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]"
+                "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
+                "--firmware-functions LINK_ID [OFFSET]"
             )
         if (args[0] == "--load" and len(args) != 2) or (args[0] == "--create" and len(args) != 3):
             raise ValueError("Usage: project --list | --load NAME | --create NAME VERSION")
@@ -2435,6 +2453,7 @@ def _help_text(
             "  project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]  "
             "Link a matching ELF and optional analysis."
         ),
+        Text("  project --firmware-functions LINK_ID [OFFSET]  List linked analysis functions."),
         Text("  project --import-llm FILE  Import an old conversation journal explicitly."),
         Text("    Reopened RTOS context is historical; reloading it does not verify the target."),
         Text("  audit [FILE]  Show the audit context; optionally save it as JSON to a local FILE."),

@@ -972,6 +972,19 @@ _PROJECT_TOOLS = (
             _Parameter("limit", "integer", "Maximum items in this page.", False, 1, 10, default=5),
         ),
     ),
+    _Tool(
+        "project_firmware_functions",
+        "List functions from the exact analysis bound to a project firmware link. "
+        "Requires approval; static results do not prove execution on the target.",
+        "local.project.firmware_functions",
+        parameters=(
+            _Parameter(
+                "link_id", "integer", "Project firmware link ID.", minimum=1, maximum=2**63 - 1
+            ),
+            _Parameter("offset", "integer", "First function index.", False, 0, 1000000, default=0),
+            _Parameter("limit", "integer", "Maximum functions per page.", False, 1, 10, default=5),
+        ),
+    ),
 )
 
 _ELF_FILE = _Parameter(

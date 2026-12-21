@@ -1462,6 +1462,31 @@ def test_project_details_refuse_stale_metadata_without_disclosure(changed_before
     assert calls == ([] if changed_before else ["identity"])
 
 
+@pytest.mark.parametrize("changed_before", [True, False])
+def test_linked_functions_refuse_changed_project_without_disclosure(changed_before: bool) -> None:
+    calls: list[int] = []
+
+    def functions(link_id: int, offset: int, limit: int) -> dict[str, Any]:
+        calls.append(link_id)
+        return {"secret": "must not be disclosed"}
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        return request.respond(approved=True)
+
+    gateway = ToolGateway(
+        RecordingRequester(),
+        ProtectionPolicy(),
+        approver=approve,
+        project_firmware_functions=functions,
+        project_current=lambda: not changed_before and not calls,
+    )
+    plan = _plan(ToolCall("p", "project_firmware_functions", {"link_id": 1}))
+    with pytest.raises(GatewayError, match="project changed") as error:
+        asyncio.run(gateway.execute(plan, _context()))
+    assert error.value.results == ()
+    assert calls == ([] if changed_before else [1])
+
+
 def test_project_details_obey_local_policy_and_require_a_project() -> None:
     call = ToolCall("p", "project_details", {"section": "artifacts"})
     context = _context()

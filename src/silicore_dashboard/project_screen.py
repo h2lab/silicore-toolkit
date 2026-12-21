@@ -93,6 +93,22 @@ class ProjectPanel(Vertical):
             yield Button("Link selected ELF and image", id="project-firmware-link")
             yield Select[str]([], prompt="Select a saved association", id="project-firmware-saved")
             yield Button("Attach association as evidence", id="project-firmware-attach")
+            with Collapsible(
+                title="Inspect associated analysis",
+                id="project-firmware-navigation",
+                collapsed=True,
+            ):
+                yield Input(
+                    value="0", placeholder="Function page offset", id="project-firmware-offset"
+                )
+                yield Button("Show associated functions", id="project-firmware-functions")
+                yield Input(placeholder="Function address", id="project-firmware-function")
+                yield Input(placeholder="Instruction address", id="project-firmware-instruction")
+                yield Input(placeholder="Local SVD path (optional)", id="project-firmware-svd")
+                yield Input(
+                    placeholder="Authorized source path (optional)", id="project-firmware-source"
+                )
+                yield Button("Attach instruction correlation", id="project-firmware-correlate")
             yield RichLog(id="project-firmware-view", wrap=True, markup=False)
         with Collapsible(title="Create threat model", id="project-create-section", collapsed=False):
             yield Input(placeholder="Model ID", id="project-new-id")
@@ -149,6 +165,14 @@ class ProjectPanel(Vertical):
         self._firmware_executables.clear()
         self._firmware_links.clear()
         self.query_one("#project-firmware-provider", Input).value = ""
+        for selector in (
+            "#project-firmware-function",
+            "#project-firmware-instruction",
+            "#project-firmware-svd",
+            "#project-firmware-source",
+        ):
+            self.query_one(selector, Input).value = ""
+        self.query_one("#project-firmware-offset", Input).value = "0"
         self._clear_model()
         self.query_one("#project-details-view", RichLog).clear()
         self.query_one("#project-firmware-view", RichLog).clear()
@@ -449,16 +473,42 @@ class ProjectPanel(Vertical):
             await self._refresh_firmware()
             self._status("Association saved; artifact identity does not verify the target.")
             return
-        if action == "project-firmware-attach":
+        if action in (
+            "project-firmware-attach",
+            "project-firmware-functions",
+            "project-firmware-correlate",
+        ):
             saved = self._saved_project()
             if saved is None or saved.database.resolve() != self._firmware_project:
                 raise ValueError("project changed; refresh the firmware inventory")
             selected = self.query_one("#project-firmware-saved", Select).value
             if not isinstance(selected, str) or selected not in self._firmware_links:
                 raise ValueError("select a saved firmware association")
-            result = await self._command(
-                ["attach", "project-firmware", selected], self._firmware_project
-            )
+            if action == "project-firmware-functions":
+                offset = self._input("#project-firmware-offset")
+                result = await self._manage(["--firmware-functions", selected, offset])
+                view = self.query_one("#project-firmware-view", RichLog)
+                view.clear()
+                view.write(format_structure(json.loads(result)))
+                self._status("Static analysis only; function names do not prove execution.")
+                return
+            args = ["attach", "project-firmware", selected]
+            if action == "project-firmware-correlate":
+                args = [
+                    "attach",
+                    "project-correlate",
+                    selected,
+                    self._input("#project-firmware-function"),
+                    self._input("#project-firmware-instruction"),
+                ]
+                for flag, selector in (
+                    ("--svd", "#project-firmware-svd"),
+                    ("--source", "#project-firmware-source"),
+                ):
+                    value = self.query_one(selector, Input).value.strip()
+                    if value:
+                        args.extend([flag, value])
+            result = await self._command(args, self._firmware_project)
             self._status(result)
             return
         if action == "project-saved-refresh":

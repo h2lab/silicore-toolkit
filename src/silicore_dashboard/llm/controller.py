@@ -19,6 +19,7 @@ from ..audit import AuditContext, AuditContextManager
 from ..analysis import AnalysisProvider
 from ..firmware import FirmwareWorkspace
 from ..metrics import MetricsRecorder, estimated_tokens
+from ..project_firmware import project_firmware_functions
 from ..projects import SavedProject
 from .approval import AuditorApprover
 from .confidentiality import TEST_DATA_WARNING, Redactor
@@ -662,6 +663,11 @@ class AgentController:
                     None
                     if project is None and saved_project is None
                     else partial(project_details, project, saved_project=saved_project)
+                ),
+                project_firmware_functions=(
+                    None
+                    if saved_project is None
+                    else partial(project_firmware_functions, saved_project)
                 ),
                 product_tools=query_product if shared is not None else None,
                 project_current=lambda: (

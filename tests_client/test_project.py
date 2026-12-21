@@ -27,11 +27,13 @@ from textual.widgets import (
 from silicore_audit import store
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.project import ProjectLoadError, load_project, supported_project_types
+from silicore_dashboard.project_screen import ProjectPanel
 from silicore_dashboard.projects import Projects
 from silicore_dashboard.llm.store import ContextStore, StoreError
 from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, project_manifest
 from pyGdbToolkit.shared.rtos import zephyr
+from agent_harness import until
 
 PROJECT = (
     b"[kernel]\n[runtime]\n"
@@ -424,7 +426,10 @@ def test_project_tab_manages_models_using_product_commands(
             await pilot.pause(0.2)
             assert store.load_threat_models(database)[-1].version == 2
             app.query_one("#central-tabs", TabbedContent).active = "project-tab"
-            await pilot.pause(0.2)
+            await until(
+                pilot,
+                lambda: json.dumps(["copy", 2]) in app.query_one(ProjectPanel)._models,
+            )
             app.query_one("#project-model", Select).value = json.dumps(["copy", 2])
             await pilot.pause(0.2)
             text = "\n".join(

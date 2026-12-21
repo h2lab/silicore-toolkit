@@ -41,6 +41,7 @@ from silicore_audit.model import (
     CONTROLS,
     CONTROLS_VERSION,
     ElfAnalysisEvidence,
+    ProjectElfAnalysisEvidence,
     ProjectFirmwareEvidence,
 )
 
@@ -50,7 +51,7 @@ from .llm.contracts import JsonObject, JsonValue
 from .llm.firmware_evidence import load_firmware_analysis
 from .llm.sources import SourceBrowser
 from .project import RpcRequester
-from .project_firmware import project_firmware_inventory
+from .project_firmware import current_project_firmware_link
 from .projects import SavedProject
 from .reverse import load_reverse_snapshot, verify_reverse_snapshot
 
@@ -58,6 +59,7 @@ HELP = """audit product attach project | sources | target LABEL
 audit product attach manifest RTOS ROOT
 audit product attach firmware IMAGE_ID COMPONENT | analysis IMAGE_ID COMPONENT PROVIDER
 audit product attach project-firmware LINK_ID
+audit product attach project-correlate LINK_ID FUNCTION INSTRUCTION [--svd FILE] [--source PROJECT_PATH]
 audit product attach instruction IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [SVD_FILE]
 audit product attach correlate IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [--svd FILE] [--source PROJECT_PATH]
 audit product attach identity IMAGE_ID COMPONENT RESULT_EVENT
@@ -163,7 +165,7 @@ def _tools(project: AuditProject) -> Callable[[str, JsonObject], JsonObject]:
                     "artifacts": len(evidence.artifacts),
                     "limitation": evidence.limitation[:320],
                 }
-                if isinstance(evidence, ProjectFirmwareEvidence):
+                if isinstance(evidence, (ProjectFirmwareEvidence, ProjectElfAnalysisEvidence)):
                     item["project_firmware"] = {
                         "project": evidence.project_name,
                         "link_id": evidence.project_link_id,
@@ -482,22 +484,8 @@ def _local(
 
 
 def _project_firmware_evidence(saved: SavedProject, link_id: int) -> Evidence:
-    inventory = project_firmware_inventory(saved)
-    links = inventory["links"]
-    if not isinstance(links, list):
-        raise ValueError("invalid project firmware inventory")
-    link = next(
-        (item for item in links if isinstance(item, dict) and item.get("id") == link_id),
-        None,
-    )
-    if link is None:
-        raise ValueError("unknown project firmware link")
-    if link.get("status") != "current":
-        raise ValueError(f"project firmware link is not current: {link.get('status')}")
+    link = current_project_firmware_link(saved, link_id)
     provider = link.get("provider")
-    analysis_status = link.get("analysis_status")
-    if provider is not None and analysis_status != "current":
-        raise ValueError(f"project firmware analysis is not current: {analysis_status}")
     kind, component, artifact, digest, image = (
         link.get("kind"),
         link.get("component"),
@@ -527,6 +515,52 @@ def _project_firmware_evidence(saved: SavedProject, link_id: int) -> Evidence:
         artifacts,
         "Explicit association of matching local ELF snapshots; not proof of target identity, "
         "source build provenance, analysis completeness or source authorization.",
+        saved.name,
+        link_id,
+    )
+
+
+def _project_correlate(
+    saved: SavedProject,
+    args: list[str],
+    workspace: FirmwareWorkspace,
+    project: ProjectContext | None,
+) -> ProjectElfAnalysisEvidence:
+    if len(args) < 3:
+        raise ValueError(HELP)
+    link_id = int(args[0])
+    link = current_project_firmware_link(saved, link_id, require_analysis=True)
+    image, component, provider, path, digest, analysis_digest = (
+        link.get("image_id"),
+        link.get("component"),
+        link.get("provider"),
+        link.get("artifact_path"),
+        link.get("artifact_sha256"),
+        link.get("analysis_sha256"),
+    )
+    if not all(
+        isinstance(value, str)
+        for value in (image, component, provider, path, digest, analysis_digest)
+    ):
+        raise ValueError("invalid project firmware link identity")
+    assert isinstance(image, str) and isinstance(component, str) and isinstance(provider, str)
+    assert isinstance(path, str) and isinstance(digest, str) and isinstance(analysis_digest, str)
+    if workspace.root.resolve() != saved.firmware.resolve():
+        raise ValueError("firmware workspace changed; reload the named project")
+    if "--source" in args[3:] and (project is None or project.to_json() != saved.snapshot):
+        raise ValueError("source access requires the matching active transferred project")
+    original = _correlate([image, component, provider, *args[1:]], workspace, project)
+    if original.artifacts[0].sha256 != digest or original.artifacts[1].sha256 != analysis_digest:
+        raise ValueError("project firmware analysis changed during correlation")
+    if current_project_firmware_link(saved, link_id, require_analysis=True) != link:
+        raise ValueError("project firmware association changed during correlation")
+    return ProjectElfAnalysisEvidence(
+        original.kind,
+        f"project {saved.name}, link {link_id}: {original.source}",
+        (*original.artifacts, AuditArtifact(component, f"project ELF: {path}", digest)),
+        original.limitation + "; project association does not verify target or source provenance",
+        original.location,
+        original.elf,
         saved.name,
         link_id,
     )
@@ -845,6 +879,12 @@ class ProductSession:
                     raise ValueError("selected named project changed; reload it before continuing")
                 action = await asyncio.to_thread(
                     _project_firmware_evidence, saved_project, int(link_id)
+                )
+            case ["attach", "project-correlate", *params]:
+                if saved_project is None or saved_project.database.resolve() != path:
+                    raise ValueError("selected named project changed; reload it before continuing")
+                action = await asyncio.to_thread(
+                    _project_correlate, saved_project, params, workspace, audit.project
                 )
             case ["attach", *params]:
                 action = await asyncio.to_thread(_local, params, workspace, audit.project)

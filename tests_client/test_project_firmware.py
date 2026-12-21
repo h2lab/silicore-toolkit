@@ -5,22 +5,29 @@
 
 import asyncio
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
+import shutil
+import subprocess
 from unittest.mock import Mock
 
+from elftools.elf.elffile import ELFFile
 import pytest
-from textual.widgets import Button, Collapsible, RichLog, Select, TabbedContent
+from textual.widgets import Button, Collapsible, Input, RichLog, Select, TabbedContent
 
 from silicore_audit import store
+from silicore_audit.model import ElfAnalysisEvidence
 from silicore_dashboard.analysis import save_analysis_result
 from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.audit import ProjectContext
 from silicore_dashboard.audit_report import make_report, write_report
 from silicore_dashboard.firmware import FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.store import ContextStore
 from silicore_dashboard.llm.project.details import project_details
 from silicore_dashboard.project import load_project
 from silicore_dashboard.product_audit import _tools
+from silicore_dashboard.project_firmware import project_firmware_functions
 from silicore_dashboard.projects import Projects
 from test_analysis import _analysis_result
 from test_audit import FakeRpc, _responses
@@ -125,6 +132,272 @@ def test_project_firmware_associations_survive_reload_and_detect_stale_inputs(
         inventory = json.loads(await reopened._manage_project(["--firmware"]))
         assert inventory["links"][0]["status"] == "missing_image"
         reopened.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+    asyncio.run(workflow())
+
+
+def test_linked_instruction_correlation_and_function_navigation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc is required")
+    root = tmp_path / "source"
+    _make_project(root)
+    source = root / "hello.c"
+    source.write_text("int answer(int n) { return n + 3; }\nint main(void) { return answer(1); }\n")
+    elf = "output/build/camelot_private/hello.elf"
+    subprocess.run(["gcc", "-g", "-O0", "-no-pie", str(source), "-o", str(root / elf)], check=True)
+    with (root / elf).open("rb") as stream:
+        symbol = ELFFile(stream).get_section_by_name(".symtab").get_symbol_by_name("answer")[0]
+        start, size = symbol["st_value"], symbol["st_size"]
+    address = start + 1
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    projects = Projects(tmp_path / "projects")
+
+    async def workflow() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._append_output = Mock()
+        app._projects = projects
+        app._audit.set_project(loaded)
+        await app._manage_project(["--create", "device", "1"])
+        image = FirmwareWorkspace(projects.root / "device" / "firmware").import_image(root / elf)
+        analysis = _analysis_result(image, firmware_input_digest(image))
+        analysis["functions"] = [
+            {
+                "start": start,
+                "end": start + size,
+                "name": "answer",
+                "instructions": [
+                    {"address": address, "bytes": "90", "mnemonic": "nop", "operands": []}
+                ],
+                "memory_references": [],
+                "calls": [],
+                "basic_blocks": [],
+            }
+        ]
+        analysis_path = save_analysis_result(image, "ghidra", analysis)
+        args = ["application", "hello", elf, image.image_id]
+        link = json.loads(await app._manage_project(["--firmware-link", *args, "ghidra"]))
+        without_analysis = json.loads(await app._manage_project(["--firmware-link", *args]))
+        duplicate_link = json.loads(await app._manage_project(["--firmware-link", *args, "ghidra"]))
+        saved = app._saved_project
+        assert saved is not None
+        page = json.loads(await app._manage_project(["--firmware-functions", str(link["id"])]))
+        assert page["items"][0]["start"] == start
+        assert page["analysis_sha256"] == link["analysis_sha256"]
+        assert project_firmware_functions(saved, link["id"], 1)["items"] == []
+        with pytest.raises(ValueError, match="no selected analysis"):
+            project_firmware_functions(saved, without_analysis["id"])
+        with pytest.raises(ValueError, match="invalid function page"):
+            project_firmware_functions(saved, link["id"], -1)
+
+        params = ["attach", "project-correlate", str(link["id"]), hex(start), hex(address)]
+        with pytest.raises(ValueError, match="instruction"):
+            await app._execute_product_command(
+                "correlate", ["attach", "project-correlate", str(link["id"]), hex(start), "0"]
+            )
+        with pytest.raises(ValueError, match="no selected analysis"):
+            await app._execute_product_command(
+                "correlate",
+                [
+                    "attach",
+                    "project-correlate",
+                    str(without_analysis["id"]),
+                    hex(start),
+                    hex(address),
+                ],
+            )
+        import silicore_dashboard.product_audit as product_audit
+
+        correlate = product_audit._correlate
+
+        def change_during_correlation(
+            args: list[str], workspace: FirmwareWorkspace, project: ProjectContext | None
+        ) -> ElfAnalysisEvidence:
+            result = correlate(args, workspace, project)
+            analysis["program"]["name"] = "changed during correlation"  # type: ignore[index]
+            save_analysis_result(image, "ghidra", analysis)
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(product_audit, "_correlate", change_during_correlation)
+            with pytest.raises(ValueError, match="analysis is not current: changed"):
+                await app._execute_product_command("correlate", params)
+        assert not store.load(saved.database).records
+        analysis["program"]["name"] = "firmware"  # type: ignore[index]
+        save_analysis_result(image, "ghidra", analysis)
+        with ContextStore(saved.database) as journal:
+            responses = _responses()
+            responses["svd.peripherals"] = {
+                "loaded": True,
+                "device": "Device",
+                "peripherals": [],
+            }
+            snapshot = (await app._audit.refresh(FakeRpc(responses), detailed_svd=True)).to_json()
+            journal.start_audit("Review", snapshot)
+            app._audit_journal = journal
+            await app._manage_project(["--firmware-functions", str(link["id"])])
+            await app._execute_product_command("correlate", [*params, "--source", "hello.c"])
+            metadata, events = journal.read_audit()
+            assert any(
+                event["kind"] == "manual_result"
+                and "project_firmware_functions" in event["payload"]["data"]
+                for event in events
+            )
+            write_report(tmp_path / "dossier.json", make_report(metadata, events, None))
+            journal.stop_audit({})
+            app._audit_journal = None
+        reopened = SilicoreDashboardApp("ws://127.0.0.1:1")
+        reopened._append_output = Mock()
+        reopened._projects = projects
+        reopened.client.request = Mock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+        await reopened._manage_project(["--load", "device"])
+        with pytest.raises(ValueError, match="matching active transferred project"):
+            await reopened._execute_product_command("correlate", [*params, "--source", "hello.c"])
+        await reopened._execute_product_command("correlate", params)
+        duplicate_params = [
+            "attach",
+            "project-correlate",
+            str(duplicate_link["id"]),
+            hex(start),
+            hex(address),
+        ]
+        await reopened._execute_product_command("correlate", duplicate_params)
+        records = store.load(saved.database).records
+        first, second = records[0].action, records[1].action
+        assert first.project_link_id == second.project_link_id == link["id"]  # type: ignore[union-attr]
+        assert first.elf.locations[0].file == "hello.c"  # type: ignore[union-attr]
+        assert first.location.instruction_address == address  # type: ignore[union-attr]
+        assert any(
+            item.reference == "hello.c"
+            and item.sha256 == hashlib.sha256(source.read_bytes()).hexdigest()
+            for item in first.artifacts  # type: ignore[union-attr]
+        )
+        shared = _tools(store.load(saved.database))(
+            "audit_evidence", {"requirement": "analysis", "offset": 0}
+        )
+        assert shared["items"][0]["project_firmware"]["link_id"] == link["id"]
+        assert shared["items"][0]["elf"]["locations"][0]["line"] == 1
+        assert shared["items"][1]["project_firmware"]["link_id"] == duplicate_link["id"]
+        report = tmp_path / "correlation.json"
+        await reopened._execute_product_command("report", ["report", str(report)])
+        assert (
+            json.loads(report.read_text())["history"][1]["action"]["project_link_id"] == link["id"]
+        )
+        analysis["program"]["name"] = "replacement"  # type: ignore[index]
+        save_analysis_result(image, "ghidra", analysis)
+        with pytest.raises(ValueError, match="analysis is not current: changed"):
+            await reopened._manage_project(["--firmware-functions", str(link["id"])])
+        with pytest.raises(ValueError, match="analysis is not current: changed"):
+            await reopened._execute_product_command("correlate", params)
+        assert hashlib.sha256(analysis_path.read_bytes()).hexdigest() != link["analysis_sha256"]
+        reopened.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+    asyncio.run(workflow())
+
+
+def test_linked_functions_and_instruction_from_project_form(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    elf = "output/build/camelot_private/hello.elf"
+    (root / elf).write_bytes(_minimal_elf())
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    projects = Projects(tmp_path / "projects")
+
+    async def workflow() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._projects = projects
+        app._audit.set_project(loaded)
+        async with app.run_test(size=(160, 85)) as pilot:
+            await pilot.pause()
+            await app._manage_project(["--create", "device", "1"])
+            image = FirmwareWorkspace(projects.root / "device" / "firmware").import_image(
+                root / elf
+            )
+            analysis = _analysis_result(image, firmware_input_digest(image))
+            analysis["functions"] = [
+                {
+                    "start": 0x8001000,
+                    "end": 0x8001004,
+                    "name": "entry",
+                    "instructions": [
+                        {"address": 0x8001000, "bytes": "00", "mnemonic": "nop", "operands": []}
+                    ],
+                    "memory_references": [],
+                    "calls": [],
+                    "basic_blocks": [],
+                }
+            ]
+            save_analysis_result(image, "ghidra", analysis)
+            await app._manage_project(
+                ["--firmware-link", "application", "hello", elf, image.image_id, "ghidra"]
+            )
+            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
+            app.query_one("#project-firmware-section", Collapsible).collapsed = False
+            await pilot.pause()
+
+            async def click(selector: str) -> None:
+                button = app.query_one(selector, Button)
+                button.press()
+                await pilot.pause(0.3)
+
+            await click("#project-firmware-refresh")
+            app.query_one("#project-firmware-saved", Select).value = "1"
+            app.query_one("#project-firmware-navigation", Collapsible).collapsed = False
+            await pilot.pause()
+            await click("#project-firmware-functions")
+            text = "\n".join(
+                line.text for line in app.query_one("#project-firmware-view", RichLog).lines
+            )
+            assert "entry" in text
+            app.query_one("#project-firmware-function", Input).value = "0x8001000"
+            app.query_one("#project-firmware-instruction", Input).value = "0x8001000"
+            await click("#project-firmware-correlate")
+            project = store.load(projects.root / "device" / "project.sqlite")
+            assert project.report()["history"][0]["action"]["project_link_id"] == 1
+
+    asyncio.run(workflow())
+
+
+def test_linked_function_pages_are_bounded(tmp_path: Path) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    elf = "output/build/camelot_private/hello.elf"
+    (root / elf).write_bytes(_minimal_elf())
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+    app._projects = Projects(tmp_path / "projects")
+    app._audit.set_project(loaded)
+
+    async def workflow() -> None:
+        await app._manage_project(["--create", "device", "1"])
+        saved = app._saved_project
+        assert saved is not None
+        image = FirmwareWorkspace(saved.firmware).import_image(root / elf)
+        analysis = _analysis_result(image, firmware_input_digest(image))
+        analysis["functions"] = [
+            {
+                "start": 0x8001000 + index * 4,
+                "end": 0x8001004 + index * 4,
+                "name": f"function{index}" + "x" * 1400,
+                "instructions": [],
+                "memory_references": [],
+                "calls": [],
+                "basic_blocks": [],
+            }
+            for index in range(10)
+        ]
+        save_analysis_result(image, "ghidra", analysis)
+        await app._manage_project(
+            ["--firmware-link", "application", "hello", elf, image.image_id, "ghidra"]
+        )
+        page = project_firmware_functions(saved, 1)
+        assert page["byte_limited"] is True and page["has_more"] is True
+        assert len(json.dumps({"result": page, "truncated": False}, ensure_ascii=True)) <= 8192
+        assert 0 < len(page["items"]) < 10
+        following = project_firmware_functions(saved, 1, len(page["items"]))
+        assert following["items"][0]["name"].startswith(f"function{len(page['items'])}")
 
     asyncio.run(workflow())
 
@@ -246,7 +519,14 @@ def test_project_firmware_product_evidence_offline_and_stale(tmp_path: Path) -> 
 def test_project_firmware_evidence_pdf_preserves_link(tmp_path: Path) -> None:
     pytest.importorskip("reportlab")
     pypdf = pytest.importorskip("pypdf")
-    from silicore_audit.model import AuditArtifact, AuditProject, ProjectFirmwareEvidence
+    from silicore_analysis.elf import ElfAddressEvidence, ElfLocation
+    from silicore_audit.model import (
+        AnalysisLocation,
+        AuditArtifact,
+        AuditProject,
+        ProjectElfAnalysisEvidence,
+        ProjectFirmwareEvidence,
+    )
     from silicore_audit.report import export
 
     evidence = ProjectFirmwareEvidence(
@@ -261,13 +541,25 @@ def test_project_firmware_evidence_pdf_preserves_link(tmp_path: Path) -> None:
         "device",
         7,
     )
+    instruction = ProjectElfAnalysisEvidence(
+        "analysis",
+        "project device, link 7: answer",
+        evidence.artifacts,
+        "Static correlation only.",
+        AnalysisLocation(0x1000, "answer", 0x1000, "nop", (), (), ()),
+        ElfAddressEvidence(("answer",), (ElfLocation("hello.c", 1, None, 0),), ()),
+        "device",
+        7,
+    )
     path = tmp_path / "report.pdf"
-    export(path, AuditProject("device", "1").append(evidence))
+    export(path, AuditProject("device", "1").append(evidence).append(instruction))
     text = "\n".join(page.extract_text() for page in pypdf.PdfReader(path).pages)
     assert "hello.elf" in text
     assert "image-1" in text
     assert "ghidra result" in text
     assert "project_link_id" in text
+    assert "hello.c" in text
+    assert "answer" in text
 
 
 def test_project_firmware_link_from_form_and_dossier(tmp_path: Path) -> None:
