@@ -10,12 +10,16 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 from threading import Event
 from typing import Any
 
 import pytest
+from elftools.elf.elffile import ELFFile
 
+from silicore_analysis.camelot import exchange_area_from_elf
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.contracts import (
     ActionEffect,
@@ -1436,6 +1440,238 @@ def test_firmware_evidence_page_preserves_complete_records_within_result_limit(
     asyncio.run(exercise())
 
 
+def test_firmware_input_and_operation_views_are_svd_free(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        data = _static_analysis(image.image_id, firmware_input_digest(image))
+        function = data["functions"][0]
+        function["end"] = 0x08000008
+        function["instructions"] = [
+            {"address": 0x08000000, "bytes": "6800", "mnemonic": "ldr", "operands": []},
+            {"address": 0x08000002, "bytes": "6000", "mnemonic": "str", "operands": []},
+            {"address": 0x08000004, "bytes": "f000", "mnemonic": "bl", "operands": ["recv"]},
+            {"address": 0x08000006, "bytes": "f000", "mnemonic": "bl", "operands": ["memcpy"]},
+        ]
+        function["calls"] = [
+            {"source": 0x08000004, "target": 0x08000100, "target_name": "zsock_recv"},
+            {"source": 0x08000006, "target": 0x08000110, "target_name": "memcpy"},
+        ]
+        (directory / "fixture-v1.json").write_text(json.dumps(data))
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        requester = RecordingRequester()
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        for view in ("input_sources", "sensitive_operations"):
+            (result,) = await gateway.execute(
+                _plan(
+                    ToolCall(
+                        f"evidence-{view}",
+                        "firmware_hardware_evidence",
+                        {"image_id": image.image_id, "provider": "fixture", "view": view},
+                    )
+                ),
+                _context(),
+            )
+            assert not result.is_error
+            page = json.loads(result.content)["result"]
+            assert page["view"] == view
+            assert page["svd_sha256"] is None
+            if view == "input_sources":
+                assert page["items"] == [
+                    {
+                        "kind": "network",
+                        "function": "setup",
+                        "function_address": 0x08000000,
+                        "instruction_address": 0x08000004,
+                        "target_name": "zsock_recv",
+                        "target_address": 0x08000100,
+                    }
+                ]
+            else:
+                kinds = {item["kind"] for item in page["items"]}
+                assert {"memory_access", "copy"} <= kinds
+        args = {
+            "image_id": image.image_id,
+            "provider": "fixture",
+            "view": "call_paths",
+            "limit": 1,
+        }
+        (first,) = await gateway.execute(
+            _plan(ToolCall("call-paths", "firmware_hardware_evidence", args)), _context()
+        )
+        assert not first.is_error
+        page = json.loads(first.content)["result"]
+        assert page["svd_sha256"] is None and page["next_offset"] == 1
+        assert "not call order" in page["note"] and "data dependency" in page["note"]
+        assert page["items"][0]["dependency"] == "call"
+        assert page["items"][0]["source"]["target_name"] == "zsock_recv"
+        assert page["items"][0]["function_addresses"] == [0x08000000]
+        assert page["call_graph_scan"]["unmapped_call_count"] == 2
+        (second,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "call-paths-next",
+                    "firmware_hardware_evidence",
+                    {**args, "offset": 1, "snapshot": page["snapshot"]},
+                )
+            ),
+            _context(),
+        )
+        assert not second.is_error
+        assert json.loads(second.content)["result"]["items"] != page["items"]
+        (indirect,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "call-paths-indirect",
+                    "firmware_hardware_evidence",
+                    {**args, "include_indirect": True},
+                )
+            ),
+            _context(),
+        )
+        assert indirect.is_error and "include_indirect applies only" in indirect.content
+        assert not any(method == "svd.correlation_snapshot" for method, _, _ in requester.requests)
+        (exchange,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "exchange",
+                    "firmware_hardware_evidence",
+                    {"image_id": image.image_id, "provider": "fixture", "view": "camelot_exchange"},
+                )
+            ),
+            _context(),
+        )
+        assert exchange.is_error and "requires one ELF" in exchange.content
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("bounds", ["matching", "missing", "inconsistent", "no_section", "pie"])
+def test_camelot_exchange_evidence_is_bound_to_the_analyzed_elf(
+    tmp_path: Path, bounds: str
+) -> None:
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc is required")
+    source = tmp_path / "exchange.c"
+    end = (
+        ""
+        if bounds == "missing"
+        else f".globl _e_svcexchange\\n.set _e_svcexchange,exchange+"
+        f"{128 if bounds == 'matching' else 127}\\n"
+    )
+    section = "" if bounds == "no_section" else '__attribute__((section(".svcexchange"), used)) '
+    source.write_text(
+        f"{section}char exchange[128];\n"
+        '__asm__(".globl _s_svcexchange\\n.set _s_svcexchange,exchange\\n'
+        f'{end}");\n'
+        "int main(void) { return 0; }\n"
+    )
+    elf_path = tmp_path / "exchange.elf"
+    mode = "-pie" if bounds == "pie" else "-no-pie"
+    subprocess.run(["gcc", mode, str(source), "-o", str(elf_path)], check=True)
+    expected_error = (
+        "exactly one .svcexchange"
+        if bounds == "no_section"
+        else (
+            "requires an executable ELF"
+            if bounds == "pie"
+            else "missing, ambiguous or disagree"
+        )
+    )
+    if bounds == "matching":
+        with elf_path.open("rb") as stream:
+            section = ELFFile(stream).get_section_by_name(".svcexchange")
+            expected_start = int(section["sh_addr"])
+    else:
+        with elf_path.open("rb") as stream:
+            with pytest.raises(ValueError, match=expected_error):
+                exchange_area_from_elf(ELFFile(stream))
+
+    async def exercise() -> None:
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(elf_path)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        (directory / "fixture-v1.json").write_text(
+            json.dumps(_static_analysis(image.image_id, firmware_input_digest(image)))
+        )
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        requester = RecordingRequester()
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        args = {"image_id": image.image_id, "provider": "fixture", "view": "camelot_exchange"}
+        (result,) = await gateway.execute(
+            _plan(ToolCall("exchange", "firmware_hardware_evidence", args)), _context()
+        )
+        if bounds != "matching":
+            assert result.is_error and expected_error in result.content
+            return
+        assert not result.is_error
+        page = json.loads(result.content)["result"]
+        assert page["analysis_input_sha256"] == firmware_input_digest(image)
+        assert page["items"] == [
+            {
+                "start": expected_start,
+                "end": expected_start + 128,
+                "size": 128,
+                "section": ".svcexchange",
+                "start_symbol": "_s_svcexchange",
+                "end_symbol": "_e_svcexchange",
+            }
+        ]
+        assert "does not identify the OS" in page["note"]
+        assert not any(method == "svd.correlation_snapshot" for method, _, _ in requester.requests)
+        (stale,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "stale",
+                    "firmware_hardware_evidence",
+                    {**args, "offset": 1, "snapshot": "0" * 64},
+                )
+            ),
+            _context(),
+        )
+        assert stale.is_error and "changed" in stale.content
+        (indirect,) = await gateway.execute(
+            _plan(
+                ToolCall(
+                    "indirect",
+                    "firmware_hardware_evidence",
+                    {**args, "include_indirect": True},
+                )
+            ),
+            _context(),
+        )
+        assert indirect.is_error and "include_indirect" in indirect.content
+        artifact = image.directory / image.manifest["artifacts"][0]["path"]
+        artifact.write_bytes(artifact.read_bytes() + b"x")
+        (changed,) = await gateway.execute(
+            _plan(ToolCall("changed", "firmware_hardware_evidence", args)), _context()
+        )
+        assert changed.is_error
+
+    asyncio.run(exercise())
+
+
 def _metrics(path: Path) -> list[dict[str, Any]]:
     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     return [record for record in records if record["stage"].startswith("gateway.")]
@@ -1485,6 +1721,62 @@ def test_linked_functions_refuse_changed_project_without_disclosure(changed_befo
         asyncio.run(gateway.execute(plan, _context()))
     assert error.value.results == ()
     assert calls == ([] if changed_before else [1])
+
+
+@pytest.mark.parametrize("changed_before", [True, False])
+def test_camelot_exchange_refuses_changed_project_without_disclosure(changed_before: bool) -> None:
+    calls: list[tuple[int, str]] = []
+
+    def exchange(link_id: int, task: str) -> dict[str, Any]:
+        calls.append((link_id, task))
+        return {"secret": "must not be disclosed"}
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        return request.respond(approved=True)
+
+    gateway = ToolGateway(
+        RecordingRequester(),
+        ProtectionPolicy(),
+        approver=approve,
+        project_camelot_exchange=exchange,
+        project_current=lambda: not changed_before and not calls,
+    )
+    plan = _plan(ToolCall("p", "project_camelot_exchange", {"link_id": 1, "task": "hello"}))
+    with pytest.raises(GatewayError, match="project changed") as error:
+        asyncio.run(gateway.execute(plan, _context()))
+    assert error.value.results == ()
+    assert calls == ([] if changed_before else [(1, "hello")])
+
+
+def test_camelot_exchange_gateway_passes_explicit_task_after_approval() -> None:
+    calls: list[tuple[int, str]] = []
+
+    def exchange(link_id: int, task: str) -> dict[str, Any]:
+        calls.append((link_id, task))
+        return {"layout_task": task, "checks": {"starts_at_ram": False}}
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        assert not calls
+        return request.respond(approved=True)
+
+    gateway = ToolGateway(
+        RecordingRequester(),
+        ProtectionPolicy(),
+        approver=approve,
+        project_camelot_exchange=exchange,
+        project_current=lambda: True,
+    )
+    (result,) = asyncio.run(
+        gateway.execute(
+            _plan(
+                ToolCall("p", "project_camelot_exchange", {"link_id": 2, "task": "sample-c-app"})
+            ),
+            _context(),
+        )
+    )
+    assert not result.is_error
+    assert json.loads(result.content)["result"]["checks"]["starts_at_ram"] is False
+    assert calls == [(2, "sample-c-app")]
 
 
 def test_project_details_obey_local_policy_and_require_a_project() -> None:

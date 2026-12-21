@@ -19,6 +19,7 @@ from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_audit import (
     Controllability,
     Review,
+    TaskAssignment,
     Trust,
     project_threat_model,
     store,
@@ -38,9 +39,10 @@ from silicore_dashboard.llm.contracts import ContextFact, MemoryMapContext, Targ
 from silicore_dashboard.llm.controller import AgentController, AgentSettings
 from silicore_dashboard.llm.provider import TextDelta, ToolResults, TurnFinished
 from silicore_dashboard.llm.scripted import ScriptedProvider
+from silicore_dashboard.llm.store import ContextStore
 from silicore_dashboard.project import LoadedProject, ProjectArtifact
 from silicore_dashboard.project_sources import SourceRoot, SourceWorkspace
-from silicore_dashboard.projects import Projects
+from silicore_dashboard.projects import Projects, current_threat_model, select_threat_model
 from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, ProjectComponent
 from test_llm_agent_cli import Recorder, TrackedProvider, _answer, _calls, _context
@@ -666,6 +668,203 @@ def test_agent_project_details_are_paginated_and_preserve_local_metadata(tmp_pat
     )
     no_workspace = project_details(replace(project, source_workspace=None), "source_roots", 0, 5)
     assert "unavailable_reason" in no_workspace and "items" not in no_workspace
+
+
+def test_project_threat_selection_tracks_latest_and_survives_reload(tmp_path: Path) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    projects = Projects(tmp_path / "projects")
+    saved = projects.create("demo", "1", project)
+    assert current_threat_model(saved) is None
+    app = SilicoreDashboardApp("ws://localhost")
+    app._append_output = Mock()
+    app._projects = projects
+
+    async def exercise() -> None:
+        with pytest.raises(ValueError, match="load a named project first"):
+            await app._manage_project(["--show-threats-model"])
+        await app._manage_project(["--load", "demo"])
+        unavailable = json.loads(await app._manage_project(["--show-threats-model"]))
+        assert unavailable["model"] is None
+        assert "no threat model selected" in unavailable["unavailable_reason"]
+        first = project_threat_model("apps", "Applications", "camelot", project.description)
+        store.save_threat_model(saved.database, first, 0)
+        other = replace(first, model_id="other", name="Alternative")
+        store.save_threat_model(saved.database, other, 0)
+        incompatible = replace(first, model_id="different-rtos", rtos="zephyr")
+        store.save_threat_model(saved.database, incompatible, 0)
+        selected = json.loads(await app._manage_project(["--select-threat-model", "apps"]))
+        assert selected["model"]["version"] == 1
+        second = replace(first, version=2, tasks=(TaskAssignment("task", "hello"),))
+        store.save_threat_model(saved.database, second, 1)
+        shown = json.loads(await app._manage_project(["--show-threats-model"]))
+        assert shown["model"]["model_id"] == "apps"
+        assert shown["model"]["version"] == 2
+        assert shown["model"]["tasks"][0]["application"] == "hello"
+        with pytest.raises(ValueError, match="unknown threat model"):
+            await app._manage_project(["--select-threat-model", "missing"])
+        with pytest.raises(ValueError, match="RTOS does not match"):
+            await app._manage_project(["--select-threat-model", "different-rtos"])
+        assert current_threat_model(projects.load("demo")) == second
+        await app._manage_project(["--select-threat-model", "other"])
+        assert current_threat_model(projects.load("demo")) == other
+
+    asyncio.run(exercise())
+
+
+def test_threat_selection_is_recorded_in_active_dossier(tmp_path: Path) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    projects = Projects(tmp_path / "projects")
+    saved = projects.create("demo", "1", project)
+    model = project_threat_model("apps", "Applications", "camelot", project.description)
+    store.save_threat_model(saved.database, model, 0)
+    app = SilicoreDashboardApp("ws://localhost")
+    app._append_output = Mock()
+    app._projects = projects
+
+    async def exercise() -> None:
+        await app._manage_project(["--load", "demo"])
+        with ContextStore(tmp_path / "audit.sqlite") as journal:
+            app._audit_journal = journal
+            journal.start_audit("Review", {})
+            await app._manage_project(["--select-threat-model", "apps"])
+            _, events = journal.read_audit()
+            results = [event["payload"] for event in events if event["kind"] == "manual_result"]
+            selection = results[-1]["data"]["threat_model_selection"]
+            assert results[-1]["outcome"] == "ok"
+            assert selection["model"]["model_id"] == "apps"
+            assert selection["model"]["version"] == 1
+
+    asyncio.run(exercise())
+
+
+def test_project_details_expose_current_threat_and_historical_elfs(tmp_path: Path) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    saved = Projects(tmp_path / "projects").create("demo", "1", project)
+    no_model = project_details(project, "threat_model", 0, 5, saved_project=saved)
+    assert "no threat model selected" in no_model["unavailable_reason"]
+    first = project_threat_model("apps", "Applications", "camelot", project.description)
+    store.save_threat_model(saved.database, first, 0)
+    select_threat_model(saved, "apps")
+    second = replace(first, version=2, tasks=(TaskAssignment("task", "hello"),))
+    store.save_threat_model(saved.database, second, 1)
+
+    summary = project_details(None, "identity", 0, 1, saved_project=saved)
+    assert summary["items"][0]["dashboard_project"] == "demo"
+    assert summary["items"][0]["rtos"] == "camelot"
+    assert "Historical" in summary["limitation"]
+    components = project_details(None, "components", 0, 10, saved_project=saved)
+    assert "hello.elf" in json.dumps(components["items"])
+    assert project_details(None, "artifacts", 0, 5, saved_project=saved)["items"] == (
+        project.to_json()["artifacts"]
+    )
+    assert "unavailable_reason" in project_details(None, "source_roots", 0, 5, saved_project=saved)
+    threat = project_details(None, "threat_model", 0, 5, saved_project=saved)
+    first_page = project_details(None, "threat_components", 0, 1, saved_project=saved)
+    next_page = project_details(None, "threat_components", 1, 1, saved_project=saved)
+    tasks = project_details(None, "threat_tasks", 0, 1, saved_project=saved)
+    for page in (threat, first_page, next_page, tasks):
+        assert (page["model_id"], page["model_version"]) == ("apps", 2)
+        assert "not verified" in page["limitation"]
+        assert len(json.dumps({"result": page, "truncated": False}, ensure_ascii=True)) <= (
+            MAX_PROJECT_DETAILS_BYTES
+        )
+    assert first_page["has_more"] is True
+    assert tasks["items"] == [{"task": "task", "application": "hello"}]
+
+
+def test_project_threat_page_rejects_oversized_empty_page(tmp_path: Path) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    saved = Projects(tmp_path / "projects").create("demo", "1", project)
+    model = project_threat_model(
+        "x" * MAX_PROJECT_DETAILS_BYTES, "Large", "camelot", project.description
+    )
+    store.save_threat_model(saved.database, model, 0)
+    select_threat_model(saved, model.model_id)
+    with pytest.raises(ValueError, match="8192-byte result limit"):
+        project_details(None, "threat_tasks", 0, 5, saved_project=saved)
+
+
+def test_agent_can_retrieve_project_and_threat_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = AuditContextManager(clock=lambda: NOW)
+    project = manager.set_project(_loaded(tmp_path))
+    saved = Projects(tmp_path / "projects").create("audit-demo", "1", project)
+    model = project_threat_model(
+        "apps", "Applications", "camelot", project.description, compromised_applications=True
+    )
+    store.save_threat_model(saved.database, model, 0)
+    select_threat_model(saved, "apps")
+    sections = ("identity", "components", "artifacts", "threat_model", "threat_components")
+    provider = TrackedProvider(
+        _calls(
+            *(
+                ToolCall(str(index), "project_details", {"section": section})
+                for index, section in enumerate(sections)
+            )
+        ),
+        _answer("Done"),
+        _calls(ToolCall("failure", "project_details", {"section": "threat_model"})),
+        _answer("Unavailable"),
+    )
+    recorder = Recorder()
+    recorder.release.set()
+    client = FakeRpc({**_responses(), "target.context": json.loads(json.dumps(asdict(_context())))})
+    controller = AgentController(
+        AgentSettings(provider),
+        client,
+        approver=recorder.approver,
+        sink=recorder.events.append,
+        audit=manager,
+        saved_project=lambda: saved,
+    )
+
+    async def exercise() -> None:
+        try:
+            assert (await controller.submit("Inspect the project")).reason == "completed"
+            session = provider.sessions[0]
+            results = [
+                result
+                for message in session.inputs
+                if isinstance(message, ToolResults)
+                for result in message.results
+            ]
+            assert len(results) == len(sections)
+            assert not any(result.is_error for result in results)
+            pages = {
+                page["section"]: page
+                for result in results
+                for page in [json.loads(result.content)["result"]]
+            }
+            assert pages["identity"]["items"][0]["dashboard_project"] == "audit-demo"
+            assert "hello.elf" in json.dumps(pages["components"]["items"])
+            assert pages["threat_model"]["model_version"] == 1
+            assert any(
+                item["controllability"] == "controlled"
+                for item in pages["threat_components"]["items"]
+            )
+
+            def unavailable(saved_project: object) -> None:
+                raise PermissionError(13, "access denied", str(saved.database))
+
+            monkeypatch.setattr(
+                "silicore_dashboard.llm.project.details.current_threat_model", unavailable
+            )
+            await controller.submit("Inspect the model again")
+            failure = [
+                result
+                for message in session.inputs
+                if isinstance(message, ToolResults)
+                for result in message.results
+                if result.call_id == "failure"
+            ][0]
+            assert failure.is_error
+            assert "PermissionError" in failure.content
+            assert str(saved.database) not in failure.content
+        finally:
+            await controller.close()
+
+    asyncio.run(exercise())
 
 
 def test_agent_project_details_respect_serialized_byte_limit(tmp_path: Path) -> None:

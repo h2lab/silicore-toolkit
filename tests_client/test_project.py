@@ -28,7 +28,7 @@ from silicore_audit import store
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.project import ProjectLoadError, load_project, supported_project_types
 from silicore_dashboard.project_screen import ProjectPanel
-from silicore_dashboard.projects import Projects
+from silicore_dashboard.projects import Projects, current_threat_model
 from silicore_dashboard.llm.store import ContextStore, StoreError
 from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, project_manifest
@@ -190,13 +190,7 @@ def test_named_project_reopens_offline_and_isolates_data(
             await app.execute_command(shlex.join(["project", str(root), "camelot"]))
             app.query_one("#central-tabs", TabbedContent).active = "project-tab"
             await pilot.pause()
-            app.query_one("#project-managed-name", Input).value = "alpha"
-            app.query_one("#project-managed-version", Input).value = "1"
-            button = app.query_one("#project-managed-create", Button)
-            button.scroll_visible(animate=False, force=True, immediate=True)
-            await pilot.pause()
-            assert await pilot.click("#project-managed-create")
-            await pilot.pause()
+            await app.execute_command("project --create alpha 1")
             database = tmp_path / ".silicore-toolkit/projects/alpha/project.sqlite"
             assert database.is_file()
             assert app._product.path == database
@@ -263,39 +257,27 @@ def test_named_project_reopens_offline_and_isolates_data(
             reopened.query_one("#central-tabs", TabbedContent).active = "project-tab"
             await pilot.pause()
             assert "Historical" in str(reopened.query_one("#project-context", Static).render())
-            reopened.query_one("#project-details-section", Collapsible).collapsed = False
-            await pilot.pause(0.1)
-            button = reopened.query_one("#project-details-show", Button)
-            button.scroll_visible(animate=False, force=True, immediate=True)
-            await pilot.pause(0.1)
-            assert await pilot.click("#project-details-show")
-            await until(
-                pilot,
-                lambda: bool(reopened.query_one("#project-details-view", RichLog).lines)
-                or "Error:" in str(reopened.query_one("#project-status", Static).render()),
+            await reopened.execute_command(
+                shlex.join(
+                    [
+                        "audit",
+                        "product",
+                        "threat",
+                        "create",
+                        "offline",
+                        "Offline model",
+                        "camelot",
+                        str(root),
+                    ]
+                )
             )
-            assert reopened.query_one("#project-details-view", RichLog).lines
-            reopened.query_one("#project-new-id", Input).value = "offline"
-            reopened.query_one("#project-new-name", Input).value = "Offline model"
-            button = reopened.query_one("#project-model-create", Button)
-            button.scroll_visible(animate=False, force=True, immediate=True)
-            await pilot.pause()
-            assert await pilot.click("#project-model-create")
-            await pilot.pause()
             assert {item.model_id for item in store.load_threat_models(database)} == {
                 "apps",
                 "offline",
             }
-            selector = reopened.query_one("#project-saved", Select)
-            selector.value = "beta"
-            button = reopened.query_one("#project-saved-load", Button)
-            button.scroll_visible(animate=False, force=True, immediate=True)
-            await pilot.pause()
-            assert await pilot.click("#project-saved-load")
-            await pilot.pause()
+            await reopened.execute_command("project --load beta")
             assert reopened._saved_project is not None
             assert reopened._saved_project.name == "beta"
-            assert not reopened.query_one("#project-details-view", RichLog).lines
             assert store.load_threat_models(reopened._product.path) == ()
             reopened.client.request.assert_not_called()  # type: ignore[attr-defined]
 
@@ -341,10 +323,15 @@ def test_named_project_rejects_symlinked_directory_and_firmware(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("size", [(160, 55), (80, 35)])
-def test_project_tab_manages_models_using_product_commands(
-    tmp_path: Path, size: tuple[int, int], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("policy,control", [("default", "unknown"), ("compromised", "controlled")])
+def test_project_tab_creates_initial_policy_and_reloads_project(
+    tmp_path: Path,
+    size: tuple[int, int],
+    policy: str,
+    control: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The form and prompt share versioned product commands and explicit task assumptions."""
+    """Creation sets an initial policy; edits remain available through the prompt."""
     root = tmp_path / "sample project"
     _make_project(root)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -365,7 +352,8 @@ def test_project_tab_manages_models_using_product_commands(
                 assert await pilot.click(selector)
                 await pilot.pause(0.2)
 
-            await click("#project-model-create")
+            app.query_one("#project-create-section", Collapsible).collapsed = False
+            await click("#project-managed-create")
             assert "load an RTOS project first" in str(
                 app.query_one("#project-status", Static).render()
             )
@@ -379,95 +367,109 @@ def test_project_tab_manages_models_using_product_commands(
             await pilot.pause()
             tabs.active = "project-tab"
             await pilot.pause()
-            assert not app.query("#project-product-section")
             app.query_one("#project-managed-name", Input).value = "device-a"
             app.query_one("#project-managed-version", Input).value = "v1"
+            app.query_one("#project-initial-policy", Select).value = policy
             await click("#project-managed-create")
             assert database.exists()
-            app.query_one("#project-new-id", Input).value = "apps"
-            app.query_one("#project-new-name", Input).value = "Malicious applications"
-            app.query_one("#project-compromised", Checkbox).value = True
-            await click("#project-model-create")
             first = store.load_threat_models(database)[0]
-            assert first.model_id == "apps"
+            assert first.model_id == "initial"
+            assert app._saved_project is not None
+            assert current_threat_model(app._saved_project) == first
             assert first.components[0].trust == "trusted"
-            assert first.components[2].controllability == "controlled"
-            assert app.query_one("#project-model", Select).value == json.dumps(["apps", 1])
-
-            app.query_one("#project-component-section", Collapsible).collapsed = False
-            app.query_one("#project-component", Select).value = json.dumps(["application", "hello"])
-            await pilot.pause()
-            app.query_one("#project-trust", Select).value = "trusted"
-            await click("#project-component-save")
+            assert first.components[2].controllability == control
+            assert not app.query("#project-component-section")
+            assert not app.query("#project-firmware-section")
+            await app.execute_command(
+                "audit product threat set initial 1 application hello trusted unknown"
+            )
             assert store.load_threat_models(database)[-1].version == 2
             assert store.load_threat_models(database)[-1].components[2].trust == "trusted"
-
-            app.query_one("#project-task-section", Collapsible).collapsed = False
-            app.query_one("#project-task-name", Input).value = "task with spaces"
-            app.query_one("#project-task-app", Select).value = "hello"
-            await click("#project-task-bind")
-            assert store.load_threat_models(database)[-1].tasks[0].task == "task with spaces"
-            await click("#project-task-unbind")
-            assert store.load_threat_models(database)[-1].tasks == ()
-
-            app.query_one("#project-copy-section", Collapsible).collapsed = False
-            app.query_one("#project-copy-id", Input).value = "copy"
-            app.query_one("#project-copy-name", Input).value = "Alternative model"
-            await click("#project-model-duplicate")
-            assert store.load_threat_models(database)[-1].model_id == "copy"
-            assert app.query_one("#central-tabs", TabbedContent).active == "project-tab"
-            output = "\n".join(
-                line.text for line in app.query_one("#command-output", RichLog).lines
-            )
-            assert "audit product threat create" in output
-            assert "audit product threat bind-task" in output
-
-            app.query_one("#command", Input).value = (
-                "audit product threat bind-task copy 1 other hello"
-            )
-            app.query_one("#command", Input).focus()
-            await pilot.press("enter")
-            await pilot.pause(0.2)
-            assert store.load_threat_models(database)[-1].version == 2
-            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
-            await until(
-                pilot,
-                lambda: json.dumps(["copy", 2]) in app.query_one(ProjectPanel)._models,
-            )
-            app.query_one("#project-model", Select).value = json.dumps(["copy", 2])
-            await pilot.pause(0.2)
-            text = "\n".join(
-                line.text for line in app.query_one("#project-model-view", RichLog).lines
-            )
-            assert "other" in text
-            assert "not verified" in text
-
-            app.query_one("#project-model", Select).value = json.dumps(["copy", 1])
-            await pilot.pause()
-            await click("#project-task-unbind")
-            assert "unknown task" in str(app.query_one("#project-status", Static).render()).lower()
-            assert store.load_threat_models(database)[-1].version == 2
-
-            other = tmp_path / ".silicore-toolkit/projects/other/project.sqlite"
-            await app.execute_command("project --create other v1")
-            assert app.query_one("#project-task-app", Select).value is Select.NULL
-            assert app.query_one("#project-model", Select).value is Select.NULL
-            with pytest.raises(ValueError, match="product changed"):
-                await app._project_form_command(
-                    ["threat", "bind-task", "copy", "2", "task", "hello"],
-                    database.resolve(),
-                )
-            assert store.load_threat_models(other) == ()
-            await app.execute_command(
-                shlex.join(
-                    ["audit", "product", "threat", "create", "copy", "Other", "camelot", str(root)]
-                )
-            )
-            tabs.active = "central-output"
-            await pilot.pause()
+            shown = json.loads(await app._manage_project(["--show-threats-model"]))
+            assert shown["model"]["model_id"] == "initial"
+            assert shown["model"]["version"] == 2
+            app._audit.clear_project()
             tabs.active = "project-tab"
-            await pilot.pause(0.2)
-            assert app.query_one("#project-model", Select).value is Select.NULL
+            await app.query_one(ProjectPanel).refresh_project()
+            app.query_one("#project-saved", Select).value = "device-a"
+            rpc = FakeProjectRpc()
+            app.client.request = rpc.request  # type: ignore[method-assign]
+            await click("#project-saved-load")
+            assert app._audit.project is not None
+            assert app._audit.project.local_root == str(root)
+            assert rpc.methods.count("rtos.project.commit") == 1
+            assert "reloaded" in str(app.query_one("#project-status", Static).render()).lower()
+            assert store.load_threat_models(database)[-1].version == 2
+
+    asyncio.run(exercise())
+
+
+def test_project_creation_reports_initial_policy_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+
+    async def fail_policy(args: list[str], path: Path | None) -> str:
+        raise ValueError("model creation failed")
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._audit.set_project(loaded)
+        async with app.run_test(size=(160, 55)) as pilot:
+            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
+            await pilot.pause()
+            panel = app.query_one(ProjectPanel)
+            panel._command = fail_policy
+            app.query_one("#project-create-section", Collapsible).collapsed = False
+            app.query_one("#project-managed-name", Input).value = "device"
+            app.query_one("#project-managed-version", Input).value = "1"
+            app.query_one("#project-managed-create", Button).press()
+            await pilot.pause(0.3)
+            status = str(app.query_one("#project-status", Static).render())
+            assert "was created, but its initial policy failed" in status
+            assert "create it via the prompt" in status
+            assert app._saved_project is not None
+            assert store.load_threat_models(app._saved_project.database) == ()
+
+    asyncio.run(exercise())
+
+
+def test_project_creation_reports_initial_selection_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._audit.set_project(loaded)
+        async with app.run_test(size=(160, 55)) as pilot:
+            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
+            await pilot.pause()
+            panel = app.query_one(ProjectPanel)
+            manage = panel._manage
+
+            async def fail_selection(args: list[str]) -> str:
+                if args[0] == "--select-threat-model":
+                    raise ValueError("selection failed")
+                return await manage(args)
+
+            panel._manage = fail_selection
+            app.query_one("#project-create-section", Collapsible).collapsed = False
+            app.query_one("#project-managed-name", Input).value = "device"
+            app.query_one("#project-managed-version", Input).value = "1"
+            app.query_one("#project-managed-create", Button).press()
+            await pilot.pause(0.3)
+            status = str(app.query_one("#project-status", Static).render())
+            assert "model initial were created, but selection failed" in status
+            assert app._saved_project is not None
+            assert store.load_threat_models(app._saved_project.database)[0].model_id == "initial"
+            assert current_threat_model(app._saved_project) is None
 
     asyncio.run(exercise())
 

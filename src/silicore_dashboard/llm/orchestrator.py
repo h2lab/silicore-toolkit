@@ -713,7 +713,12 @@ class AgentOrchestrator:
         project_ids = {
             call.call_id
             for call in calls
-            if call.name in ("project_details", "project_firmware_functions")
+            if call.name
+            in (
+                "project_details",
+                "project_firmware_functions",
+                "project_camelot_exchange",
+            )
         }
         composite_ids = {
             call.call_id

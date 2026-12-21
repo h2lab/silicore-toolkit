@@ -165,6 +165,17 @@ def test_openai_offers_source_tools_only_with_explicit_consent(
     offered = {tool["function"]["name"] for tool in script.bodies[0]["tools"]}
     assert ({"read", "glob", "grep"} <= offered) is consent
     assert "project_details" in offered
+    system = script.bodies[0]["messages"][0]["content"]
+    assert "never to inspect project sources" in system
+    if consent:
+        assert "use glob to find files, grep to search text and read" in system
+    else:
+        assert "source tools are unavailable" in system
+        assert "Do not substitute server workspace tools" in system
+    definitions = {tool["function"]["name"]: tool["function"] for tool in script.bodies[0]["tools"]}
+    assert (
+        "not the loaded project's source directory" in definitions["workspace_list"]["description"]
+    )
     notices = [event.message for event in events if isinstance(event, AgentNotice)]
     expected = (
         "may be sent to the OpenAI-compatible endpoint"

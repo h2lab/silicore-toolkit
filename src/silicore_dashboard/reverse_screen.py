@@ -5,7 +5,6 @@
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import asdict
 from pathlib import Path
 import re
 import sqlite3
@@ -25,11 +24,9 @@ from textual.widgets import (
     TabPane,
 )
 
-from silicore_analysis import FunctionHardwareAssessment
-
 from .analysis import AnalysisError
 from .audit import ProjectContext
-from .display import format_structure, parse_structured_text
+from .display import format_structure
 from .firmware import FirmwareImage, FirmwareWorkspace
 from .llm.approval_panel import ApprovalPanel
 from .llm.context import RpcRequester, fetch_target_context
@@ -37,29 +34,20 @@ from .llm.contracts import JsonObject
 from .llm.firmware_evidence import validate_svd_snapshot
 from .llm.store import (
     ContextStore,
-    EntryKind,
     FirmwareConclusion,
-    HistoryEntry,
     ReverseSymbol,
     StoreError,
 )
 from .reverse import (
     ReverseSnapshot,
     TargetSvd,
-    approve_proposal,
-    export_annotations,
     load_reverse_snapshot,
-    read_annotations,
-    remove_annotation,
     verify_reverse_snapshot,
 )
 from .rpc import RpcError
 from .project_firmware import current_project_firmware_link
 from .project_screen import ProductCommand, ProjectCommand, ProjectPanel
 from .projects import SavedProject
-
-_EVIDENCE_PAGE_SIZE = 100
-_JOURNAL_PAGE_SIZE = 20
 
 
 class ReversePanel(Vertical):
@@ -107,8 +95,6 @@ class ReversePanel(Vertical):
         self._saved_project = saved_project
         self._project_changing = project_changing
         self._busy = False
-        self._journal_cursors = [0]
-        self._journal_entries: tuple[HistoryEntry, ...] = ()
         self._symbols: dict[str, ReverseSymbol] = {}
         self._conclusions: tuple[FirmwareConclusion, ...] = ()
         self._images: tuple[FirmwareImage, ...] = ()
@@ -116,9 +102,6 @@ class ReversePanel(Vertical):
         self._snapshot: ReverseSnapshot | None = None
         self._project_link: tuple[SavedProject, JsonObject] | None = None
         self._image_generation = 0
-        self._proposals: list[tuple[FunctionHardwareAssessment, int]] = []
-        self._evidence: list[tuple[str, str]] = []
-        self._evidence_page = 0
 
     def compose(self) -> ComposeResult:
         """Create central output and review tabs with explicit annotation actions."""
@@ -163,7 +146,6 @@ class ReversePanel(Vertical):
                             placeholder="Note / source (optional)", id="reverse-symbol-note"
                         )
                     yield Button("Save local name", id="reverse-symbol-save")
-                yield Button("Show evidence", id="reverse-function-evidence")
                 yield RichLog(
                     id="reverse-functions-view",
                     wrap=True,
@@ -171,73 +153,13 @@ class ReversePanel(Vertical):
                     min_width=1,
                     auto_scroll=False,
                 )
-            with TabPane("Devices", id="reverse-tab-peripherals"):
+            with TabPane("Devices and registers", id="reverse-tab-peripherals"):
                 yield RichLog(
                     id="reverse-peripherals-view",
                     wrap=True,
                     markup=False,
                     min_width=1,
                     auto_scroll=False,
-                )
-            with TabPane("Registers", id="reverse-tab-registers"):
-                yield RichLog(
-                    id="reverse-registers-view",
-                    wrap=True,
-                    markup=False,
-                    min_width=1,
-                    auto_scroll=False,
-                )
-            with TabPane("Evidence", id="reverse-tab-evidence"):
-                yield Input(
-                    placeholder="Filter function, address, peripheral or register",
-                    id="reverse-evidence-filter",
-                )
-                with Horizontal(classes="reverse-row"):
-                    yield Button("Previous", id="reverse-evidence-previous")
-                    yield Button("Next", id="reverse-evidence-next")
-                yield Static("", id="reverse-evidence-count", classes="reverse-count")
-                yield RichLog(
-                    id="reverse-evidence-view",
-                    wrap=True,
-                    markup=False,
-                    min_width=1,
-                    auto_scroll=False,
-                )
-            with TabPane("Proposals", id="reverse-tab-proposals"):
-                yield Select[int]([], prompt="Select a proposal", id="reverse-proposal")
-                with Horizontal(classes="reverse-row"):
-                    yield Button("Approve", id="reverse-approve", variant="warning")
-                    yield Button("Remove", id="reverse-remove")
-                yield RichLog(
-                    id="reverse-proposals-view",
-                    wrap=True,
-                    markup=False,
-                    min_width=1,
-                    auto_scroll=False,
-                )
-            with TabPane("Approved", id="reverse-tab-approved"):
-                yield Input(placeholder="Export path (new file)", id="reverse-export-path")
-                yield Button("Export approved", id="reverse-export")
-                yield RichLog(
-                    id="reverse-approved-view",
-                    wrap=True,
-                    markup=False,
-                    min_width=1,
-                    auto_scroll=False,
-                )
-            with TabPane("Agent", id="reverse-tab-agent"):
-                yield Static(
-                    "Session-level observations may concern multiple images; verify provenance.",
-                    classes="reverse-count",
-                )
-                yield Select[str]([], prompt="Select an agent session", id="reverse-agent-session")
-                with Horizontal(classes="reverse-row"):
-                    yield Button("Refresh", id="reverse-agent-refresh")
-                    yield Button("Previous", id="reverse-agent-previous")
-                    yield Button("Next", id="reverse-agent-next")
-                yield Static("", id="reverse-agent-count", classes="reverse-count")
-                yield RichLog(
-                    id="reverse-agent-view", wrap=True, markup=False, min_width=1, auto_scroll=False
                 )
             with TabPane("Project", id="project-tab"):
                 yield ProjectPanel(
@@ -343,15 +265,6 @@ class ReversePanel(Vertical):
         if event.button.id not in {
             "reverse-refresh",
             "reverse-load",
-            "reverse-approve",
-            "reverse-remove",
-            "reverse-export",
-            "reverse-function-evidence",
-            "reverse-evidence-previous",
-            "reverse-evidence-next",
-            "reverse-agent-refresh",
-            "reverse-agent-previous",
-            "reverse-agent-next",
             "reverse-symbol-save",
         }:
             return
@@ -365,28 +278,6 @@ class ReversePanel(Vertical):
                 await self._refresh_images()
             elif event.button.id == "reverse-load":
                 await self._load()
-            elif event.button.id == "reverse-approve":
-                await self._approve()
-            elif event.button.id == "reverse-remove":
-                await self._remove()
-            elif event.button.id == "reverse-export":
-                await self._export()
-            elif event.button.id == "reverse-function-evidence":
-                self._show_function_evidence()
-            elif event.button.id == "reverse-evidence-previous":
-                self._evidence_page -= 1
-                self._render_evidence()
-            elif event.button.id == "reverse-evidence-next":
-                self._evidence_page += 1
-                self._render_evidence()
-            elif event.button.id == "reverse-agent-refresh":
-                self._refresh_journal()
-            elif event.button.id == "reverse-agent-previous":
-                if len(self._journal_cursors) > 1:
-                    self._journal_cursors.pop()
-                self._render_journal()
-            elif event.button.id == "reverse-agent-next":
-                self._journal_next()
             elif event.button.id == "reverse-symbol-save":
                 await self._save_symbol()
         except (
@@ -436,7 +327,6 @@ class ReversePanel(Vertical):
             await asyncio.to_thread((image.directory / "analysis" / f"{provider}-v1.json").stat)
         except FileNotFoundError:
             self._write("#reverse-image-view", format_structure(image.manifest))
-            self._refresh_journal()
             self._status(f"Loaded {image.image_id}; no analysis yet. Run firmware analyze first.")
             return
         target_svd = await self._target_svd() if use_target_svd else None
@@ -449,16 +339,19 @@ class ReversePanel(Vertical):
             include_indirect,
             target_svd,
         )
-        annotations = await asyncio.to_thread(read_annotations, snapshot)
         self._snapshot = snapshot
         self._refresh_symbols()
         self._refresh_conclusions()
-        self._render_review(snapshot, annotations)
-        self._refresh_journal()
+        self._render_review(snapshot)
         self.query_one("#reverse-settings", Collapsible).collapsed = True
         self._status(
             f"Loaded {image.image_id}; {len(snapshot.analysis.functions)} function(s). "
             "Static evidence does not establish runtime execution."
+            + (
+                " Analysis limitations are listed in Firmware."
+                if snapshot.analysis.limitations
+                else ""
+            )
         )
 
     async def open_project_firmware(
@@ -520,7 +413,6 @@ class ReversePanel(Vertical):
                 != 1
             ):
                 raise ValueError("function address is absent or ambiguous in the linked analysis")
-            annotations = await asyncio.to_thread(read_annotations, snapshot)
             current = await asyncio.to_thread(
                 current_project_firmware_link, saved, link_id, require_analysis=True
             )
@@ -543,7 +435,7 @@ class ReversePanel(Vertical):
                 self._project_link = (saved, link)
                 self._refresh_symbols()
                 self._refresh_conclusions()
-                self._render_review(snapshot, annotations)
+                self._render_review(snapshot)
                 self._write(
                     "#reverse-image-view",
                     "Project association verified on opening:\n"
@@ -552,14 +444,20 @@ class ReversePanel(Vertical):
                 if function_address is not None:
                     self.query_one("#reverse-function", Select).value = function_address
                     self._render_function()
-                self._refresh_journal()
                 self.query_one("#reverse-settings", Collapsible).collapsed = True
                 self.query_one("#reverse-link-context", Static).update(
                     f"Snapshot may be stale · Project {saved.name} · association #{link_id} · "
                     f"{link['kind']}/{link['component']} (details in Firmware)"
                 )
                 self.query_one("#reverse-link-context", Static).display = True
-                self._status("Linked static analysis loaded without SVD or target access.")
+                self._status(
+                    "Linked static analysis loaded without SVD or target access."
+                    + (
+                        " Analysis limitations are listed in Firmware."
+                        if snapshot.analysis.limitations
+                        else ""
+                    )
+                )
                 self.query_one("#central-tabs", TabbedContent).active = "reverse-tab-symbols"
             except (OSError, ValueError, StoreError, sqlite3.Error):
                 self._clear_review()
@@ -593,18 +491,8 @@ class ReversePanel(Vertical):
         self.query_one("#reverse-link-context", Static).display = False
         self._symbols.clear()
         self._conclusions = ()
-        self._proposals.clear()
-        self._evidence.clear()
-        self._evidence_page = 0
-        self.query_one("#reverse-proposal", Select).set_options([])
         self.query_one("#reverse-function", Select).set_options([])
         self.query_one("#reverse-function-count", Static).update("")
-        self.query_one("#reverse-evidence-count", Static).update("")
-        self.query_one("#reverse-agent-session", Select).set_options([])
-        self.query_one("#reverse-agent-count", Static).update("")
-        self._journal_cursors = [0]
-        self._journal_entries = ()
-        self.query_one("#reverse-agent-view", RichLog).clear()
         self._clear_views()
 
     def _clear_views(self) -> None:
@@ -612,71 +500,19 @@ class ReversePanel(Vertical):
             "image",
             "functions",
             "peripherals",
-            "registers",
-            "evidence",
-            "proposals",
-            "approved",
         ):
             self.query_one(f"#reverse-{view}-view", RichLog).clear()
 
-    def _render_review(self, snapshot: ReverseSnapshot, annotations: JsonObject) -> None:
+    def _render_review(self, snapshot: ReverseSnapshot) -> None:
         self._clear_views()
         self._write("#reverse-image-view", format_structure(snapshot.image.manifest))
-        self._update_functions()
-        self._evidence = []
-        self._evidence_page = 0
-        profile = snapshot.profile
-        if profile is None:
-            for view in ("peripherals", "registers", "proposals"):
-                self._write(
-                    f"#reverse-{view}-view", "Load a local or target SVD to correlate evidence."
-                )
-        else:
-            for function_profile in profile.functions:
-                for access in function_profile.accesses:
-                    self._write(
-                        "#reverse-registers-view",
-                        f"{access.peripheral_name}.{access.register_name} @ 0x{access.address:x} "
-                        f"{access.operation} function=0x{function_profile.function_start:x}",
-                    )
-                    text = format_structure(
-                        {
-                            "function": function_profile.function_name,
-                            "function_address": f"0x{function_profile.function_start:x}",
-                            **asdict(access),
-                        }
-                    )
-                    search = f"{text} 0x{access.address:x} 0x{access.instruction_address:x}"
-                    self._evidence.append((search.casefold(), text))
-            for item in profile.unmatched_references:
-                text = f"Unmatched:\n{format_structure(asdict(item), indent='  ')}"
-                search = f"{text} 0x{item.address:x} 0x{item.function_start:x}".casefold()
-                self._evidence.append((search, text))
-        self._render_peripherals()
-        self._render_evidence()
-        self._proposals = [
-            (assessment, index)
-            for assessment in snapshot.assessments
-            for index in range(len(assessment.proposals))
-        ]
-        selector = self.query_one("#reverse-proposal", Select)
-        selector.set_options(
-            [
-                (
-                    f"0x{assessment.function_start:x} {assessment.proposals[index].suggested_name}",
-                    option,
-                )
-                for option, (assessment, index) in enumerate(self._proposals)
-            ]
-        )
-        for assessment in snapshot.assessments:
+        if snapshot.analysis.limitations:
             self._write(
-                "#reverse-proposals-view",
-                format_structure(asdict(assessment)),
+                "#reverse-image-view",
+                "Analysis limitations:\n" + "\n".join(snapshot.analysis.limitations),
             )
-        if not self._proposals:
-            self._write("#reverse-proposals-view", "No proposals; no matching enabled rules.")
-        self._write("#reverse-approved-view", format_structure(annotations))
+        self._update_functions()
+        self._render_peripherals()
 
     def _refresh_conclusions(self) -> None:
         snapshot = self._snapshot
@@ -739,6 +575,14 @@ class ReversePanel(Vertical):
                             f"read/write={activity.read_write_count} unknown={activity.unknown_count}"
                         )
                     )
+                for access in function.accesses:
+                    view.write(
+                        Text(
+                            f"  {access.peripheral_name}.{access.register_name} "
+                            f"@ 0x{access.address:x} {access.operation} "
+                            f"function=0x{function.function_start:x}"
+                        )
+                    )
         seen: set[str] = set()
         for conclusion in self._conclusions:
             if conclusion.entity_kind == "peripheral":
@@ -754,34 +598,6 @@ class ReversePanel(Vertical):
                 "No structured LLM peripheral conclusions recorded for this analysis; "
                 "free-text conversation is not automatically attributed."
             )
-
-    def _refresh_journal(self) -> None:
-        selector = self.query_one("#reverse-agent-session", Select)
-        selected = selector.value
-        image = self._image
-        if self._journal is None or image is None:
-            selector.set_options([])
-            self._journal_cursors = [0]
-            self._render_journal()
-            return
-        sessions = self._journal().firmware_sessions(image.image_id)
-        with self.prevent(Select.Changed):
-            selector.set_options(
-                [
-                    (
-                        f"{session.created_at} {session.provider_id} {session.session_id}",
-                        session.session_id,
-                    )
-                    for session in sessions
-                ]
-            )
-            selector.value = (
-                selected
-                if any(session.session_id == selected for session in sessions)
-                else sessions[-1].session_id if sessions else Select.NULL
-            )
-        self._journal_cursors = [0]
-        self._render_journal()
 
     def _refresh_symbols(self) -> None:
         snapshot = self._snapshot
@@ -831,63 +647,15 @@ class ReversePanel(Vertical):
         suffix = "" if self._journal_persistent else " Memory only; configure --llm-store."
         self._status(f"Local name saved; Ghidra was not modified.{suffix}")
 
-    def _render_journal(self) -> None:
-        view = self.query_one("#reverse-agent-view", RichLog)
-        view.clear()
-        selected = self.query_one("#reverse-agent-session", Select).value
-        self._journal_entries = ()
-        if self._journal is None:
-            view.write("Agent unavailable; no conversation journal.")
-        elif not isinstance(selected, str):
-            view.write("No agent conversation linked to this image.")
-        else:
-            entries = self._journal().history(
-                selected, self._journal_cursors[-1], _JOURNAL_PAGE_SIZE + 1
-            )
-            self._journal_entries = entries
-            for entry in entries[:_JOURNAL_PAGE_SIZE]:
-                payload: dict[str, object] = dict(entry.payload)
-                content = payload.get("content")
-                if entry.kind == EntryKind.TOOL_RESULT and isinstance(content, str):
-                    payload["content"] = parse_structured_text(content)
-                view.write(
-                    Text(
-                        f"#{entry.sequence} {entry.created_at} {entry.kind.value} "
-                        f"context={entry.context_id}\n" + format_structure(payload)
-                    )
-                )
-        self.query_one("#reverse-agent-previous", Button).disabled = len(self._journal_cursors) == 1
-        self.query_one("#reverse-agent-next", Button).disabled = (
-            len(self._journal_entries) <= _JOURNAL_PAGE_SIZE
-        )
-        persistence = "persistent" if self._journal_persistent else "memory only; use --llm-store"
-        self.query_one("#reverse-agent-count", Static).update(
-            f"Page {len(self._journal_cursors)} · {persistence}"
-        )
-
-    def _journal_next(self) -> None:
-        if len(self._journal_entries) > _JOURNAL_PAGE_SIZE:
-            self._journal_cursors.append(self._journal_entries[_JOURNAL_PAGE_SIZE - 1].sequence)
-            self._render_journal()
-
     def on_input_changed(self, event: Input.Changed) -> None:
-        """Filter functions or evidence without changing the saved analysis."""
+        """Filter functions without changing the saved analysis."""
         if event.input.id == "reverse-function-filter":
             self._update_functions()
-        elif event.input.id == "reverse-evidence-filter":
-            self._evidence_page = 0
-            self._render_evidence()
 
     def on_select_changed(self, event: Select.Changed) -> None:
         """Display details for the selected function."""
         if event.select.id == "reverse-function":
             self._render_function()
-        elif event.select.id == "reverse-agent-session":
-            self._journal_cursors = [0]
-            try:
-                self._render_journal()
-            except (StoreError, sqlite3.Error, ValueError, KeyError) as error:
-                self._status(f"Cannot read agent journal: {error}")
 
     def _update_functions(self) -> None:
         selector = self.query_one("#reverse-function", Select)
@@ -982,81 +750,3 @@ class ReversePanel(Vertical):
                 f"  block 0x{block.start:x}-0x{block.end:x} successors: "
                 + ", ".join(f"0x{successor:x}" for successor in block.successors),
             )
-
-    def _render_evidence(self) -> None:
-        query = self.query_one("#reverse-evidence-filter", Input).value.strip().casefold()
-        matches = [text for search, text in self._evidence if query in search]
-        pages = max(1, (len(matches) + _EVIDENCE_PAGE_SIZE - 1) // _EVIDENCE_PAGE_SIZE)
-        self._evidence_page = max(0, min(self._evidence_page, pages - 1))
-        self.query_one("#reverse-evidence-previous", Button).disabled = self._evidence_page == 0
-        self.query_one("#reverse-evidence-next", Button).disabled = self._evidence_page == pages - 1
-        self.query_one("#reverse-evidence-count", Static).update(
-            f"{len(matches)} entries · page {self._evidence_page + 1}/{pages}"
-        )
-        view = self.query_one("#reverse-evidence-view", RichLog)
-        view.clear()
-        if self._snapshot is None or self._snapshot.profile is None:
-            view.write("Load a local or target SVD to correlate evidence.")
-        elif not matches:
-            view.write("No matching evidence.")
-        start = self._evidence_page * _EVIDENCE_PAGE_SIZE
-        for text in matches[start : start + _EVIDENCE_PAGE_SIZE]:
-            view.write(Text(text))
-
-    def _show_function_evidence(self) -> None:
-        selected = self.query_one("#reverse-function", Select).value
-        if self._snapshot is None or not isinstance(selected, int):
-            raise ValueError("load analysis and select a function")
-        self.query_one("#reverse-evidence-filter", Input).value = f"0x{selected:x}"
-        self._evidence_page = 0
-        self._render_evidence()
-        tabs = self.query_one("#central-tabs", TabbedContent)
-        tabs.query_one("ContentTabs").focus()
-        tabs.active = "reverse-tab-evidence"
-
-    async def _approve(self) -> None:
-        snapshot = self._snapshot
-        selected = self.query_one("#reverse-proposal", Select).value
-        if (
-            snapshot is None
-            or not isinstance(selected, int)
-            or not 0 <= selected < len(self._proposals)
-        ):
-            raise ValueError("load analysis and select a proposal")
-        assessment, index = self._proposals[selected]
-        await self._verify_project_link()
-        target_svd = await self._current_target_svd(snapshot)
-        document = await asyncio.to_thread(
-            approve_proposal, snapshot, assessment, index, target_svd
-        )
-        self._render_review(snapshot, document)
-        self._status("Proposal approved and saved locally. Ghidra was not modified.")
-
-    async def _export(self) -> None:
-        if self._snapshot is None:
-            raise ValueError("load an analysis first")
-        value = self.query_one("#reverse-export-path", Input).value.strip()
-        if not value:
-            raise ValueError("enter a new export filename")
-        await self._verify_project_link()
-        target_svd = await self._current_target_svd(self._snapshot)
-        count = await asyncio.to_thread(export_annotations, self._snapshot, Path(value), target_svd)
-        self._status(f"Exported {count} approved annotation(s) to {value}")
-
-    async def _remove(self) -> None:
-        snapshot = self._snapshot
-        selected = self.query_one("#reverse-proposal", Select).value
-        if (
-            snapshot is None
-            or not isinstance(selected, int)
-            or not 0 <= selected < len(self._proposals)
-        ):
-            raise ValueError("load analysis and select a proposal")
-        assessment, _ = self._proposals[selected]
-        await self._verify_project_link()
-        target_svd = await self._current_target_svd(snapshot)
-        document = await asyncio.to_thread(
-            remove_annotation, snapshot, assessment.function_start, target_svd
-        )
-        self._render_review(snapshot, document)
-        self._status("Approval removed. Ghidra was not modified.")

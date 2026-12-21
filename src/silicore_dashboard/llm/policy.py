@@ -376,7 +376,16 @@ class ProtectionPolicy:
         if call.name == "firmware_hardware_evidence":
             view = call.tool_call().arguments["view"]
             if (
-                view not in ("references", "indirect_references", "indirect_failures")
+                view
+                not in (
+                    "references",
+                    "input_sources",
+                    "sensitive_operations",
+                    "call_paths",
+                    "camelot_exchange",
+                    "indirect_references",
+                    "indirect_failures",
+                )
                 and "svd_peripherals" in self._denied_tools
             ):
                 return PolicyDecision(
@@ -403,9 +412,9 @@ class ProtectionPolicy:
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,
                 (
-                    "analyzes the selected local image and persistently modifies its native "
-                    "analysis project and result; no target memory is read",
-                    "a timed-out or cancelled analysis may continue modifying the native project",
+                    "analyzes the selected local image and saves a result; some providers also "
+                    "modify a native analysis project; no target memory is read",
+                    "a timed-out or cancelled analysis may continue running",
                 ),
             )
         if call.name == "firmware_resolve_indirect":
@@ -424,6 +433,19 @@ class ProtectionPolicy:
         }:
             return PolicyDecision(
                 PolicyOutcome.DENY, ("underlying project or firmware disclosure is prohibited",)
+            )
+        if call.name == "project_camelot_exchange":
+            if self._denied_tools & {
+                "project_details",
+                "firmware_hardware_evidence",
+                "elf_inspect",
+            }:
+                return PolicyDecision(
+                    PolicyOutcome.DENY, ("underlying project or firmware disclosure is prohibited",)
+                )
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                ("discloses linked firmware and transferred Camelot project build metadata",),
             )
         if call.name in ("firmware_functions", "firmware_decompile", "project_firmware_functions"):
             return PolicyDecision(

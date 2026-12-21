@@ -20,6 +20,7 @@ from ..analysis import AnalysisProvider
 from ..firmware import FirmwareWorkspace
 from ..metrics import MetricsRecorder, estimated_tokens
 from ..project_firmware import project_firmware_functions
+from ..camelot import project_camelot_exchange
 from ..projects import SavedProject
 from .approval import AuditorApprover
 from .confidentiality import TEST_DATA_WARNING, Redactor
@@ -668,6 +669,11 @@ class AgentController:
                     None
                     if saved_project is None
                     else partial(project_firmware_functions, saved_project)
+                ),
+                project_camelot_exchange=(
+                    None
+                    if saved_project is None
+                    else partial(project_camelot_exchange, saved_project)
                 ),
                 product_tools=query_product if shared is not None else None,
                 project_current=lambda: (

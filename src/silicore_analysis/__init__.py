@@ -3,6 +3,7 @@
 
 """Provider-independent firmware analysis models and correlation."""
 
+from .callgraph import CallPathScan, UnmappedCall, discover_call_paths
 from .correlation import (
     CorrelationError,
     FirmwareHardwareProfile,
@@ -12,19 +13,26 @@ from .correlation import (
     correlate_mmio,
     UnmatchedMemoryReference,
 )
+from .flow import discover_static_inputs_and_operations
 from .model import (
     AnalysisImportError,
     BasicBlock,
     CallReference,
+    DataFlowDependency,
+    DataFlowPath,
     FirmwareAnalysis,
     FunctionAnalysis,
     IndirectArgument,
     IndirectReference,
+    InputSource,
+    InputSourceKind,
     Instruction,
     MemoryReference,
     ProgramInfo,
     ReturnCall,
     SnapshotRead,
+    SensitiveOperation,
+    SensitiveOperationKind,
     import_provider_result,
 )
 from .profiler import (
@@ -44,7 +52,12 @@ __all__ = [
     "AnalysisImportError",
     "BasicBlock",
     "CallReference",
+    "CallPathScan",
     "CorrelationError",
+    "DataFlowDependency",
+    "DataFlowPath",
+    "discover_static_inputs_and_operations",
+    "discover_call_paths",
     "FirmwareAnalysis",
     "FirmwareHardwareProfile",
     "FunctionAnalysis",
@@ -55,6 +68,8 @@ __all__ = [
     "HardwareRuleSet",
     "IndirectArgument",
     "IndirectReference",
+    "InputSource",
+    "InputSourceKind",
     "Instruction",
     "MemoryReference",
     "MmioAccess",
@@ -65,7 +80,10 @@ __all__ = [
     "ReturnCall",
     "SnapshotRead",
     "SvdLoadError",
+    "SensitiveOperation",
+    "SensitiveOperationKind",
     "UnmatchedMemoryReference",
+    "UnmappedCall",
     "apply_name_proposals",
     "correlate_mmio",
     "import_provider_result",

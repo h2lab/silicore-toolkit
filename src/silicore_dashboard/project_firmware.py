@@ -477,6 +477,8 @@ def project_firmware_functions(
         "byte_limited": False,
         "limitation": "Static provider functions; target execution and source provenance unverified.",
     }
+    if analysis.limitations:
+        page["analysis_limitations"] = list(analysis.limitations)
     for function in analysis.functions[offset : offset + limit]:
         items.append(
             {

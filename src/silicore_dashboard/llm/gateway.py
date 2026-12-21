@@ -57,6 +57,7 @@ from .contracts import (
 from .disassembly import DisassemblyError, disassemble_thumb
 from silicore_dashboard.analysis.indirect import load_indirect_result, save_indirect_result
 
+from .camelot_evidence import camelot_exchange_page
 from .firmware_evidence import (
     firmware_evidence_page,
     firmware_indirect_page,
@@ -370,6 +371,7 @@ class ToolGateway:
         sources_current: Callable[[], bool] | None = None,
         project_details: Callable[[str, int, int], JsonObject] | None = None,
         project_firmware_functions: Callable[[int, int, int], JsonObject] | None = None,
+        project_camelot_exchange: Callable[[int, str], JsonObject] | None = None,
         product_tools: Callable[[str, JsonObject], JsonObject] | None = None,
         project_current: Callable[[], bool] | None = None,
         elf: ElfInspector | None = None,
@@ -401,6 +403,7 @@ class ToolGateway:
         self._sources_current = sources_current
         self._project_details = project_details
         self._project_firmware_functions = project_firmware_functions
+        self._project_camelot_exchange = project_camelot_exchange
         self._product_tools = product_tools
         self._project_current = project_current
         self._elf = elf
@@ -944,6 +947,45 @@ class ToolGateway:
                         results.append(
                             trace.result(step, call.call_id, product_data, command=False)
                         )
+                        continue
+                    if call.method == "local.project.camelot_exchange":
+                        if (
+                            self._project_camelot_exchange is None
+                            or self._project_current is None
+                            or not self._project_current()
+                        ):
+                            raise GatewayError(
+                                "loaded project changed or Camelot evidence is unavailable; "
+                                "open a new agent session",
+                                tuple(results),
+                            )
+                        arguments = call.tool_call().arguments
+                        link_id, task = arguments["link_id"], arguments["task"]
+                        if type(link_id) is not int or not isinstance(task, str):
+                            raise GatewayError("invalid Camelot evidence arguments", tuple(results))
+                        try:
+                            with trace.span("gateway.call", kind="project", **labels):
+                                comparison = await asyncio.wait_for(
+                                    asyncio.to_thread(
+                                        self._project_camelot_exchange, link_id, task
+                                    ),
+                                    timeout=call.timeout,
+                                )
+                        except TimeoutError:
+                            results.append(
+                                _failure(call.call_id, "Camelot evidence access timed out")
+                            )
+                            break
+                        except (AnalysisError, OSError, sqlite3.Error, ValueError) as error:
+                            results.append(_failure(call.call_id, str(error)))
+                            break
+                        if not self._project_current():
+                            raise GatewayError(
+                                "loaded project changed during Camelot evidence access; "
+                                "open a new agent session",
+                                tuple(results),
+                            )
+                        results.append(trace.result(step, call.call_id, comparison, command=False))
                         continue
                     if call.method == "local.project.firmware_functions":
                         if (
@@ -1635,8 +1677,23 @@ class ToolGateway:
         if image is None:
             raise ValueError(f"firmware image not found: {image_id}")
         analysis, digest = await asyncio.to_thread(load_firmware_analysis, image, provider)
+        if view == "camelot_exchange":
+            if include_indirect:
+                raise ValueError("include_indirect applies only to reference and hardware views")
+            return await asyncio.to_thread(
+                camelot_exchange_page, image, analysis, digest, offset, limit, snapshot
+            )
+        if include_indirect and view in ("input_sources", "sensitive_operations", "call_paths"):
+            raise ValueError("include_indirect applies only to reference and hardware views")
         svd: object = None
-        if view not in ("references", "indirect_references", "indirect_failures"):
+        if view not in (
+            "references",
+            "input_sources",
+            "sensitive_operations",
+            "call_paths",
+            "indirect_references",
+            "indirect_failures",
+        ):
             svd = await self._client.request(
                 "svd.correlation_snapshot", {"timeout": call.timeout}, timeout=call.timeout + 5
             )
@@ -1710,6 +1767,7 @@ class ToolGateway:
                 "functions": len(functions),
                 "language_id": language if isinstance(language, str) else None,
                 "result_file": f"{provider.provider_id}-v1.json",
+                "limitations": result.get("limitations", []),
             }
         if call.name == "firmware_resolve_indirect":
             if not isinstance(provider, AnalysisIndirectProvider):

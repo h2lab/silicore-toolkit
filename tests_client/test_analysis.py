@@ -25,6 +25,7 @@ from silicore_analysis import import_provider_result
 from silicore_analysis.elf import correlate_elf_address
 import silicore_dashboard.analysis.ghidra as ghidra_module
 from silicore_dashboard.analysis import AnalysisError, save_analysis_result
+from silicore_dashboard.analysis.angr import AngrProvider
 from silicore_dashboard.analysis.ghidra import GhidraProvider
 from silicore_dashboard.analysis.indirect import save_indirect_result
 from silicore_dashboard.app import SilicoreDashboardApp
@@ -1414,7 +1415,7 @@ def test_ghidra_cli_is_opt_in_and_accepts_ghidra_home_environment(
 ) -> None:
     parser = _parser(default_registry())
     arguments = parser.parse_args([])
-    assert analysis_provider(parser, arguments, {}) is None
+    assert isinstance(analysis_provider(parser, arguments, {}), AngrProvider)
 
     home = _ghidra_home(tmp_path / "ghidra")
     parser = _parser(default_registry())
@@ -1954,7 +1955,7 @@ def test_firmware_analyze_reports_disabled_provider_in_dashboard(
     asyncio.run(app.execute_command(f"firmware analyze {image.image_id}"))
 
     assert any(
-        call.args[0] == "Ghidra is disabled; relaunch with --enable-ghidra"
+        call.args[0] == "firmware analysis provider is unavailable"
         and call.kwargs == {"error": True}
         for call in app._append_output.call_args_list
     )

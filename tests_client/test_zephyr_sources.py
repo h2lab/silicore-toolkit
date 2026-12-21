@@ -19,6 +19,7 @@ from silicore_dashboard.llm.controller import AgentController, AgentSettings
 from silicore_dashboard.llm.sources import SourceBrowser, SourceError
 from silicore_dashboard.project import ProjectLoadError, load_project
 from silicore_dashboard.project_sources import SourceRoot, SourceWorkspace, discover_sources
+from silicore_dashboard.projects import Projects
 from silicore_dashboard.rpc import JsonRpcClient
 from pyGdbToolkit.shared.rtos.zephyr import REQUIRED
 from rpc_fakes import FakeRpcServer
@@ -371,6 +372,42 @@ def test_dashboard_parses_explicit_workspace_and_reports_authorized_aliases(buil
         "Authorized source workspace:" in message and "module-hal_stm32" in message
         for message in messages
     )
+
+
+def test_reload_revalidates_saved_zephyr_workspace(build: Path) -> None:
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1234")
+        app._connected = True
+        app._projects = Projects(build.parent / "projects")
+        app._append_output = Mock()
+        loaded = await load_project(
+            FakeProjectRpc(rtos="zephyr"), build, "zephyr", workspace=build.parent
+        )
+        app._audit.set_project(loaded)
+        await app._manage_project(["--create", "device", "1"])
+        await app._manage_project(["--load", "device"])
+        assert app._audit.project is None
+        app._connected = False
+        with pytest.raises(ValueError, match="requires a server connection"):
+            await app._manage_project(["--reload", "device"])
+        assert app._audit.project is None
+
+        app._connected = True
+        rpc = FakeProjectRpc(rtos="zephyr")
+        app.client.request = rpc.request  # type: ignore[method-assign]
+        await app._manage_project(["--reload", "device"])
+        assert app._audit.project is not None
+        assert app._audit.project.source_workspace is not None
+        assert app._audit.project.source_workspace.path == build.parent
+        assert all("workspace" not in params for _, params in rpc.requests)
+
+        (build / "zephyr_modules.txt").unlink()
+        with pytest.raises(ValueError, match="selected, but RTOS reload failed"):
+            await app._manage_project(["--reload", "device"])
+        assert app._audit.project is None
+        assert app._saved_project is not None and app._saved_project.name == "device"
+
+    asyncio.run(exercise())
 
 
 def test_nonzephyr_workspace_option_is_rejected_before_rpc(tmp_path: Path) -> None:

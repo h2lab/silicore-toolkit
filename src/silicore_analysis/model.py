@@ -6,10 +6,32 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 import re
-from typing import Literal
+from typing import Literal, TypeAlias
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _INSTRUCTION_BYTES = re.compile(r"(?:[0-9a-f]{2})+")
+
+InputSourceKind: TypeAlias = Literal[
+    "network",
+    "uart",
+    "usb",
+    "file",
+    "application",
+    "ipc",
+    "kernel_exchange",
+    "callback",
+    "driver",
+    "unknown",
+]
+SensitiveOperationKind: TypeAlias = Literal[
+    "memory_access",
+    "copy",
+    "allocation",
+    "persistent_write",
+    "privileged_call",
+    "control_flow_transfer",
+]
+DataFlowDependency: TypeAlias = Literal["data", "control", "call", "unknown"]
 
 
 class AnalysisImportError(ValueError):
@@ -121,6 +143,87 @@ class FunctionAnalysis:
 
 
 @dataclass(frozen=True)
+class InputSource:
+    """A statically identified firmware input point.
+
+    Attributes
+    ----------
+    kind : InputSourceKind
+        Technical input category; it does not indicate attacker control.
+    function_address : int
+        Entry address of the function containing the input point.
+    instruction_address : int
+        Address of the input instruction or call site.
+    target_name : str or None
+        Provider-resolved input API or entry-point name, if available.
+    target_address : int or None
+        Provider-resolved API/callee address, not the input buffer address.
+    """
+
+    kind: InputSourceKind
+    function_address: int
+    instruction_address: int
+    target_name: str | None
+    target_address: int | None = None
+
+
+@dataclass(frozen=True)
+class SensitiveOperation:
+    """A statically identified operation relevant to data-flow analysis.
+
+    Attributes
+    ----------
+    kind : SensitiveOperationKind
+        Technical operation category; it does not indicate a vulnerability.
+    function_address : int
+        Entry address of the function containing the operation.
+    instruction_address : int
+        Address of the operation or call site.
+    target_name : str or None
+        Provider-resolved operation name, if available.
+    target_address : int or None
+        Referenced memory address or provider-resolved call target.
+    reference_kind : str or None
+        Provider reference kind for a static memory reference.
+    """
+
+    kind: SensitiveOperationKind
+    function_address: int
+    instruction_address: int
+    target_name: str | None
+    target_address: int | None = None
+    reference_kind: str | None = None
+
+
+@dataclass(frozen=True)
+class DataFlowPath:
+    """Technical evidence connecting an input point to a sensitive operation.
+
+    Attributes
+    ----------
+    source : InputSource
+        Identified input point.
+    sink : SensitiveOperation
+        Identified sensitive operation.
+    function_addresses : tuple[int, ...]
+        Ordered function entry addresses along the candidate path.
+    callsite_addresses : tuple[int, ...]
+        Ordered call-site addresses for interprocedural edges.
+    dependency : DataFlowDependency
+        Observed relationship. ``call`` means static call connectivity, not data flow.
+    limitations : tuple[str, ...]
+        Unresolved conditions or analysis limitations for this path.
+    """
+
+    source: InputSource
+    sink: SensitiveOperation
+    function_addresses: tuple[int, ...]
+    callsite_addresses: tuple[int, ...]
+    dependency: DataFlowDependency
+    limitations: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class FirmwareAnalysis:
     """Imported analysis result bound to its provider and firmware digest."""
 
@@ -129,13 +232,19 @@ class FirmwareAnalysis:
     sha256: str
     program: ProgramInfo
     functions: tuple[FunctionAnalysis, ...]
+    input_sources: tuple[InputSource, ...] = ()
+    sensitive_operations: tuple[SensitiveOperation, ...] = ()
+    data_flow_paths: tuple[DataFlowPath, ...] = ()
+    limitations: tuple[str, ...] = ()
 
 
-def _object(value: object, path: str, keys: set[str]) -> Mapping[str, object]:
+def _object(
+    value: object, path: str, keys: set[str], optional: set[str] | None = None
+) -> Mapping[str, object]:
     if not isinstance(value, Mapping) or any(not isinstance(key, str) for key in value):
         raise AnalysisImportError(f"{path} must be a JSON object with string keys")
     missing = keys - value.keys()
-    extra = value.keys() - keys
+    extra = value.keys() - keys - (optional or set())
     if missing:
         raise AnalysisImportError(
             f"{path} is missing required fields: {', '.join(sorted(missing))}"
@@ -273,6 +382,7 @@ def import_provider_result(value: object) -> FirmwareAnalysis:
         value,
         "result",
         {"schema_version", "provider", "input", "program", "functions"},
+        {"limitations"},
     )
     schema_version = result["schema_version"]
     if (
@@ -309,4 +419,11 @@ def import_provider_result(value: object) -> FirmwareAnalysis:
         _parse_function(item, f"result.functions[{index}]")
         for index, item in enumerate(_array(result["functions"], "result.functions"))
     )
-    return FirmwareAnalysis(provider, image_id, digest, program_info, functions)
+    limitations = (
+        _strings(result["limitations"], "result.limitations") if "limitations" in result else ()
+    )
+    if len(limitations) > 32 or any(len(item) > 1024 for item in limitations):
+        raise AnalysisImportError("result.limitations exceeds its size limit")
+    return FirmwareAnalysis(
+        provider, image_id, digest, program_info, functions, limitations=limitations
+    )

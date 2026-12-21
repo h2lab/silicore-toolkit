@@ -187,8 +187,14 @@ enter `/new` in the **agent prompt** before requesting project tools. `audit`
 refreshes and displays context but does not update an existing session. Use
 `/tools` to inspect the tools exposed to the current session.
 
-With a loaded project, the model can request bounded pages of local project
-metadata, including paths and artifact hashes, through `project_details`. These
+With a loaded RTOS or selected named project, the model can request bounded pages
+of local project metadata, including paths, artifact hashes and the selected
+threat model, through `project_details`. Use `project --show-threats-model`
+to inspect the selection and `project --select-threat-model ID` to change it.
+The selected model follows its latest revision and represents assumptions,
+not verified facts. Pages identify their model and revision; inspect again if
+these change. After `project --load`, metadata is historical and source access
+is not restored. These
 results are sent to the configured provider without a separate approval and are
 best-effort masked; this is independent of permission to read source files.
 The metadata does not prove which firmware is running or that sources match it.
@@ -210,6 +216,12 @@ opens, the model is offered three source tools. These are **not dashboard comman
 or the backend's native filesystem tools: ask for them in natural language in
 the **agent prompt**, and silicore-dashboard validates and executes the proposed calls.
 Paths are relative to the loaded project root; `.` denotes that root.
+
+`workspace_list` is different: it lists pyGdbServer's working directory, not
+the loaded project or its sources. For project sources, ask the agent to use
+`glob`, `grep` and `read` instead. If these tools are not offered, load the
+project, grant the provider-specific source consent where required, and open a
+new agent session; do not use the server workspace as a substitute.
 
 For Copilot or an OpenAI-compatible endpoint, launch with explicit consent to
 disclose source results, for example:

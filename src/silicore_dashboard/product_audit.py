@@ -343,7 +343,10 @@ def _instruction(
         "analysis",
         f"{component}/{provider}/{image_id}/{function_start:x}/{instruction_start:x}",
         tuple(artifacts),
-        "Static provider evidence only; execution and target/SVD correspondence not verified",
+        "Static provider evidence only; execution and target/SVD correspondence not verified"
+        + (
+            "; " + "; ".join(snapshot.analysis.limitations) if snapshot.analysis.limitations else ""
+        ),
         location,
     )
 
@@ -504,17 +507,26 @@ def _project_firmware_evidence(saved: SavedProject, link_id: int) -> Evidence:
         AuditArtifact(component, f"project ELF: {artifact}", digest),
         AuditArtifact(component, f"firmware image: {image}", digest),
     )
+    limitations = ""
     if provider is not None:
         analysis_digest = link.get("analysis_sha256")
         if not isinstance(provider, str) or not isinstance(analysis_digest, str):
             raise ValueError("invalid project firmware analysis identity")
         artifacts += (AuditArtifact(component, f"{provider} result", analysis_digest),)
+        selected = FirmwareWorkspace(saved.firmware).get_image(image)
+        if selected is None:
+            raise ValueError("project firmware image is unavailable")
+        analysis, current_digest = load_firmware_analysis(selected, provider)
+        if current_digest != analysis_digest:
+            raise ValueError("project firmware analysis changed during evidence collection")
+        if analysis.limitations:
+            limitations = " " + "; ".join(analysis.limitations)
     return ProjectFirmwareEvidence(
         "analysis" if provider is not None else "firmware",
         f"project {saved.name}, link {link_id}, {kind}/{component}",
         artifacts,
         "Explicit association of matching local ELF snapshots; not proof of target identity, "
-        "source build provenance, analysis completeness or source authorization.",
+        "source build provenance, analysis completeness or source authorization." + limitations,
         saved.name,
         link_id,
     )

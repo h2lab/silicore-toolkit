@@ -587,7 +587,9 @@ _TOOLS = (
     ),
     _Tool(
         "workspace_list",
-        "List names and entry types in the server workspace (workspace.list), without contents.",
+        "List names and entry types in the pyGdbServer working directory (workspace.list), "
+        "without contents. This is not the loaded project's source directory. Use glob "
+        "for project sources when available.",
         "workspace.list",
     ),
     _Tool(
@@ -720,10 +722,16 @@ _FIRMWARE_TOOLS = (
     _Tool(
         "firmware_hardware_evidence",
         "Inspect static memory references or correlate them with the SVD loaded in the "
-        "current GDB session. Views: peripherals, matches, unmatched, references, "
+        "current GDB session, or inspect catalogued input and sensitive-operation candidates. "
+        "Views: input_sources, sensitive_operations, call_paths, camelot_exchange, peripherals, matches, "
+        "unmatched, references, "
         "indirect_matches, indirect_references, indirect_failures. Run "
         "firmware_resolve_indirect first for indirect views. References and failures "
-        "work without an SVD; matching views require one. Results are static "
+        "and input/operation/call-path/exchange views work without an SVD; matching views require one. "
+        "call_paths shows bounded provider-call connectivity or co-location, not data flow, "
+        "execution, call order or attacker control. "
+        "camelot_exchange checks linker bounds against the exact ELF section, without proving "
+        "OS identity, final placement or target state. Results are static "
         "evidence, not proof of runtime access. Indirect evidence can include snapshot "
         "values and inferred call arguments. Requires approval to disclose evidence. "
         "Set include_indirect on a standard view to combine validated reconstructed and "
@@ -740,6 +748,10 @@ _FIRMWARE_TOOLS = (
                 False,
                 default="peripherals",
                 choices=(
+                    "input_sources",
+                    "sensitive_operations",
+                    "call_paths",
+                    "camelot_exchange",
                     "peripherals",
                     "matches",
                     "unmatched",
@@ -796,9 +808,9 @@ _FIRMWARE_ANALYSIS_TOOLS = (
     _Tool(
         "firmware_analyze",
         "Analyze a local firmware image with the configured headless analysis provider. "
-        "Requires approval and persists a native project and analysis result. "
-        "For raw dumps, architecture is inferred from recorded session metadata when possible. "
-        "A timed-out or cancelled analysis may continue modifying the native project.",
+        "Requires approval and persists an analysis result; some providers also modify a "
+        "native project. Raw-dump support and architecture inference depend on the provider. "
+        "A timed-out or cancelled analysis may continue running.",
         "local.firmware.analyze",
         (ActionEffect.PERSISTENT_CHANGE,),
         (_Parameter("image_id", "string", "Local firmware image ID.", max_length=36),),
@@ -854,8 +866,9 @@ _SOURCE_TOOLS = (
     ),
     _Tool(
         "glob",
-        "Find source files; ** is recursive within a root. In workspace mode, path . lists "
-        "aliases only; select an alias to search files.",
+        "Find files in the loaded project's authorized local sources, not the server workspace; "
+        "** is recursive within a root. In workspace mode, path . lists aliases only; "
+        "select an alias to search files.",
         "local.source.glob",
         parameters=(
             _Parameter(
@@ -951,8 +964,9 @@ _AUDIT_TOOLS = (
 _PROJECT_TOOLS = (
     _Tool(
         "project_details",
-        "Read one page of the loaded project's local audit metadata, not target state. "
-        "Paths and digests are untrusted metadata; they do not prove source/firmware equality.",
+        "Read paginated project identity, declared components and ELF paths, artifacts, "
+        "firmware links or selected threat assumptions. Historical metadata is not target state. "
+        "Paths and digests do not prove source/firmware equality.",
         "local.project.details",
         parameters=(
             _Parameter(
@@ -966,6 +980,9 @@ _PROJECT_TOOLS = (
                     "source_roots",
                     "source_metadata",
                     "firmware_links",
+                    "threat_model",
+                    "threat_components",
+                    "threat_tasks",
                 ),
             ),
             _Parameter("offset", "integer", "Zero-based first item.", False, 0, 1000000, default=0),
@@ -983,6 +1000,19 @@ _PROJECT_TOOLS = (
             ),
             _Parameter("offset", "integer", "First function index.", False, 0, 1000000, default=0),
             _Parameter("limit", "integer", "Maximum functions per page.", False, 1, 10, default=5),
+        ),
+    ),
+    _Tool(
+        "project_camelot_exchange",
+        "Compare a linked Camelot application ELF exchange area with a caller-selected layout "
+        "task and the transferred kernel configuration. Requires approval. A chosen task is "
+        "not proof of component identity, common build provenance or live target state.",
+        "local.project.camelot_exchange",
+        parameters=(
+            _Parameter(
+                "link_id", "integer", "Project firmware link ID.", minimum=1, maximum=2**63 - 1
+            ),
+            _Parameter("task", "string", "Exact task name in the Camelot layout.", max_length=256),
         ),
     ),
 )

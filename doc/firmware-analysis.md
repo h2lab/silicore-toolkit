@@ -28,8 +28,8 @@ reuses the existing memory-map, target-memory, file-transfer and ELF facilities.
 - The dashboard's `project` command transfers declared RTOS build artifacts.
   `ElfInspector` analyzes those local ELF artifacts with `pyelftools`; it is
   not a general firmware importer. Optional Capstone support only disassembles
-  explicitly supplied Thumb bytes. Optional Ghidra support is provided as a
-  separate dashboard-side analysis provider below.
+  explicitly supplied Thumb bytes. Optional angr and Ghidra providers are
+  separate dashboard-side analysis backends described below.
 - Dashboard skills and pyGdbKnowledge are optional LLM-facing facilities.
   Neither is required to acquire or import an image, or to run static analysis.
 
@@ -45,10 +45,10 @@ reuses the existing memory-map, target-memory, file-transfer and ELF facilities.
 3. **`silicore-dashboard`** owns the local firmware workspace, imports local
    ELF/BIN artifacts, persists manifests and acquired data, and orchestrates
    optional analysis providers.
-4. **Ghidra** is an optional dashboard-side provider. Its installation and
-   execution are checked only when enabled. Its output is normalized into a
-   Silicore-owned JSON contract, not exposed as a Ghidra-specific dependency
-   of the server or toolkit.
+4. **angr and Ghidra** are dashboard-side providers. angr is the default and is
+   loaded only when analysis is requested; Ghidra is explicitly enabled and
+   validated at startup. Their output is normalized into a Silicore-owned JSON
+   contract; neither is required by the server or toolkit.
 
 ## Firmware image manifest, schema version 1
 
@@ -126,7 +126,11 @@ and basic blocks with successor addresses. Instruction records preserve
 address, bytes, mnemonic and operands; references preserve source instruction,
 target address and reference kind. Decompilation is not part of the initial
 export and may be requested separately. Consumers must reject unsupported
-schema versions instead of guessing at fields.
+schema versions instead of guessing at fields. An optional `limitations` array
+contains up to 32 non-empty strings of at most 1,024 characters each; consumers
+must preserve and display it. Existing results without this field remain valid.
+Older strict consumers that do not recognize this field must be updated before
+they can load results that include it.
 
 For version 1, every provider must set `input.sha256` as follows:
 
@@ -161,6 +165,56 @@ correlator consumes the existing `SvdDevice.to_dict()` representation and
 builds per-function profiles from provider-resolved memory references. Its
 local CMSIS-SVD loader produces the same register metadata shape without
 depending on target-side toolkit modules.
+
+The normalized in-memory model defines `InputSource`, `SensitiveOperation`
+and `DataFlowPath` records. `discover_static_inputs_and_operations` classifies
+exact, resolved API basenames from a bounded catalog and retains Ghidra memory
+references as static memory-operation candidates. This includes common network,
+UART, USB, file, IPC and driver APIs, selected copy/allocation/persistent-write
+calls, and Camelot-style syscall names. For example, `copy_from_kernel` is
+classified as a Camelot `kernel_exchange` input: it reads the task's dedicated,
+statically-defined SVC exchange area. That area can carry IPC payloads as well
+as other syscall/event data, so the API name alone does not establish the
+payload's origin. It is not treated as an arbitrary pointer copy, and its
+payload is not assumed to be attacker-controlled. Discovery records the API
+call site; it does not itself recover the exchange area's address or size.
+The agent can request the `camelot_exchange` view of
+`firmware_hardware_evidence` for an analyzed ELF. It checks that the allocated,
+writable `.svcexchange` section agrees with both `_s_svcexchange` and
+`_e_svcexchange`, and reports their half-open bounds and the exact ELF and
+analysis digests. Missing, ambiguous or inconsistent evidence is an error.
+This view works without an SVD; it neither proves the OS identity nor checks
+`CONFIG_SVC_EXCHANGE_AREA_LEN`, `layout.json`, final placement or target state.
+In particular, intermediate and final application ELFs may have different
+addresses; select and associate the desired artifact explicitly.
+For a named Camelot project with an application link and saved analysis,
+`project --firmware-exchange LINK_ID LAYOUT_TASK` and the agent's approved
+`project_camelot_exchange` tool additionally compare the ELF bounds with the
+selected layout RAM region and the transferred kernel configuration. The task
+name is selected explicitly and is not proven to identify the linked component.
+Each file is revalidated against its transfer digest; neither matching values nor
+matching digests prove a common build or live target identity.
+Camelot-specific call rules live in `silicore_analysis.camelot`; additional
+OS classifiers can be registered in `silicore_analysis.flow`. Classifiers
+currently run without selecting or identifying an OS, so a matching name is
+only a candidate and does not establish that the image actually uses Camelot.
+Ambiguous names such as `read`, unresolved indirect
+calls, uncatalogued APIs, application entry points and callbacks are not
+guessed. These candidates do not imply execution or vulnerability.
+`discover_call_paths` and the agent's approved `call_paths` evidence view
+associate input and operation candidates in the same function or along
+provider-resolved calls to exact exported function entries. Results retain
+source and sink addresses, function and call-site sequences, analysis digests,
+and bounded scan counts, unmapped-target samples, cycle counts and truncation
+reasons. The scan limits functions, calls, points, states, paths and call
+depth; missing targets, unresolved indirect calls, skipped cycles and returns
+to callers mean coverage is incomplete. When scanning stops before building
+the graph, unknown counts are reported as null. Unmapped counts are unique
+exported call references with no exported target function, including normal
+external APIs. `call_paths` needs no SVD and rejects `include_indirect`.
+These candidates establish neither execution order, feasibility, attacker
+control nor data dependency. `data_flow_paths` remains empty until data
+dependencies are actually traced; call connectivity is not taint evidence.
 
 Each match retains the source instruction, referenced address, operation
 when the provider identifies one, peripheral/register names, candidate SVD
@@ -229,6 +283,39 @@ only the image ID, status, segment count and unreadable-block details are sent
 to the model.
 Timeout or cancellation does not publish an incomplete image, although an
 in-flight target read may still complete.
+
+## Optional angr ELF analysis
+
+Angr is the default analysis provider. Install it with
+`pip install 'silicore-toolkit[angr]'`; the dashboard can otherwise start normally
+and reports the missing dependency when analysis is requested. Angr includes
+native dependencies but does not require Java or Ghidra. Use `--enable-ghidra`
+to select Ghidra instead.
+
+Import an ELF with `firmware import FILE`, then run `firmware analyze IMAGE_ID`.
+The result is saved as `analysis/angr-v1.json`; it can be reviewed and linked
+to a project in the same way as other saved results. The agent's
+`firmware_analyze` tool uses the selected provider and requires approval.
+Only one ELF artifact is currently supported; BIN and target dumps are rejected.
+The exact ELF digest is verified before and after analysis. The provider stages
+a digest-verified copy and normalizes Thumb addresses by removing the mode bit.
+
+This first backend exports angr CFGFast functions, decoded instructions,
+resolved call sites and basic blocks. Discovery is incomplete: indirect jumps,
+untranslated instructions, calls and functions can be missing. Empty or
+partially decoded blocks and unresolved known call sites are counted. The
+export rejects results exceeding 5,000 functions or 200,000 instructions; these
+limits do not bound the time or memory used by CFGFast itself. It **does not**
+export memory references or perform data-flow tracking, SSA, value coverage,
+indirect reconstruction or decompilation. Empty memory-reference lists are not
+evidence of absent memory accesses. `firmware functions`, `firmware decompile`
+and `firmware resolve-indirect` are not available with this provider; use the
+saved analysis in the reverse review instead.
+
+The versioned result carries explicit `limitations`, propagated to evidence
+views, audit records and agent summaries. Absence of a function, call, path or
+reference does not establish its absence from the firmware or live target.
+To test the optional dependency, run `tox -e angr`.
 
 ## Optional Ghidra analysis and reverse engineering
 
@@ -432,10 +519,10 @@ can also append a model interpretation for an exact function entry or SVD
 peripheral to the dashboard journal. It requires the saved analysis digest
 from `firmware_hardware_evidence` and, for SVD-dependent interpretations, its
 SVD digest. The dashboard checks identities and displays the interpretations
-and their history in **Symbols** and **Devices**. These are unapproved
+and their history in **Symbols** and **Devices and registers**. These are unapproved
 hypotheses, not changes to Ghidra or auditor-approved names. Free-text agent
 replies are not attributed retroactively; a model that does not call the tool
-does not populate the views. See [the dashboard workflow](server-dashboard.md#inspect-evidence-and-approve-names)
+does not populate the views. See [the dashboard workflow](server-dashboard.md#inspect-firmware-and-name-functions)
 for persistence and review instructions.
 
 ## Hardware profiler and recognition skills

@@ -68,6 +68,9 @@ opencode = [
 disassembly = [
     "capstone>=5,<6",
 ]
+angr = [
+    "angr>=10,<11",
+]
 ghidra = [
     "pyghidra>=3.2,<4",
 ]

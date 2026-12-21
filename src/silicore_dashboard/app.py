@@ -5,6 +5,7 @@
 
 import asyncio
 import base64
+from dataclasses import asdict
 import hashlib
 import json
 from pathlib import Path
@@ -99,6 +100,7 @@ from .llm.rendering import (
 )
 from .llm.store import ContextStore, StoreError, import_journal
 from .llm.skills import SkillBrowser
+from .camelot import project_camelot_exchange
 from .project import load_project, supported_project_types
 from .project_firmware import (
     import_project_firmware,
@@ -106,7 +108,7 @@ from .project_firmware import (
     project_firmware_functions,
     project_firmware_inventory,
 )
-from .projects import Projects, SavedProject
+from .projects import Projects, SavedProject, current_threat_model, select_threat_model
 from .project_screen import ProjectPanel
 from .rpc import JsonRpcClient, RpcError
 from .reverse_screen import ReversePanel
@@ -161,6 +163,7 @@ def _firmware_suggestion_prompt(
         "image_id": analysis.image_id,
         "analysis_provider": analysis.provider,
         "analysis_input_sha256": analysis.sha256,
+        "analysis_limitations": analysis.limitations,
         "program": {
             "name": analysis.program.name,
             "format": analysis.program.format,
@@ -1231,6 +1234,7 @@ class SilicoreDashboardApp(App[None]):
                     ("--firmware-import",),
                     ("--firmware-link",),
                     ("--firmware-functions",),
+                    ("--firmware-exchange",),
                     ("--firmware-review",),
                 }:
                     await self._audit_checkpoint()
@@ -1403,7 +1407,7 @@ class SilicoreDashboardApp(App[None]):
             result = await self._manage_project(args)
             self._append_output(result)
             return result
-        except (OSError, ValueError, StoreError, sqlite3.Error) as error:
+        except (OSError, ValueError, StoreError, sqlite3.Error, RpcError) as error:
             self._append_output(str(error), error=True)
             raise
 
@@ -1423,6 +1427,50 @@ class SilicoreDashboardApp(App[None]):
                 },
                 indent=2,
             )
+        if args[:1] in (["--show-threats-model"], ["--select-threat-model"]):
+            selecting = args[0] == "--select-threat-model"
+            if len(args) != (2 if selecting else 1):
+                raise ValueError(
+                    "Usage: project --show-threats-model | project --select-threat-model ID"
+                )
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("load a named project first")
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or (self.is_running and self.query_one(ReversePanel).busy)
+            ):
+                raise StoreError("wait for the current operation before accessing the threat model")
+            self._audit_transition = True
+            operation = self._begin_manual(shlex.join(["project", *args])) if selecting else None
+            try:
+                model = (
+                    await asyncio.to_thread(select_threat_model, saved, args[1])
+                    if selecting
+                    else await asyncio.to_thread(current_threat_model, saved)
+                )
+                result: JsonObject = {
+                    "project": saved.name,
+                    "model": None if model is None else asdict(model),
+                    "selection": "latest revision of selected model",
+                    "limitation": "Assumptions only; target state and task identity are not verified.",
+                }
+                if model is None:
+                    result["unavailable_reason"] = (
+                        "no threat model selected; use project --select-threat-model ID"
+                    )
+                if operation is not None:
+                    self._finish_manual(operation, "ok", {"threat_model_selection": result})
+                return json.dumps(result, indent=2)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                if operation is not None:
+                    self._finish_manual(operation, "error", {"message": str(error)})
+                raise
+            finally:
+                self._audit_transition = False
         if args[:1] == ["--firmware-review"]:
             if len(args) not in (2, 3):
                 raise ValueError("Usage: project --firmware-review LINK_ID [FUNCTION_ADDRESS]")
@@ -1461,6 +1509,7 @@ class SilicoreDashboardApp(App[None]):
             ["--firmware-import"],
             ["--firmware-link"],
             ["--firmware-functions"],
+            ["--firmware-exchange"],
         ):
             if args[0] == "--firmware" and len(args) != 1:
                 raise ValueError("Usage: project --firmware")
@@ -1472,6 +1521,8 @@ class SilicoreDashboardApp(App[None]):
                 )
             if args[0] == "--firmware-functions" and len(args) not in (2, 3):
                 raise ValueError("Usage: project --firmware-functions LINK_ID [OFFSET]")
+            if args[0] == "--firmware-exchange" and len(args) != 3:
+                raise ValueError("Usage: project --firmware-exchange LINK_ID LAYOUT_TASK")
             saved = self._saved_project
             if saved is None:
                 raise ValueError("load a named project first")
@@ -1497,6 +1548,16 @@ class SilicoreDashboardApp(App[None]):
                         self._finish_manual(operation, "error", {"message": str(error)})
                         raise
                     self._finish_manual(operation, "ok", {"project_firmware_import": result})
+                elif args[0] == "--firmware-exchange":
+                    operation = self._begin_manual(shlex.join(["project", *args]))
+                    try:
+                        result = await asyncio.to_thread(
+                            project_camelot_exchange, saved, int(args[1]), args[2]
+                        )
+                    except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                        self._finish_manual(operation, "error", {"message": str(error)})
+                        raise
+                    self._finish_manual(operation, "ok", {"project_camelot_exchange": result})
                 elif args[0] == "--firmware-functions":
                     offset = int(args[2]) if len(args) == 3 else 0
                     operation = self._begin_manual(shlex.join(["project", *args]))
@@ -1553,17 +1614,26 @@ class SilicoreDashboardApp(App[None]):
                 return f"Imported {source} into project {saved.name}"
             finally:
                 self._audit_transition = False
-        if len(args) not in (2, 3) or args[0] not in {"--create", "--load"}:
+        if len(args) not in (2, 3) or args[0] not in {"--create", "--load", "--reload"}:
             raise ValueError(
-                "Usage: project --list | --show | --load NAME | --create NAME VERSION | "
+                "Usage: project --list | --show | --load NAME | --reload NAME | "
+                "--show-threats-model | --select-threat-model ID | "
+                "--create NAME VERSION | "
                 "--import-llm FILE | --firmware | "
                 "--firmware-import KIND COMPONENT ARTIFACT | "
                 "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
                 "--firmware-functions LINK_ID [OFFSET] | "
+                "--firmware-exchange LINK_ID LAYOUT_TASK | "
                 "--firmware-review LINK_ID [FUNCTION_ADDRESS]"
             )
-        if (args[0] == "--load" and len(args) != 2) or (args[0] == "--create" and len(args) != 3):
-            raise ValueError("Usage: project --list | --load NAME | --create NAME VERSION")
+        if (args[0] in {"--load", "--reload"} and len(args) != 2) or (
+            args[0] == "--create" and len(args) != 3
+        ):
+            raise ValueError(
+                "Usage: project --list | --load NAME | --reload NAME | --create NAME VERSION"
+            )
+        if args[0] == "--reload" and not self._connected:
+            raise ValueError("reloading a project requires a server connection")
         if (
             self._audit_transition
             or self._manual_running > int(own_command)
@@ -1585,6 +1655,20 @@ class SilicoreDashboardApp(App[None]):
                 saved = await asyncio.to_thread(self._projects.create, args[1], args[2], project)
             else:
                 saved = await asyncio.to_thread(self._projects.load, args[1])
+            transfer: list[str] | None = None
+            if args[0] == "--reload":
+                root, rtos = saved.snapshot["local_root"], saved.snapshot["rtos"]
+                if not isinstance(root, str) or not isinstance(rtos, str):
+                    raise ValueError("invalid saved RTOS project")
+                transfer = [root, rtos]
+                source_access = saved.snapshot.get("source_access")
+                if source_access is not None:
+                    workspace = (
+                        source_access.get("workspace") if isinstance(source_access, dict) else None
+                    )
+                    if not isinstance(workspace, str):
+                        raise ValueError("invalid saved source workspace")
+                    transfer.extend(["--workspace", workspace])
             # Validate the conversation schema before changing the current product.
             with ContextStore(saved.database, require_existing=True):
                 pass
@@ -1599,11 +1683,21 @@ class SilicoreDashboardApp(App[None]):
             self._saved_project = saved
             self._firmware_workspace.root = saved.firmware
             self._firmware_candidates.clear()
-            if args[0] == "--load":
+            if args[0] in {"--load", "--reload"}:
                 self._audit.clear_project()
             if self.is_running:
                 panel = self.query_one(ReversePanel)
                 await panel.project_changed()
+            if transfer is not None:
+                try:
+                    await self._transfer_project(transfer)
+                except (OSError, ValueError, StoreError, sqlite3.Error, RpcError) as error:
+                    self._audit.clear_project()
+                    raise ValueError(
+                        f"Project {saved.name} selected, but RTOS reload failed: {error}; "
+                        "server state may have changed"
+                    ) from error
+                return f"Project {saved.name} reloaded; target firmware identity is not verified."
             return (
                 f"Project {saved.name}: {saved.database}\n"
                 "Saved RTOS context is historical; reload it into GDB and reauthorize source "
@@ -1626,7 +1720,7 @@ class SilicoreDashboardApp(App[None]):
                 "firmware import FILE [--address ADDRESS]",
                 "firmware candidates",
                 "firmware dump REGION_INDEX",
-                "firmware analyze IMAGE_ID (requires --enable-ghidra)",
+                "firmware analyze IMAGE_ID",
                 "firmware resolve-indirect IMAGE_ID",
                 "firmware functions IMAGE_ID [FILTER]",
                 "firmware decompile IMAGE_ID ADDRESS",
@@ -1855,6 +1949,8 @@ class SilicoreDashboardApp(App[None]):
                 except AnalysisImportError as error:
                     raise AnalysisError(f"invalid provider analysis result: {error}") from error
                 await asyncio.to_thread(verify_analysis_input, selected_image, analysis)
+                for limitation in analysis.limitations:
+                    self._append_output(f"Analysis limitation: {limitation}")
                 svd_path = Path(arguments[3]).expanduser()
                 try:
                     device = await asyncio.to_thread(load_svd_device, svd_path)
@@ -2035,7 +2131,7 @@ class SilicoreDashboardApp(App[None]):
 
             provider = self._analysis_provider
             if provider is None:
-                raise AnalysisError("Ghidra is disabled; relaunch with --enable-ghidra")
+                raise AnalysisError("firmware analysis provider is unavailable")
             if action == "analyze":
                 result = await asyncio.to_thread(provider.analyze, selected_image)
                 analysis_functions = result.get("functions")
@@ -2049,11 +2145,16 @@ class SilicoreDashboardApp(App[None]):
                     f"{len(analysis_functions)} function(s)"
                 )
                 self._append_output(f"Analysis result: {result_path}")
+                limitations = result.get("limitations", [])
+                if isinstance(limitations, list):
+                    for item in limitations:
+                        self._append_output(f"Analysis limitation: {item}")
                 return {
                     "image_id": selected_image.image_id,
                     "provider": provider.provider_id,
                     "analysis": str(result_path),
                     "functions": len(analysis_functions),
+                    "limitations": limitations,
                 }
 
             if action == "resolve-indirect":
@@ -2512,6 +2613,11 @@ def _help_text(
             "  project --create NAME VERSION  Create a named project from the loaded RTOS project."
         ),
         Text("  project --list | --show | --load NAME  List, inspect and reopen projects offline."),
+        Text("  project --show-threats-model  Show the selected threat model's latest revision."),
+        Text("  project --select-threat-model ID  Select a model for this project."),
+        Text(
+            "  project --reload NAME  Reload the RTOS project and revalidate saved source access."
+        ),
         Text("  project --firmware  List project ELF candidates and saved firmware links."),
         Text(
             "  project --firmware-import KIND COMPONENT ARTIFACT  "
@@ -2522,6 +2628,7 @@ def _help_text(
             "Link a matching ELF and optional analysis."
         ),
         Text("  project --firmware-functions LINK_ID [OFFSET]  List linked analysis functions."),
+        Text("  project --firmware-exchange LINK_ID LAYOUT_TASK  Compare Camelot exchange bounds."),
         Text("  project --import-llm FILE  Import an old conversation journal explicitly."),
         Text("    Reopened RTOS context is historical; reloading it does not verify the target."),
         Text("  audit [FILE]  Show the audit context; optionally save it as JSON to a local FILE."),

@@ -180,6 +180,7 @@ def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
             assert '"image_id"' not in text
             result = _analysis_result(image, firmware_input_digest(image))
             result["provider"] = "fixture"
+            result["limitations"] = ["Memory references were not collected."]
             save_analysis_result(image, "fixture", result)
             app.query_one("#reverse-provider", Input).value = "fixture"
             call = ToolCall("analyze", "firmware_analyze", {"image_id": image.image_id})
@@ -193,6 +194,11 @@ def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
             )
             await pilot.pause(0.3)
             assert "Loaded" in str(app.query_one("#reverse-status", Static).render())
+            assert "limitations" in str(app.query_one("#reverse-status", Static).render())
+            text = "\n".join(
+                line.text for line in app.query_one("#reverse-image-view", RichLog).lines
+            )
+            assert "Memory references were not collected." in text
 
     asyncio.run(exercise())
 
@@ -225,7 +231,9 @@ def test_target_svd_review_rejects_changed_snapshot(
         app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
         requester = Requester()
         async with app.run_test(size=(160, 55)) as pilot:
-            app.query_one(ReversePanel)._client = requester
+            panel = app.query_one(ReversePanel)
+            panel._client = requester
+            panel._journal = lambda: journal
             tabs = app.query_one("#central-tabs", TabbedContent)
             tabs.query_one("ContentTabs").focus()
             await pilot.press("right")
@@ -237,24 +245,30 @@ def test_target_svd_review_rejects_changed_snapshot(
             await pilot.click("#reverse-load")
             await pilot.pause()
             tabs = app.query_one("#central-tabs", TabbedContent)
-            tabs.active = "reverse-tab-registers"
+            tabs.active = "reverse-tab-peripherals"
             await pilot.pause()
             text = "\n".join(
-                line.text for line in app.query_one("#reverse-registers-view", RichLog).lines
+                line.text for line in app.query_one("#reverse-peripherals-view", RichLog).lines
             )
             assert "GPIOA.MODER" in text
-            tabs.active = "reverse-tab-proposals"
+            assert "GPIOA  function=" in text
+            tabs.active = "reverse-tab-symbols"
+            app.query_one("#reverse-symbol-editor", Collapsible).collapsed = False
             await pilot.pause()
-            app.query_one("#reverse-proposal", Select).value = 0
+            app.query_one("#reverse-symbol-name", Input).value = "gpio_setup"
             requester.device["name"] = "ChangedDevice"
-            await pilot.click("#reverse-approve")
+            button = app.query_one("#reverse-symbol-save", Button)
+            button.scroll_visible(animate=False, force=True, immediate=True)
+            await pilot.pause()
+            assert await pilot.click("#reverse-symbol-save")
             await pilot.pause()
             assert "target context or SVD changed" in str(
                 app.query_one("#reverse-status", Static).render()
             )
             assert not (image.directory / "analysis" / "fixture-annotations-v1.json").exists()
 
-    asyncio.run(exercise())
+    with ContextStore(workspace.root.parent / "target-journal.sqlite") as journal:
+        asyncio.run(exercise())
 
 
 def test_reverse_journal_and_local_names_reopen(
@@ -291,14 +305,7 @@ def test_reverse_journal_and_local_names_reopen(
                 await pilot.click("#reverse-load")
                 await pilot.pause()
                 tabs = app.query_one("#central-tabs", TabbedContent)
-                tabs.active = "reverse-tab-agent"
-                await pilot.pause()
-                text = "\n".join(
-                    line.text for line in app.query_one("#reverse-agent-view", RichLog).lines
-                )
-                assert "Possible GPIO setup" in text
-                assert "content:\n  result:\n    image_id:" in text
-                assert '"result"' not in text
+                assert not app.query("#reverse-tab-agent")
                 tabs.active = "reverse-tab-symbols"
                 await pilot.pause()
                 symbol_editor = app.query_one("#reverse-symbol-editor", Collapsible)
@@ -456,7 +463,7 @@ def test_agent_conclusions_refresh_without_overwriting_auditor_work(
     asyncio.run(exercise())
 
 
-def test_dashboard_reverse_tabs_filter_and_approve_offline(
+def test_dashboard_reverse_tabs_and_filter_offline(
     review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path], tmp_path: Path
 ) -> None:
     workspace, image, svd, skills = review
@@ -498,12 +505,15 @@ def test_dashboard_reverse_tabs_filter_and_approve_offline(
             await pilot.press("enter")
             assert screen.query_one("#reverse-function-filter", Input).value == "other"
             assert screen.query_one("#command", Input).value == ""
-            screen.query_one("#reverse-function-filter", Input).value = "0x8001000"
+            for removed in ("registers", "evidence", "proposals", "approved", "agent"):
+                assert not screen.query(f"#reverse-tab-{removed}")
+            tabs.active = "reverse-tab-peripherals"
             await pilot.pause()
-            await pilot.click("#reverse-function-evidence")
-            await pilot.pause()
-            assert tabs.active == "reverse-tab-evidence"
-            assert "2 entries" in str(screen.query_one("#reverse-evidence-count", Static).render())
+            text = "\n".join(
+                line.text for line in screen.query_one("#reverse-peripherals-view", RichLog).lines
+            )
+            assert "GPIOA.MODER" in text
+            assert "GPIOA.OTYPER" in text
             command = screen.query_one("#command", Input)
             command.value = "history"
             command.focus()
@@ -514,54 +524,29 @@ def test_dashboard_reverse_tabs_filter_and_approve_offline(
                 line.text for line in screen.query_one("#command-output", RichLog).lines
             )
             tabs.query_one("ContentTabs").focus()
-            await pilot.press("right", "right", "right", "right", "right")
-            assert tabs.active == "reverse-tab-evidence"
+            await pilot.press("right", "right", "right")
+            assert tabs.active == "reverse-tab-peripherals"
             app._append_output("Output remains available during reverse review")
             tabs.query_one("ContentTabs").focus()
-            await pilot.press("left", "left", "left", "left", "left")
+            await pilot.press("left", "left", "left")
             assert tabs.active == "central-output"
             await pilot.pause()
             assert "Output remains available" in "\n".join(
                 line.text for line in screen.query_one("#command-output", RichLog).lines
             )
-            await pilot.press("right", "right", "right", "right", "right", "right")
-            assert tabs.active == "reverse-tab-proposals"
-            await pilot.pause()
-            screen.query_one("#reverse-proposal", Select).value = 0
-            await pilot.click("#reverse-approve")
-            await pilot.pause()
-            assert "saved locally" in str(screen.query_one("#reverse-status", Static).render())
-            tabs.query_one("ContentTabs").focus()
             await pilot.press("right")
-            assert tabs.active == "reverse-tab-approved"
-            await pilot.pause()
-            screen.query_one("#reverse-export-path", Input).value = str(tmp_path / "export.json")
-            await pilot.click("#reverse-export")
-            await pilot.pause()
-            assert (
-                json.loads((tmp_path / "export.json").read_text())["annotations"][0]["applied_name"]
-                == "configure_gpioa"
-            )
-            tabs.query_one("ContentTabs").focus()
-            await pilot.press("left", "left", "left", "left", "left", "left")
             assert tabs.active == "reverse-tab-image"
             screen.query_one("#reverse-settings", Collapsible).collapsed = False
             await pilot.pause()
             screen.query_one("#reverse-provider", Input).value = "missing"
             await pilot.click("#reverse-load")
             await pilot.pause()
-            tabs.query_one("ContentTabs").focus()
-            await pilot.press("right", "right", "right", "right", "right")
-            assert tabs.active == "reverse-tab-proposals"
-            await pilot.pause()
-            await pilot.click("#reverse-approve")
-            await pilot.pause()
-            assert "load" in str(screen.query_one("#reverse-status", Static).render()).lower()
+            assert "no analysis yet" in str(screen.query_one("#reverse-status", Static).render())
 
     asyncio.run(exercise())
 
 
-def test_evidence_filter_and_pagination(
+def test_devices_tab_retains_registers_with_many_references(
     review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
 ) -> None:
     workspace, image, svd, _ = review
@@ -585,23 +570,13 @@ def test_evidence_filter_and_pagination(
             await pilot.click("#reverse-load")
             await pilot.pause()
             assert "Loaded" in str(app.screen.query_one("#reverse-status", Static).render())
-            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-evidence"
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-peripherals"
             await pilot.pause()
-            assert "107 entries" in str(app.query_one("#reverse-evidence-count", Static).render())
             text = "\n".join(
-                line.text for line in app.query_one("#reverse-evidence-view", RichLog).lines
+                line.text for line in app.query_one("#reverse-peripherals-view", RichLog).lines
             )
-            assert "function_address: 0x8001000" in text
-            assert '"function_address"' not in text
-            assert not app.query_one("#reverse-evidence-next", Button).disabled
-            await pilot.click("#reverse-evidence-next")
-            assert "page 2/2" in str(app.query_one("#reverse-evidence-count", Static).render())
-            app.query_one("#reverse-evidence-filter", Input).value = "0x50000068"
-            await pilot.pause()
-            assert "1 entries · page 1/1" in str(
-                app.query_one("#reverse-evidence-count", Static).render()
-            )
-            assert app.query_one("#reverse-evidence-next", Button).disabled
+            assert "GPIOA.MODER" in text
+            assert "GPIOA.OTYPER" in text
 
     asyncio.run(exercise())
 
@@ -648,10 +623,11 @@ def test_compact_dashboard_firmware_tab_refreshes_and_replaces_action_row(
             pane = symbol_tab.scrollable_content_region
             assert details.region.intersection(viewport).intersection(pane).height >= 3
             assert "mov r0, 1" in "\n".join(line.text for line in details.lines)
-            assert await pilot.click("#reverse-function-evidence")
+            tabs.active = "reverse-tab-peripherals"
             await pilot.pause()
-            assert tabs.active == "reverse-tab-evidence"
-            assert "2 entries" in str(app.query_one("#reverse-evidence-count", Static).render())
+            assert "GPIOA.MODER" in "\n".join(
+                line.text for line in app.query_one("#reverse-peripherals-view", RichLog).lines
+            )
             await pilot.resize_terminal(160, 55)
             await pilot.pause()
             assert not app.default_screen.has_class("compact")

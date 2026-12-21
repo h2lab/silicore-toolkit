@@ -8,6 +8,11 @@
   "properties": {
     "schema_version": {"const": 1},
     "provider": {"type": "string", "minLength": 1},
+    "limitations": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {"type": "string", "minLength": 1, "maxLength": 1024}
+    },
     "input": {
       "type": "object",
       "required": ["image_id", "sha256"],

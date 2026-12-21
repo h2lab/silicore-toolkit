@@ -97,6 +97,26 @@ def test_linked_functions_require_approval_and_respect_underlying_prohibition() 
         )
 
 
+def test_camelot_exchange_requires_approval_and_respects_underlying_prohibitions() -> None:
+    call = ToolCall("exchange", "project_camelot_exchange", {"link_id": 1, "task": "hello"})
+    assert (
+        ProtectionPolicy().evaluate(_plan(call), _context()).outcome
+        is PolicyOutcome.REQUIRE_APPROVAL
+    )
+    for denied in (
+        "project_camelot_exchange",
+        "project_details",
+        "firmware_hardware_evidence",
+        "elf_inspect",
+    ):
+        assert (
+            ProtectionPolicy(denied_tools=(denied,), firmware_enabled=True)
+            .evaluate(_plan(call), _context())
+            .outcome
+            is PolicyOutcome.DENY
+        )
+
+
 def test_firmware_acquisition_obeys_approvals_and_memory_prohibitions() -> None:
     candidates = ToolCall("c", "firmware_dump_candidates", {})
     dump = ToolCall(
@@ -129,6 +149,9 @@ def test_firmware_evidence_obeys_svd_prohibition_without_blocking_raw_references
     raw = ToolCall("r", "firmware_hardware_evidence", {**args, "view": "references"})
     assert policy.evaluate(_plan(correlated), _context()).outcome is PolicyOutcome.DENY
     assert policy.evaluate(_plan(raw), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+    for view in ("input_sources", "sensitive_operations", "call_paths", "camelot_exchange"):
+        call = ToolCall("c", "firmware_hardware_evidence", {**args, "view": view})
+        assert policy.evaluate(_plan(call), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
 
 
 @pytest.mark.parametrize(

@@ -231,9 +231,10 @@ executables, and the source path layout. It omits component details, file paths,
 sizes and digests; these remain in the full local audit. Counts do not establish
 which firmware is running or whether local sources match it. Source access is
 available only when source tools are offered, regardless of the path layout.
-With a loaded project, the provider-neutral `project_details` tool retrieves
-specific omitted metadata on demand: `identity`, `components`, `artifacts`,
-`source_roots`, or `source_metadata`. Results are paginated (`offset`, default 0;
+With a loaded RTOS project or selected named project, the provider-neutral
+`project_details` tool retrieves specific metadata on demand: `identity`,
+`components`, `artifacts`, `source_roots`, `source_metadata`, `firmware_links`,
+`threat_model`, `threat_components`, or `threat_tasks`. Results are paginated (`offset`, default 0;
 `limit`, default 5, maximum 10) and capped at 8192 serialized bytes including the
 gateway envelope. `has_more` and `byte_limited` report remaining items; if one
 item cannot fit, the tool reports an error. When workspace metadata is absent,
@@ -241,7 +242,14 @@ the affected sections report why rather than implying that source files do not
 exist. Details are from the locally recorded project, not a live firmware
 verification. A project change blocks access until `/new`.
 
-The tool is offered to every provider with a loaded project, independently of
+The three threat sections expose the selected model's latest revision as
+assumptions, not verified target facts. Each page carries `model_id` and
+`model_version`: restart the inspection if they change between pages. Without
+a selected model, the sections report its absence. Selecting a model does not
+bind a revision to a dossier. After `project --load`, project details are
+historical and saved source access is not restored.
+
+The tool is offered to every provider with a loaded or selected project, independently of
 source-file access consent. Requested metadata, including paths and hashes, is
 sent to the provider without a separate approval, with best-effort masking.
 The dashboard displays a disclosure notice; do not enable an agent for a
@@ -669,7 +677,7 @@ advertised individually when a project is loaded:
 | `investigate_fault` | `command.execute` with the fixed `fault_info` command line | read memory |
 | `investigate_function` | local transferred-ELF technical sheet and authorized sources; dynamic mode additionally expands to `target_status` and `register_values` | observe; approved register access in dynamic mode |
 | `investigate_peripheral` | composite SVD, firmware evidence and optional knowledge search and individually prepared register reads | observe; read memory only when explicitly requested |
-| `workspace_list` | `workspace.list` with no RPC parameters | observe filenames and entry types |
+| `workspace_list` | `workspace.list` with no RPC parameters; lists the server working directory, not project sources | observe filenames and entry types |
 | `workspace_upload` | `workspace.upload` with a plain `filename` and generated UTF-8 `content`, encoded as base64 by the client | persistent change on the server |
 | `workspace_download` | chunked `workspace.download` with a plain `filename` | local file creation; metadata-only result |
 | `workspace_erase` | `workspace.erase` with plain `filename` | persistent change |

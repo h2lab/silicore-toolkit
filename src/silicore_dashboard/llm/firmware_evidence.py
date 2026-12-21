@@ -9,7 +9,12 @@ import re
 from dataclasses import replace
 from typing import Any, cast
 
-from silicore_analysis import correlate_mmio, import_provider_result
+from silicore_analysis import (
+    correlate_mmio,
+    discover_call_paths,
+    discover_static_inputs_and_operations,
+    import_provider_result,
+)
 from silicore_analysis.model import FirmwareAnalysis, MemoryReference
 from silicore_dashboard.analysis import verify_analysis_input
 from silicore_dashboard.analysis.indirect import indirect_references, reconstruction_json
@@ -57,7 +62,7 @@ def load_firmware_analysis(image: FirmwareImage, provider: str) -> tuple[Firmwar
         raise ValueError(
             "firmware analysis result must remain inside its image directory"
         ) from error
-    analysis = import_provider_result(document)
+    analysis = discover_static_inputs_and_operations(import_provider_result(document))
     verify_analysis_input(image, analysis, provider)
     return analysis, hashlib.sha256(data).hexdigest()
 
@@ -96,13 +101,85 @@ def firmware_evidence_page(
     """Return one complete page, bound to the exact analysis and SVD snapshots."""
     if (indirect is None) != (indirect_digest is None):
         raise ValueError("indirect evidence and its digest must be supplied together")
+    if indirect is not None and view in ("input_sources", "sensitive_operations", "call_paths"):
+        raise ValueError("indirect reconstruction is not part of input or operation discovery")
     reconstructed = indirect_references(indirect) if indirect is not None else ()
     records: list[JsonObject] = []
     svd_digest: str | None = None
     device_name: str | None = None
     matched_count: int | None = None
     unmatched_count: int | None = None
-    if view == "references":
+    call_scan: JsonObject | None = None
+    if view == "input_sources":
+        function_names = {function.start: function.name for function in analysis.functions}
+        records = [
+            {
+                "kind": source.kind,
+                "function": function_names.get(source.function_address),
+                "function_address": source.function_address,
+                "instruction_address": source.instruction_address,
+                "target_name": source.target_name,
+                "target_address": source.target_address,
+            }
+            for source in analysis.input_sources
+        ]
+    elif view == "sensitive_operations":
+        function_names = {function.start: function.name for function in analysis.functions}
+        records = [
+            {
+                "kind": operation.kind,
+                "function": function_names.get(operation.function_address),
+                "function_address": operation.function_address,
+                "instruction_address": operation.instruction_address,
+                "target_name": operation.target_name,
+                "target_address": operation.target_address,
+                "reference_kind": operation.reference_kind,
+            }
+            for operation in analysis.sensitive_operations
+        ]
+    elif view == "call_paths":
+        scan = discover_call_paths(analysis)
+        records = [
+            {
+                "source": {
+                    "kind": path.source.kind,
+                    "function_address": path.source.function_address,
+                    "instruction_address": path.source.instruction_address,
+                    "target_name": path.source.target_name,
+                    "target_address": path.source.target_address,
+                },
+                "sink": {
+                    "kind": path.sink.kind,
+                    "function_address": path.sink.function_address,
+                    "instruction_address": path.sink.instruction_address,
+                    "target_name": path.sink.target_name,
+                    "target_address": path.sink.target_address,
+                    "reference_kind": path.sink.reference_kind,
+                },
+                "function_addresses": list(path.function_addresses),
+                "callsite_addresses": list(path.callsite_addresses),
+                "dependency": path.dependency,
+                "limitations": list(path.limitations),
+            }
+            for path in scan.paths
+        ]
+        call_scan = {
+            "functions_total": scan.functions_total,
+            "calls_total": scan.calls_total,
+            "states_examined": scan.states_examined,
+            "unmapped_call_count": scan.unmapped_count,
+            "unmapped_call_samples": [
+                {
+                    "function_address": item.function_address,
+                    "instruction_address": item.instruction_address,
+                    "target_address": item.target_address,
+                }
+                for item in scan.unmapped_samples
+            ],
+            "cyclic_edges": scan.cyclic_edges,
+            "truncation_reasons": list(scan.truncation_reasons),
+        }
+    elif view == "references":
         for function in analysis.functions:
             for reference in function.memory_references:
                 records.append(
@@ -200,6 +277,8 @@ def firmware_evidence_page(
         else:
             raise ValueError("unknown firmware evidence view")
     snapshot_input = f"{result_digest}:{svd_digest}:{view}"
+    if view == "call_paths":
+        snapshot_input += ":static-call-connectivity-v1"
     if indirect_digest is not None:
         snapshot_input += f":{indirect_digest}"
     snapshot = hashlib.sha256(snapshot_input.encode("ascii")).hexdigest()
@@ -208,6 +287,24 @@ def firmware_evidence_page(
     if expected_snapshot is not None and snapshot != expected_snapshot:
         raise ValueError("firmware evidence changed; restart pagination")
     items: list[JsonValue] = []
+    note = (
+        "Static provider references and SVD mappings are not proof of runtime access; "
+        "field candidates do not prove field-level accesses. Verify that the loaded SVD "
+        "matches the analyzed firmware. The analysis input digest was verified against "
+        "the current image."
+    )
+    if view in ("input_sources", "sensitive_operations"):
+        note = (
+            "Static input-source and sensitive-operation candidates use a bounded exact-name "
+            "catalog plus provider memory references. They do not prove execution, attacker "
+            "control, data flow, or vulnerability; uncatalogued and ambiguous names are omitted."
+        )
+    elif view == "call_paths":
+        note = (
+            "Call-graph candidates show static co-location or provider-resolved call "
+            "connectivity only, not call order, execution, data dependency, attacker "
+            "control or vulnerability. Unexported and indirect targets may be missing."
+        )
     page: JsonObject = {
         "image_id": analysis.image_id,
         "provider": analysis.provider,
@@ -223,13 +320,12 @@ def firmware_evidence_page(
         "total": len(records),
         "items": items,
         "next_offset": None,
-        "note": (
-            "Static provider references and SVD mappings are not proof of runtime access; "
-            "field candidates do not prove field-level accesses. Verify that the loaded SVD "
-            "matches the analyzed firmware. The analysis input digest was verified against "
-            "the current image."
-        ),
+        "note": note,
     }
+    if call_scan is not None:
+        page["call_graph_scan"] = call_scan
+    if analysis.limitations:
+        page["analysis_limitations"] = list(analysis.limitations)
     if indirect is not None:
         page["indirect_result_sha256"] = indirect_digest
         page["indirect_scan"] = {
@@ -357,4 +453,6 @@ def firmware_indirect_page(
             "The bounded scan may omit unresolved expressions and indirect calls."
         ),
     }
+    if analysis.limitations:
+        page["analysis_limitations"] = list(analysis.limitations)
     return _page_records(page, records, offset, limit)

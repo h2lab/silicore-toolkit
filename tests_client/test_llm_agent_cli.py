@@ -1451,6 +1451,61 @@ def test_agent_linked_functions_require_approval_and_mask_results(tmp_path: Path
     asyncio.run(exercise())
 
 
+def test_agent_camelot_exchange_uses_saved_project_after_reload(tmp_path: Path) -> None:
+    from silicore_dashboard.analysis import save_analysis_result
+    from silicore_dashboard.project import load_project
+    from silicore_dashboard.project_firmware import link_project_firmware
+    from test_analysis import _analysis_result
+    from test_firmware import _minimal_elf
+    from test_project import FakeProjectRpc, _make_project
+
+    async def exercise() -> None:
+        root = tmp_path / "source"
+        _make_project(root)
+        elf = "output/build/camelot_private/hello.elf"
+        (root / elf).write_bytes(_minimal_elf())
+        audit = AuditContextManager()
+        context = audit.set_project(await load_project(FakeProjectRpc(), root, "camelot"))
+        projects = Projects(tmp_path / "projects")
+        saved = projects.create("device", "1", context)
+        image = FirmwareWorkspace(saved.firmware).import_image(root / elf)
+        save_analysis_result(image, "ghidra", _analysis_result(image, firmware_input_digest(image)))
+        link_project_firmware(saved, "application", "hello", elf, image.image_id, "ghidra")
+        audit.clear_project()
+        saved = projects.load("device")
+        provider = TrackedProvider(
+            _calls(ToolCall("p1", "project_camelot_exchange", {"link_id": 1, "task": "hello"})),
+            _answer("ok"),
+        )
+        recorder = Recorder()
+        recorder.release.set()
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+                audit=audit,
+                saved_project=lambda: saved,
+            )
+            try:
+                await controller.submit("Compare the exchange area")
+                assert len(recorder.requests) == 1
+                session = provider.sessions[0]
+                assert "project_camelot_exchange" in {tool.name for tool in session.tools}
+                results = session.inputs[1]
+                assert isinstance(results, ToolResults)
+                assert results.results[0].is_error
+                assert "exactly one .svcexchange" in results.results[0].content
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
 def test_catalogue_profile_remains_fixed_until_a_new_session(tmp_path: Path) -> None:
     async def exercise() -> None:
         audit = AuditContextManager()
