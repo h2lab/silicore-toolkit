@@ -45,10 +45,10 @@ from .llm.contracts import JsonObject, JsonValue
 from .llm.firmware_evidence import load_firmware_analysis
 from .llm.sources import SourceBrowser
 from .project import RpcRequester
+from .projects import SavedProject
 from .reverse import load_reverse_snapshot, verify_reverse_snapshot
 
-HELP = """audit product create DB NAME VERSION | open DB | close
-audit product attach project | sources | target LABEL
+HELP = """audit product attach project | sources | target LABEL
 audit product attach manifest RTOS ROOT
 audit product attach firmware IMAGE_ID COMPONENT | analysis IMAGE_ID COMPONENT PROVIDER
 audit product attach instruction IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [SVD_FILE]
@@ -695,7 +695,7 @@ def _identity(
 
 
 class ProductSession:
-    """Hold the currently selected product separately from the conversation journal."""
+    """Operate on the product journal of the selected dashboard project."""
 
     def __init__(self) -> None:
         """Start without a selected product."""
@@ -722,6 +722,13 @@ class ProductSession:
         elif project.records:
             data["record"] = json.loads(json.dumps(asdict(project.records[-1])))
         return data
+
+    async def select_project(self, project: SavedProject) -> None:
+        """Select the product journal of a validated named project."""
+        async with self._lock:
+            path = project.database.resolve()
+            product = await asyncio.to_thread(store.load, path)
+            self._active = path, product
 
     async def execute(
         self,
@@ -750,24 +757,10 @@ class ProductSession:
         match args:
             case [] | ["help"]:
                 return HELP
-            case ["close"]:
-                self._active = None
-                audit.product_coverage = None
-                audit.product_tools = None
-                return "Product closed"
-            case ["create", filename, _, _] | ["open", filename]:
-                path = Path(filename).expanduser().resolve()
-                if args[0] == "create":
-                    project = AuditProject(args[2], args[3])
-                    await asyncio.to_thread(store.create, path, project)
-                else:
-                    project = await asyncio.to_thread(store.load, path)
-                self._active = path, project
-                audit.product_coverage = None
-                audit.product_tools = None
-                return f"{project.name} {project.version}: revision {len(project.records)}"
+            case ["create" | "open" | "close", *_]:
+                raise ValueError("use project --create or project --load to select a project")
         if self._active is None:
-            raise ValueError("use audit product create or open first")
+            raise ValueError("use project --create or project --load first")
         path, project = self._active
         action: AuditAction
         match args:

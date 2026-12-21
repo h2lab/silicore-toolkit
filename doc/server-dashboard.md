@@ -109,7 +109,8 @@ and use the left and right arrow keys to reach tabs outside the visible width.
 The dashboard reports a connection failure when offline, but local operations
 remain available. Submitting a command or agent request selects **Output** so
 its response remains visible. `--firmware-workspace DIR` selects the local
-workspace.
+workspace until a named project is selected; a selected project uses its own
+`firmware/` directory.
 
 ### Example: capture a target's declared Flash
 
@@ -239,8 +240,9 @@ conversation text are not mined for conclusions. The views state when no
 structured conclusion is recorded; failed tool calls are reported in the agent
 transcript. The model may omit a call, so the views are not guaranteed to contain
 every conclusion from the conversation. The journal, conclusions and local names
-persist only when the dashboard was started with `--llm-store FILE`; otherwise
-they are lost when it closes. Protect that SQLite
+persist in the selected named project, or in the file supplied by
+`--llm-store FILE` when no named project is selected; otherwise they are lost
+when the dashboard closes. Protect that SQLite
 file: it contains conversation data, including potentially sensitive evidence.
 Names and notes are bound to the exact saved analysis, SVD and indirect-scan
 digests; changed inputs require a new review. Recorded LLM conclusions are
@@ -332,12 +334,46 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | Command | Purpose |
 | ------- | ------- |
 | `project <path> <type> [--workspace <path>]` | Load a local Camelot project (`camelot`) or Zephyr build directory (`zephyr`). Transfer the manifest-declared artifacts and load the RTOS project in GDB. Record software identity and SHA-256 digests. The optional Zephyr workspace authorizes only build-declared source roots inside that client boundary. |
+| `project --create NAME VERSION` | Create and select a named project from the currently loaded RTOS project. |
+| `project --list` | List named projects, including when offline. |
+| `project --show` | Display the selected project's historical RTOS metadata. |
+| `project --load NAME` | Reopen a named project and its local state without contacting the server. |
+| `project --import-llm FILE` | Explicitly import a legacy conversation journal into the selected project's empty conversation journal. |
 
 For example:
 
 ```text
 project "/absolute/path/to/sample-project" camelot
+project --create sample 1.0
+project --list
+project --load sample
 ```
+
+Names contain only ASCII letters, digits, `-` and `_`, start with a letter or
+digit, and have at most 64 characters. Each project has a private directory
+`~/.silicore-toolkit/projects/NAME/`, containing `project.sqlite` for the
+product journal, threat models, conversations and dossiers, and `firmware/`
+for its images. Select and reload projects from the **Project** tab as well
+as the prompt. A new project never overwrites an existing directory.
+
+Loading restores the saved local product and conversation state, firmware
+workspace and historical RTOS metadata; it does **not** load GDB, verify the
+connected target or reauthorize source access. To reload it into GDB, reconnect
+and execute `project <path> <type> [--workspace <path>]` again for the same
+project; source access requires explicit authorization. This does not establish
+that the target runs the transferred artifacts.
+End the agent session with `/end` and stop an active audit dossier before
+switching projects. A nonempty in-memory conversation journal cannot be
+discarded by switching projects; create or load a project before using it.
+
+Older conversation journals are not imported automatically. After selecting a
+new project, use `project --import-llm FILE` or the button in the **Project**
+tab. The destination conversation journal must be empty; the import can be
+performed only once and the source is read-only. Conversation imports preserve
+historical contexts, dossiers and annotations,
+but do not copy firmware images. Import those images separately. The legacy
+`--llm-store` option remains available outside a named project; switching to a
+named project does not merge its contents.
 
 The project path refers to the client workstation; the server need not have
 access to that directory. The client validates the project type against the
@@ -381,8 +417,8 @@ audit "audit context.json"
 ```
 
 Beyond single snapshots, the dashboard can record a continuous **audit
-dossier**. Start the dashboard with `--llm PROVIDER --llm-store FILE`, then
-use:
+dossier**. Start the dashboard with `--llm PROVIDER`, create or load a named
+project (or use the legacy `--llm-store FILE`), then use:
 
 ```text
 audit start "Firmware review"
@@ -412,9 +448,8 @@ when the recipient may see the unmasked data. PDF generation is separate.
 ### Threat-model assumptions
 
 After loading an RTOS project, select the central **Project** tab. In
-**Product journal**, create or open a local release journal. The form suggests
-the loaded project's name and version when available; choose the SQLite path
-explicitly. Under **Create threat model**, enter an ID and name and optionally
+**Named projects**, create a project or select and load an existing one.
+Under **Create threat model**, enter an ID and name and optionally
 select the compromised-applications scenario. The loaded project's RTOS and
 local declaration are used automatically.
 
@@ -422,7 +457,7 @@ Use **Review threat models** to select a saved revision and inspect its
 assumptions. The remaining sections edit a component's trust and
 controllability, bind or unbind an explicitly named task, or duplicate the
 selected model. Each edit creates a new revision. Refresh the list after
-changes made elsewhere; changing the open product invalidates the displayed
+changes made elsewhere; changing the selected project invalidates the displayed
 selection. Status and errors appear in the tab.
 
 The form executes the same `audit product` commands as the prompt, records them
@@ -430,11 +465,11 @@ in an active dossier and shows their output in **Output**. Prompt commands
 remain available independently, including offline creation from a declaration.
 No target execution is performed by these forms.
 
-An open product journal can retain multiple versioned threat models. Create a
+A project's journal can retain multiple versioned threat models. Create a
 model directly from a local RTOS declaration without connecting to a target:
 
 ```text
-audit product create release.sqlite "Example device" 1.0
+project --load sample
 audit product threat create apps "Compromised applications" camelot "/path/to/project" --compromised-applications
 audit product threat show apps 1
 audit product threat bind-task apps 1 hello-task hello
@@ -458,21 +493,20 @@ Use `unbind-task ID VERSION TASK` to remove a relationship. Component `set`
 accepts trust `trusted`, `untrusted` or `unknown`, and controllability
 `controlled`, `not_controlled` or `unknown`. Each change creates a new revision;
 the supplied version must still be current. Older revisions and duplicates remain
-available after reopening the product journal.
+available after reloading the project.
 
 These commands do not select an active model or bind a model to findings,
 campaigns, reports or LLM sessions. They do not automatically import tasks or
-verify the project against the target. Project-directory management and the
-unified project database are not yet implemented.
+verify the project against the target.
 
 ### Product journal
 
-`audit product` keeps a separate local SQLite journal per release. It does not
-require `--llm-store`, Ghidra, an agent or a connected target. From the
-dashboard prompt:
+Within a named project, `audit product` uses the project's SQLite journal.
+Product operations do not require `--llm-store`, Ghidra, an agent or a
+connected target:
 
 ```text
-audit product create release.sqlite "Example device" 1.0
+project --load sample
 audit product attach manifest camelot /path/to/project
 audit product attach document controller "update policy.pdf"
 audit product requirements
@@ -482,8 +516,6 @@ audit product assess
 audit product coverage
 audit product findings
 audit product report release.json
-audit product close
-audit product open release.sqlite
 ```
 
 Use `audit product help` for all arguments. `attach manifest` reads only the
@@ -503,7 +535,7 @@ candidate record numbers in `assess` for fresh reviews. The most recent record
 for a category and source supersedes earlier ones. `not_satisfied` creates a
 current finding; `not_applicable` also requires a justification and evidence.
 Reviewer names are operator declarations, not authenticated signatures.
-The report records `controls_catalogue_version`: opening an older product
+The report records `controls_catalogue_version`: loading an older project
 replays its evidence and decisions against the installed catalogue, which can
 change the displayed assessment. Preserve earlier exported session reports to
 retain their original catalogue and assessment.
@@ -521,8 +553,8 @@ optional local SVD adds static register matches, mapping confidence and
 unmatched references, along with the SVD digest. It does **not** establish
 that the SVD matches the target, or that the instruction executed. The record
 retains the function, instruction and SVD information for later review and
-can be selected as evidence for a human finding on `analysis`. Reopen the
-product and inspect `audit product evidence` to retrieve record IDs.
+can be selected as evidence for a human finding on `analysis`. Reload the
+project and inspect `audit product evidence` to retrieve record IDs.
 As with all product inputs, changes are not watched: reattach a changed
 analysis or SVD and review stale findings.
 
@@ -598,12 +630,12 @@ context is not revoked. This is documentary review, not certification.
 
 ### Reconstructing a product review
 
-With `--llm PROVIDER --llm-store SESSION_DB`, use separate session and
-product files. Start recording **before** starting the review:
+With `--llm PROVIDER`, load the named project and start recording **before**
+starting the review:
 
 ```text
+project --load sample
 audit start "Release review"
-audit product open release.sqlite
 audit product share tools
 /new
 ```

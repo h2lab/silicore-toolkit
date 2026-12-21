@@ -256,6 +256,7 @@ class AgentController:
         self._session: OpenedSession | None = None
         self._tools: tuple[ToolDefinition, ...] = ()
         self._store: ContextStore | None = None
+        self._store_path = settings.store_path
         self._recollection: str | None = None
         self._used = 0
         self._tokens = TokenUsage()
@@ -283,9 +284,29 @@ class AgentController:
 
     def audit_store(self) -> ContextStore:
         """Return the shared persistent journal for the dashboard's audit dossier."""
-        if self._settings.store_path is None:
+        if self._store_path is None:
             raise StoreError("audit dossiers require --llm-store FILE")
         return self._open_store()
+
+    def check_project_switch(self) -> None:
+        """Reject a switch that would abandon an active or in-memory journal."""
+        if self._session is not None or self.running:
+            raise StoreError("end the agent session before switching projects")
+        if self._store is not None and self._store.active_audit is not None:
+            raise StoreError("stop the audit dossier before switching projects")
+        if self._store is not None and self._store_path is None and self._store.has_data():
+            raise StoreError(
+                "cannot switch projects while an in-memory conversation journal exists"
+            )
+
+    def select_project_store(self, path: Path) -> None:
+        """Switch to an existing project journal after checking the current session."""
+        self.check_project_switch()
+        replacement = ContextStore(path, require_existing=True)
+        if self._store is not None:
+            self._store.close()
+        self._store = replacement
+        self._store_path = path
 
     def conversation_store(self) -> ContextStore:
         """Return the conversation journal, persistent only when configured."""
@@ -769,7 +790,7 @@ class AgentController:
 
     def _open_store(self) -> ContextStore:
         if self._store is None:
-            path = self._settings.store_path
+            path = self._store_path
             if path is None:
                 self._store = ContextStore(":memory:")
             else:

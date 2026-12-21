@@ -38,6 +38,13 @@ def create(path: Path, project: AuditProject) -> None:
     if project.records:
         raise ValueError("expected a new product")
     os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    initialize(path, project)
+
+
+def initialize(path: Path, project: AuditProject) -> None:
+    """Initialize product tables in an existing empty or explicitly managed database."""
+    if project.records:
+        raise ValueError("expected a new product")
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("BEGIN")
         db.execute("CREATE TABLE product_v1 (name TEXT, version TEXT)")

@@ -17,8 +17,10 @@ from .audit import ProjectContext
 from .display import format_structure
 from .llm.store import StoreError
 from .rpc import RpcError
+from .projects import SavedProject
 
 ProductCommand = Callable[[list[str], Path | None], Awaitable[str]]
+ProjectCommand = Callable[[list[str]], Awaitable[str]]
 
 
 class ProjectPanel(Vertical):
@@ -33,7 +35,9 @@ class ProjectPanel(Vertical):
     ProjectPanel #project-status, ProjectPanel #project-context {
         height: auto; min-height: 1;
     }
-    ProjectPanel #project-model-view { height: 12; min-height: 5; }
+    ProjectPanel #project-model-view, ProjectPanel #project-details-view {
+        height: 12; min-height: 5;
+    }
     """
 
     def __init__(
@@ -41,11 +45,15 @@ class ProjectPanel(Vertical):
         command: ProductCommand,
         project: Callable[[], ProjectContext | None],
         product_path: Callable[[], Path | None],
+        manage: ProjectCommand,
+        saved_project: Callable[[], SavedProject | None],
     ) -> None:
         super().__init__()
         self._command = command
         self._project = project
         self._product_path = product_path
+        self._manage = manage
+        self._saved_project = saved_project
         self._models: dict[str, tuple[str, int]] = {}
         self._components: dict[str, tuple[str, str, str, str]] = {}
         self._models_product: Path | None = None
@@ -57,14 +65,19 @@ class ProjectPanel(Vertical):
             "Load an RTOS project with the project command.", id="project-context", markup=False
         )
         yield Static("", id="project-status", markup=False)
-        with Collapsible(title="Product journal", id="project-product-section", collapsed=False):
-            yield Input(placeholder="Product SQLite path", id="project-product-path")
-            yield Input(placeholder="Product name (create)", id="project-product-name")
-            yield Input(placeholder="Product version (create)", id="project-product-version")
+        with Collapsible(title="Named projects", id="project-managed-section", collapsed=False):
+            yield Select[str]([], prompt="Select a saved project", id="project-saved")
             with Horizontal(classes="project-row"):
-                yield Button("Create", id="project-product-create")
-                yield Button("Open", id="project-product-open")
-                yield Button("Close", id="project-product-close")
+                yield Button("Refresh", id="project-saved-refresh")
+                yield Button("Load", id="project-saved-load")
+            yield Input(placeholder="Project name", id="project-managed-name")
+            yield Input(placeholder="Product version", id="project-managed-version")
+            yield Button("Create project", id="project-managed-create")
+            yield Input(placeholder="Existing LLM journal path", id="project-import-path")
+            yield Button("Import LLM", id="project-import-llm")
+        with Collapsible(title="Saved RTOS details", id="project-details-section", collapsed=True):
+            yield Button("Show saved details", id="project-details-show")
+            yield RichLog(id="project-details-view", wrap=True, markup=False)
         with Collapsible(title="Create threat model", id="project-create-section", collapsed=False):
             yield Input(placeholder="Model ID", id="project-new-id")
             yield Input(placeholder="Model name", id="project-new-name")
@@ -112,6 +125,18 @@ class ProjectPanel(Vertical):
     def _status(self, message: str) -> None:
         self.query_one("#project-status", Static).update(message)
 
+    def project_changed(self) -> None:
+        """Invalidate all displayed selections when a different project is selected."""
+        self._models_product = None
+        self._models.clear()
+        self._clear_model()
+        self.query_one("#project-details-view", RichLog).clear()
+        with self.prevent(Select.Changed):
+            self.query_one("#project-model", Select).set_options([])
+        self.query_one("#project-context", Static).update(
+            "Project changed; refresh the Project tab."
+        )
+
     def _input(self, selector: str) -> str:
         value = self.query_one(selector, Input).value.strip()
         if not value:
@@ -133,30 +158,43 @@ class ProjectPanel(Vertical):
     async def refresh_project(self) -> None:
         """Refresh loaded project and saved model revisions when the tab is opened."""
         project = self._project()
+        saved = self._saved_project()
         product = self._product_path()
         self.query_one("#project-context", Static).update(
             (
                 f"RTOS project: {project.rtos} · {project.local_root}"
                 if project
-                else "No RTOS project loaded."
+                else (
+                    f"Historical RTOS project: {saved.snapshot['rtos']} · "
+                    f"{saved.snapshot['local_root']}\n"
+                    "Not verified against the current target; source access is not authorized."
+                    if saved is not None
+                    else "No RTOS project loaded."
+                )
             )
+            + (f"\nProject: {saved.name}" if saved else "")
             + (f"\nProduct journal: {product}" if product else "\nNo product journal open.")
         )
         if project is not None:
             for selector, value in (
-                ("#project-product-name", project.description.name),
-                ("#project-product-version", project.description.version),
+                ("#project-managed-name", project.description.name),
+                ("#project-managed-version", project.description.version),
             ):
                 field = self.query_one(selector, Input)
                 if not field.value and value:
                     field.value = value
+        try:
+            await self._refresh_saved()
+        except (OSError, ValueError, StoreError, sqlite3.Error) as error:
+            self._status(f"Error listing projects: {error}")
+            return
         if product is None:
             self._models_product = None
             self._models.clear()
             self._clear_model()
             with self.prevent(Select.Changed):
                 self.query_one("#project-model", Select).set_options([])
-            self._status("Create or open a product journal.")
+            self._status("Create or load a named project.")
             return
         try:
             await self._refresh_models()
@@ -168,6 +206,16 @@ class ProjectPanel(Vertical):
             with self.prevent(Select.Changed):
                 self.query_one("#project-model", Select).set_options([])
             self._status(f"Error: {error}")
+
+    async def _refresh_saved(self) -> None:
+        data: object = json.loads(await self._manage(["--list"]))
+        if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+            raise ValueError("invalid project list")
+        selector = self.query_one("#project-saved", Select)
+        saved = self._saved_project()
+        with self.prevent(Select.Changed):
+            selector.set_options([(name, name) for name in data])
+            selector.value = saved.name if saved is not None and saved.name in data else Select.NULL
 
     def _clear_model(self) -> None:
         self._components.clear()
@@ -293,31 +341,61 @@ class ProjectPanel(Vertical):
             self._busy = False
 
     async def _act(self, action: str) -> None:
+        if action == "project-saved-refresh":
+            await self._refresh_saved()
+            self._status("Select a saved project.")
+            return
+        if action == "project-details-show":
+            details: object = json.loads(await self._manage(["--show"]))
+            view = self.query_one("#project-details-view", RichLog)
+            view.clear()
+            view.write(format_structure(details))
+            self._status("Saved RTOS details are historical, not target verification.")
+            return
+        if action == "project-saved-load":
+            selected = self.query_one("#project-saved", Select).value
+            if not isinstance(selected, str):
+                raise ValueError("select a saved project")
+            await self._manage(["--load", selected])
+            await self.refresh_project()
+            return
+        if action == "project-managed-create":
+            await self._manage(
+                [
+                    "--create",
+                    self._input("#project-managed-name"),
+                    self._input("#project-managed-version"),
+                ]
+            )
+            await self.refresh_project()
+            return
+        if action == "project-import-llm":
+            await self._manage(["--import-llm", self._input("#project-import-path")])
+            await self.refresh_project()
+            return
         if action == "project-model-refresh":
             await self.refresh_project()
             return
-        if action == "project-product-create":
-            args = [
-                "create",
-                self._input("#project-product-path"),
-                self._input("#project-product-name"),
-                self._input("#project-product-version"),
-            ]
-        elif action == "project-product-open":
-            args = ["open", self._input("#project-product-path")]
-        elif action == "project-product-close":
-            args = ["close"]
-        elif action == "project-model-create":
+        if action == "project-model-create":
             project = self._project()
-            if project is None:
+            saved = self._saved_project()
+            if project is None and saved is None:
                 raise ValueError("load an RTOS project first")
+            if project is not None:
+                rtos, root = project.rtos, project.local_root
+            else:
+                assert saved is not None
+                saved_rtos, saved_root = saved.snapshot["rtos"], saved.snapshot["local_root"]
+                if not isinstance(saved_rtos, str) or not isinstance(saved_root, str):
+                    raise ValueError("invalid saved RTOS project")
+                rtos, root = saved_rtos, saved_root
             args = [
                 "threat",
                 "create",
                 self._input("#project-new-id"),
                 self._input("#project-new-name"),
-                project.rtos,
-                project.local_root,
+                rtos,
+                root,
             ]
             if self.query_one("#project-compromised", Checkbox).value:
                 args.append("--compromised-applications")
@@ -354,15 +432,7 @@ class ProjectPanel(Vertical):
                 ]
             else:
                 raise ValueError("unknown project action")
-        expected_path = self._current_product() if args[0] == "threat" else None
-        if args == ["close"]:
-            expected_path = self._product_path()
-        result = await self._command(args, expected_path)
-        if args[0] != "threat":
-            if args[0] in {"open", "create"}:
-                self.query_one("#project-product-section", Collapsible).collapsed = True
-            await self.refresh_project()
-            return
+        result = await self._command(args, self._current_product())
         data: object = json.loads(result)
         if not isinstance(data, dict) or not isinstance(data.get("model"), dict):
             raise ValueError("invalid saved threat model")

@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from textual.widgets import Input, Select, Static
 
-from silicore_dashboard.audit import AuditContextManager
+from silicore_dashboard.audit import AuditContextManager, ProjectContext
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.approval_panel import ApprovalPanel
@@ -68,11 +68,12 @@ from silicore_dashboard.llm.provider import (
 from silicore_dashboard.llm.project.details import MAX_PROJECT_DETAILS_BYTES
 from silicore_dashboard.llm.recollection import RECOLLECTION_HEADER
 from silicore_dashboard.llm.scripted import ScriptedSession, ScriptedTurn
-from silicore_dashboard.llm.store import ContextStore, EntryKind
+from silicore_dashboard.llm.store import ContextStore, EntryKind, StoreError
 from silicore_dashboard.llm.tools import ToolCatalogue
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.metrics import JsonlMetricsRecorder
 from silicore_dashboard.project import LoadedProject, ProjectArtifact
+from silicore_dashboard.projects import Projects
 from silicore_dashboard.rpc import JsonRpcClient
 from pyGdbToolkit.shared.rtos import ProjectDescription
 from agent_harness import AgentApp, type_agent, until
@@ -200,6 +201,68 @@ async def _controller(
         sink=recorder.events.append,
         session_ids=session_ids,
     )
+
+
+def test_switch_project_journals_preserves_sessions_and_guards_active_audits(
+    tmp_path: Path,
+) -> None:
+    paths = (tmp_path / "a.sqlite", tmp_path / "b.sqlite")
+    for path in paths:
+        with ContextStore(path):
+            pass
+    recorder = Recorder()
+    controller = AgentController(
+        AgentSettings(TrackedProvider()),
+        JsonRpcClient("ws://127.0.0.1:1"),
+        approver=recorder.approver,
+        sink=recorder.events.append,
+    )
+    controller.select_project_store(paths[0])
+    controller.conversation_store().create_session("a", "scripted", _context())
+    controller._session = OpenedSession("active", _context())
+    with pytest.raises(StoreError, match="end the agent session"):
+        controller.select_project_store(paths[1])
+    controller._session = None
+    controller.audit_store().start_audit("active", {})
+    with pytest.raises(StoreError, match="stop the audit"):
+        controller.select_project_store(paths[1])
+    controller.audit_store().stop_audit({})
+    controller.select_project_store(paths[1])
+    assert controller.sessions() == ()
+    controller.select_project_store(paths[0])
+    assert controller.sessions()[0].session_id == "a"
+    asyncio.run(controller.close())
+
+
+def test_offline_project_loading_switches_agent_history(tmp_path: Path) -> None:
+    projects = Projects(tmp_path / "projects")
+    context = ProjectContext(
+        "camelot", "/local/source", "/old/server", ProjectDescription("demo", "1", ()), (), "then"
+    )
+    first = projects.create("first", "1", context)
+    projects.create("second", "1", context)
+    with ContextStore(first.database) as journal:
+        journal.create_session("saved", "scripted", _context())
+        journal.append("saved", EntryKind.USER, {"text": "old observation"})
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1", AgentSettings(TrackedProvider()))
+        app._projects = projects
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._connected = False
+            await app.execute_command("project --load first")
+            assert app._agent is not None
+            assert app._agent.sessions()[0].session_id == "saved"
+            assert app._audit.project is None
+            await app.execute_command("project --load second")
+            assert app._agent.sessions() == ()
+            await app.execute_command("project --load first")
+            assert app._agent.conversation_store().history("saved")[0].payload == {
+                "text": "old observation"
+            }
+
+    asyncio.run(exercise())
 
 
 def test_settings_reject_unbounded_approval_deadlines() -> None:
@@ -1097,8 +1160,11 @@ def test_provider_receives_a_masked_audit_context() -> None:
             client = JsonRpcClient(server.url)
             await client.connect()
             controller = AgentController(
-                AgentSettings(provider), client, approver=Recorder().approver,
-                sink=lambda event: None, audit=audit
+                AgentSettings(provider),
+                client,
+                approver=Recorder().approver,
+                sink=lambda event: None,
+                audit=audit,
             )
             opened = await controller.new_session()
             (session,) = provider.sessions

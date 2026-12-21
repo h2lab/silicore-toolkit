@@ -54,7 +54,8 @@ from .reverse import (
     verify_reverse_snapshot,
 )
 from .rpc import RpcError
-from .project_screen import ProductCommand, ProjectPanel
+from .project_screen import ProductCommand, ProjectCommand, ProjectPanel
+from .projects import SavedProject
 
 _EVIDENCE_PAGE_SIZE = 100
 _JOURNAL_PAGE_SIZE = 20
@@ -87,6 +88,9 @@ class ReversePanel(Vertical):
         project_command: ProductCommand,
         project_context: Callable[[], ProjectContext | None],
         product_path: Callable[[], Path | None],
+        project_manage: ProjectCommand,
+        saved_project: Callable[[], SavedProject | None],
+        project_changing: Callable[[], bool],
     ) -> None:
         super().__init__()
         self._workspace = workspace
@@ -97,6 +101,10 @@ class ReversePanel(Vertical):
         self._project_command = project_command
         self._project_context = project_context
         self._product_path = product_path
+        self._project_manage = project_manage
+        self._saved_project = saved_project
+        self._project_changing = project_changing
+        self._busy = False
         self._journal_cursors = [0]
         self._journal_entries: tuple[HistoryEntry, ...] = ()
         self._symbols: dict[str, ReverseSymbol] = {}
@@ -228,11 +236,29 @@ class ReversePanel(Vertical):
                     id="reverse-agent-view", wrap=True, markup=False, min_width=1, auto_scroll=False
                 )
             with TabPane("Project", id="project-tab"):
-                yield ProjectPanel(self._project_command, self._project_context, self._product_path)
+                yield ProjectPanel(
+                    self._project_command,
+                    self._project_context,
+                    self._product_path,
+                    self._project_manage,
+                    self._saved_project,
+                )
         yield Static("Select an image in Firmware.", id="reverse-status", markup=False)
 
     async def on_mount(self) -> None:
         """List local images without requiring a target."""
+        await self._refresh_images()
+
+    @property
+    def busy(self) -> bool:
+        """Return whether a local review operation is running."""
+        return self._busy
+
+    async def project_changed(self) -> None:
+        """Discard UI selections from the previous project and reload its workspace."""
+        self._clear_review()
+        self.query_one(ProjectPanel).project_changed()
+        self._journal_persistent = True
         await self._refresh_images()
 
     def _status(self, message: str) -> None:
@@ -304,6 +330,10 @@ class ReversePanel(Vertical):
         }:
             return
         event.stop()
+        if self._project_changing() or self._busy:
+            self._status("Wait for the current project or review operation.")
+            return
+        self._busy = True
         try:
             if event.button.id == "reverse-refresh":
                 await self._refresh_images()
@@ -344,6 +374,8 @@ class ReversePanel(Vertical):
             sqlite3.Error,
         ) as error:
             self._status(f"Error: {error}")
+        finally:
+            self._busy = False
 
     async def _target_svd(self) -> TargetSvd:
         if self._client is None:

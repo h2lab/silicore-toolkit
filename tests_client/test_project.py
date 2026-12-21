@@ -27,6 +27,8 @@ from textual.widgets import (
 from silicore_audit import store
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.project import ProjectLoadError, load_project, supported_project_types
+from silicore_dashboard.projects import Projects
+from silicore_dashboard.llm.store import ContextStore, StoreError
 from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, project_manifest
 from pyGdbToolkit.shared.rtos import zephyr
@@ -168,14 +170,179 @@ def _make_project(
         (root / kconfig).write_bytes(b"{}")
 
 
+def test_named_project_reopens_offline_and_isolates_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Named project creation, prompt commands and the selector share persistent state."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "source"
+    _make_project(root)
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            app._connected = True
+            rpc = FakeProjectRpc()
+            app.client.request = rpc.request  # type: ignore[method-assign]
+            await app.execute_command(shlex.join(["project", str(root), "camelot"]))
+            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
+            await pilot.pause()
+            app.query_one("#project-managed-name", Input).value = "alpha"
+            app.query_one("#project-managed-version", Input).value = "1"
+            button = app.query_one("#project-managed-create", Button)
+            button.scroll_visible(animate=False, force=True, immediate=True)
+            await pilot.pause()
+            assert await pilot.click("#project-managed-create")
+            await pilot.pause()
+            database = tmp_path / ".silicore-toolkit/projects/alpha/project.sqlite"
+            assert database.is_file()
+            assert app._product.path == database
+            assert app._firmware_workspace.root == database.parent / "firmware"
+            with ContextStore(database) as journal:
+                assert journal.list_sessions() == ()
+            await app.execute_command(
+                shlex.join(
+                    ["audit", "product", "threat", "create", "apps", "Apps", "camelot", str(root)]
+                )
+            )
+            assert store.load_threat_models(database)[0].model_id == "apps"
+            started, release = asyncio.Event(), asyncio.Event()
+            rpc = FakeProjectRpc()
+
+            async def delayed_request(
+                method: str, params: dict[str, Any] | None = None, timeout: float = 60.0
+            ) -> Any:
+                if method == "rtos.project.begin":
+                    started.set()
+                    await release.wait()
+                return await rpc.request(method, params, timeout)
+
+            app.client.request = delayed_request  # type: ignore[method-assign]
+            transfer = asyncio.create_task(
+                app.execute_command(shlex.join(["project", str(root), "camelot"]))
+            )
+            await started.wait()
+            with pytest.raises(StoreError, match="wait for the current operation"):
+                await app._project_management_form(["--load", "alpha"])
+            release.set()
+            await transfer
+            assert app._saved_project is not None
+            assert app._saved_project.name == "alpha"
+            await app.execute_command("project --create beta 2")
+            beta = tmp_path / ".silicore-toolkit/projects/beta/project.sqlite"
+            assert app._product.path == beta
+            assert store.load_threat_models(beta) == ()
+            old_llm = tmp_path / "legacy llm.sqlite"
+            with ContextStore(old_llm) as journal:
+                audit_id = journal.start_audit("legacy dossier", {})
+                journal.stop_audit({})
+            llm_bytes = old_llm.read_bytes()
+            await app.execute_command(shlex.join(["project", "--import-llm", str(old_llm)]))
+            assert store.load(beta).name == "beta"
+            with ContextStore(beta) as journal:
+                assert journal.read_audit(audit_id)[0]["title"] == "legacy dossier"
+            assert old_llm.read_bytes() == llm_bytes
+
+        reopened = SilicoreDashboardApp("ws://127.0.0.1:1")
+        async with reopened.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            reopened._connected = False
+            reopened.client.request = Mock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+            await reopened.execute_command("project --list")
+            await reopened.execute_command("project --load alpha")
+            details = json.loads(await reopened._manage_project(["--show"]))
+            assert details["saved_rtos_context"]["rtos"] == "camelot"
+            assert details["source_access"] == "saved authorization is not restored"
+            assert reopened._audit.project is None
+            assert reopened._product.path == database
+            assert reopened._firmware_workspace.root == database.parent / "firmware"
+            assert store.load_threat_models(database)[0].model_id == "apps"
+            reopened.query_one("#central-tabs", TabbedContent).active = "project-tab"
+            await pilot.pause()
+            assert "Historical" in str(reopened.query_one("#project-context", Static).render())
+            reopened.query_one("#project-details-section", Collapsible).collapsed = False
+            await pilot.pause(0.1)
+            button = reopened.query_one("#project-details-show", Button)
+            button.scroll_visible(animate=False, force=True, immediate=True)
+            await pilot.pause(0.1)
+            assert await pilot.click("#project-details-show")
+            await pilot.pause()
+            assert reopened.query_one("#project-details-view", RichLog).lines
+            reopened.query_one("#project-new-id", Input).value = "offline"
+            reopened.query_one("#project-new-name", Input).value = "Offline model"
+            button = reopened.query_one("#project-model-create", Button)
+            button.scroll_visible(animate=False, force=True, immediate=True)
+            await pilot.pause()
+            assert await pilot.click("#project-model-create")
+            await pilot.pause()
+            assert {item.model_id for item in store.load_threat_models(database)} == {
+                "apps",
+                "offline",
+            }
+            selector = reopened.query_one("#project-saved", Select)
+            selector.value = "beta"
+            button = reopened.query_one("#project-saved-load", Button)
+            button.scroll_visible(animate=False, force=True, immediate=True)
+            await pilot.pause()
+            assert await pilot.click("#project-saved-load")
+            await pilot.pause()
+            assert reopened._saved_project is not None
+            assert reopened._saved_project.name == "beta"
+            assert not reopened.query_one("#project-details-view", RichLog).lines
+            assert store.load_threat_models(reopened._product.path) == ()
+            reopened.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("name", ["../outside", "/absolute", ".", "a/b", "a b", ""])
+def test_named_project_rejects_unsafe_names(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ValueError, match="project name"):
+        Projects(tmp_path / "projects").load(name)
+
+
+def test_removed_product_import_reports_usage_offline(tmp_path: Path) -> None:
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+    app.client.request = Mock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+    source = tmp_path / "old.sqlite"
+
+    asyncio.run(app.execute_command(shlex.join(["project", "--import-product", str(source)])))
+
+    message = app._append_output.call_args
+    assert message.kwargs == {"error": True}
+    assert message.args[0].startswith("Usage: project")
+    assert not source.exists()
+    app.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+
+def test_named_project_rejects_symlinked_directory_and_firmware(tmp_path: Path) -> None:
+    root = tmp_path / "sources"
+    _make_project(root)
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    from silicore_dashboard.audit import ProjectContext
+
+    projects = Projects(tmp_path / "projects")
+    saved = projects.create("safe", "1", ProjectContext.from_loaded(loaded, "2026-01-01"))
+    (projects.root / "linked").symlink_to(saved.directory, target_is_directory=True)
+    with pytest.raises(ValueError, match="symbolic link"):
+        projects.load("linked")
+    saved.firmware.rmdir()
+    saved.firmware.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(ValueError, match="not a link"):
+        projects.load("safe")
+
+
 @pytest.mark.parametrize("size", [(160, 55), (80, 35)])
 def test_project_tab_manages_models_using_product_commands(
-    tmp_path: Path, size: tuple[int, int]
+    tmp_path: Path, size: tuple[int, int], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The form and prompt share versioned product commands and explicit task assumptions."""
     root = tmp_path / "sample project"
     _make_project(root)
-    database = tmp_path / "product audit.sqlite"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    database = tmp_path / ".silicore-toolkit/projects/device-a/project.sqlite"
 
     async def exercise() -> None:
         app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=tmp_path / "firmware")
@@ -206,10 +373,10 @@ def test_project_tab_manages_models_using_product_commands(
             await pilot.pause()
             tabs.active = "project-tab"
             await pilot.pause()
-            app.query_one("#project-product-path", Input).value = str(database)
-            app.query_one("#project-product-name", Input).value = "Device A"
-            app.query_one("#project-product-version", Input).value = "v1"
-            await click("#project-product-create")
+            assert not app.query("#project-product-section")
+            app.query_one("#project-managed-name", Input).value = "device-a"
+            app.query_one("#project-managed-version", Input).value = "v1"
+            await click("#project-managed-create")
             assert database.exists()
             app.query_one("#project-new-id", Input).value = "apps"
             app.query_one("#project-new-name", Input).value = "Malicious applications"
@@ -272,13 +439,10 @@ def test_project_tab_manages_models_using_product_commands(
             assert "unknown task" in str(app.query_one("#project-status", Static).render()).lower()
             assert store.load_threat_models(database)[-1].version == 2
 
-            other = tmp_path / "other.sqlite"
-            await app._execute_audit_command(f'audit product create "{other}" other v1')
-            app.query_one("#project-task-app", Select).value = "hello"
-            await click("#project-task-bind")
-            assert (
-                "product changed" in str(app.query_one("#project-status", Static).render()).lower()
-            )
+            other = tmp_path / ".silicore-toolkit/projects/other/project.sqlite"
+            await app.execute_command("project --create other v1")
+            assert app.query_one("#project-task-app", Select).value is Select.NULL
+            assert app.query_one("#project-model", Select).value is Select.NULL
             with pytest.raises(ValueError, match="product changed"):
                 await app._project_form_command(
                     ["threat", "bind-task", "copy", "2", "task", "hello"],
