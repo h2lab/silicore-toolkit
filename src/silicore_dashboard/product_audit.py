@@ -286,7 +286,7 @@ def _instruction(
     instruction_address: str,
     svd: str | None,
 ) -> AnalysisEvidence:
-    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    image = workspace.get_image(image_id)
     if image is None:
         raise ValueError("unknown firmware image")
     function_start = int(function_address, 0)
@@ -363,7 +363,7 @@ def _correlate(
     original = _instruction(
         workspace, image_id, component, provider, function, instruction, flags.get("--svd")
     )
-    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    image = workspace.get_image(image_id)
     if image is None:
         raise ValueError("unknown firmware image")
     artifacts = image.manifest["artifacts"]

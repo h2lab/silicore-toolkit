@@ -304,6 +304,8 @@ class ProjectPanel(Vertical):
         for image in images:
             if not isinstance(image, dict) or not isinstance(image.get("image_id"), str):
                 raise ValueError("invalid firmware image identity")
+            if image.get("status") == "unavailable":
+                continue
             image_id = image["image_id"]
             image_options.append((image_id, image_id))
         link_options: list[tuple[str, str]] = []

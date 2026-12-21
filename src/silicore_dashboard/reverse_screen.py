@@ -280,7 +280,11 @@ class ReversePanel(Vertical):
         selected = selector.value
         generation = self._image_generation
         try:
-            images = tuple(await asyncio.to_thread(self._workspace.list_images))
+            if self._project_link is not None:
+                images, failures = await asyncio.to_thread(self._workspace.inspect_images)
+            else:
+                images = await asyncio.to_thread(self._workspace.list_images)
+                failures = {}
         except (OSError, ValueError) as error:
             if generation == self._image_generation:
                 self._status(f"Cannot list images: {error}")
@@ -293,11 +297,14 @@ class ReversePanel(Vertical):
             selector.value = selected
         elif self._snapshot is not None:
             self._clear_review()
-        self._status(
-            f"{len(images)} image(s)"
-            if self._project_link is not None
-            else f"{len(images)} image(s) in {self._workspace.root}"
-        )
+        if failures:
+            self._status(
+                f"{len(images)} image(s); {len(failures)} unavailable (see Project inventory)"
+            )
+        elif self._project_link is not None:
+            self._status(f"{len(images)} image(s)")
+        else:
+            self._status(f"{len(images)} image(s) in {self._workspace.root}")
         return True
 
     async def refresh_images(
@@ -491,10 +498,12 @@ class ReversePanel(Vertical):
             image_id, provider = link.get("image_id"), link.get("provider")
             if not isinstance(image_id, str) or not isinstance(provider, str):
                 raise ValueError("invalid project firmware link identity")
-            images = tuple(await asyncio.to_thread(self._workspace.list_images))
+            images, failures = await asyncio.to_thread(self._workspace.inspect_images)
             image = next((item for item in images if item.image_id == image_id), None)
             if image is None:
-                raise ValueError("project firmware image is unavailable")
+                raise ValueError(
+                    f"project firmware image is unavailable: {failures.get(image_id, 'missing')}"
+                )
             snapshot = await asyncio.to_thread(load_reverse_snapshot, image, provider, None, None)
             if (
                 snapshot.analysis.image_id != image_id

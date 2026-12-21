@@ -390,6 +390,8 @@ requested. The local project ELF may be current, changed, missing or unavailable
 the image or saved provider result may also be missing or changed. A replaced
 analysis is not silently substituted for the recorded snapshot. Checking the local
 ELF reads it under the saved project root but does not restore source access.
+An invalid image is listed as unavailable with its reason; its links are refused,
+while other valid project images remain available for linked review and evidence.
 These links establish neither target identity nor that the sources built the ELF.
 During an active dossier, creating a link also records its provenance in the
 session journal. Existing links remain available offline. The agent can request

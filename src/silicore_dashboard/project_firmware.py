@@ -118,10 +118,10 @@ def _local_status(project: SavedProject, executable: _Executable) -> tuple[str, 
     return "current", None
 
 
-def _images(project: SavedProject) -> tuple[FirmwareImage, ...]:
+def _workspace(project: SavedProject) -> FirmwareWorkspace:
     if project.firmware.is_symlink() or not project.firmware.is_dir():
         raise ValueError("project firmware workspace must be an existing directory, not a link")
-    return FirmwareWorkspace(project.firmware).list_images()
+    return FirmwareWorkspace(project.firmware)
 
 
 def _elf_digest(image: FirmwareImage) -> str | None:
@@ -192,9 +192,16 @@ def project_firmware_inventory(project: SavedProject) -> JsonObject:
         If the project database cannot be read.
     """
     executables = _executables(project)
-    images = _images(project)
-    digests = {image.image_id: _elf_digest(image) for image in images}
-    by_id = {image.image_id: image for image in images}
+    images, failures = _workspace(project).inspect_images()
+    digests: dict[str, str | None] = {}
+    by_id: dict[str, FirmwareImage] = {}
+    for candidate in images:
+        try:
+            digests[candidate.image_id] = _elf_digest(candidate)
+        except (OSError, ValueError) as error:
+            failures[candidate.image_id] = str(error) or type(error).__name__
+        else:
+            by_id[candidate.image_id] = candidate
     statuses = {item: _local_status(project, item) for item in executables}
     entries: list[JsonValue] = [
         {
@@ -228,15 +235,15 @@ def project_firmware_inventory(project: SavedProject) -> JsonObject:
         image_id = record["image_id"]
         image = by_id.get(image_id) if isinstance(image_id, str) else None
         local_status, reason = statuses[matched] if matched is not None else ("changed", None)
-        status = (
-            "missing_image"
-            if image is None
-            else (
-                "changed"
-                if matched is None or digests[image.image_id] != record["artifact_sha256"]
-                else "current"
-            )
-        )
+        image_reason = failures.get(image_id) if isinstance(image_id, str) else None
+        if image_reason is not None:
+            status = "unavailable_image"
+        elif image is None:
+            status = "missing_image"
+        elif matched is None or digests[image.image_id] != record["artifact_sha256"]:
+            status = "changed"
+        else:
+            status = "current"
         if status == "current" and local_status != "current":
             status = "stale_artifact" if local_status == "changed" else "unavailable_artifact"
         provider, expected = record["provider"], record["analysis_sha256"]
@@ -251,23 +258,29 @@ def project_firmware_inventory(project: SavedProject) -> JsonObject:
                 analysis_reason = str(error)
         elif isinstance(provider, str):
             analysis_status = "unavailable"
-            analysis_reason = "firmware image is missing"
+            analysis_reason = image_reason or "firmware image is missing"
         links.append(
             {
                 **record,
                 "status": status,
+                "image_reason": image_reason,
                 "local_status": local_status,
                 "local_reason": reason,
                 "analysis_status": analysis_status,
                 "analysis_reason": analysis_reason,
             }
         )
+    image_entries: list[JsonValue] = [
+        {"image_id": image_id, "elf_sha256": digest} for image_id, digest in digests.items()
+    ]
+    image_entries.extend(
+        {"image_id": image_id, "elf_sha256": None, "status": "unavailable", "reason": reason}
+        for image_id, reason in failures.items()
+    )
     return {
         "project": project.name,
         "executables": entries,
-        "images": [
-            {"image_id": image.image_id, "elf_sha256": digests[image.image_id]} for image in images
-        ],
+        "images": image_entries,
         "links": links,
         "limitation": "Artifact matches do not establish target identity or source build provenance.",
     }
@@ -353,7 +366,7 @@ def project_firmware_functions(
     image_id, provider = link.get("image_id"), link.get("provider")
     if not isinstance(image_id, str) or not isinstance(provider, str):
         raise ValueError("invalid project firmware link identity")
-    image = next((item for item in _images(project) if item.image_id == image_id), None)
+    image = _workspace(project).get_image(image_id)
     if image is None:
         raise ValueError("project firmware image is unavailable")
     analysis, digest = load_firmware_analysis(image, provider)
@@ -446,7 +459,7 @@ def link_project_firmware(
     )
     if executable is None or executable.sha256 is None:
         raise ValueError("select a declared executable with a transferred artifact digest")
-    image = next((item for item in _images(project) if item.image_id == image_id), None)
+    image = _workspace(project).get_image(image_id)
     if image is None:
         raise ValueError("unknown firmware image")
     if _elf_digest(image) != executable.sha256:

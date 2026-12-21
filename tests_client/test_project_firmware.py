@@ -147,6 +147,253 @@ def test_project_firmware_associations_survive_reload_and_detect_stale_inputs(
     asyncio.run(workflow())
 
 
+@pytest.mark.parametrize("damage", ["artifact_changed", "artifact_missing", "manifest_invalid"])
+def test_independent_project_images_remain_accessible_when_another_is_corrupt(
+    tmp_path: Path, damage: str
+) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    hello = "output/build/camelot_private/hello.elf"
+    other = "output/build/camelot_private/sample-c-app.elf"
+    (root / hello).write_bytes(_minimal_elf())
+    (root / other).write_bytes(_minimal_elf() + b"other")
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    projects = Projects(tmp_path / "projects")
+
+    async def workflow() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._projects = projects
+        app._audit.set_project(loaded)
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app._manage_project(["--create", "device", "1"])
+            workspace = FirmwareWorkspace(projects.root / "device" / "firmware")
+            broken = workspace.import_image(root / hello)
+            valid = workspace.import_image(root / other)
+            save_analysis_result(
+                broken, "ghidra", _analysis_result(broken, firmware_input_digest(broken))
+            )
+            analysis = _analysis_result(valid, firmware_input_digest(valid))
+            save_analysis_result(valid, "ghidra", analysis)
+            first = json.loads(
+                await app._manage_project(
+                    ["--firmware-link", "application", "hello", hello, broken.image_id, "ghidra"]
+                )
+            )
+            second = json.loads(
+                await app._manage_project(
+                    [
+                        "--firmware-link",
+                        "application",
+                        "sample_c_app",
+                        other,
+                        valid.image_id,
+                        "ghidra",
+                    ]
+                )
+            )
+            await app._manage_project(["--load", "device"])
+            app.client.request = Mock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+            artifact = broken.directory / "artifacts" / "firmware.elf"
+            if damage == "artifact_changed":
+                artifact.write_bytes(b"corrupt")
+            elif damage == "artifact_missing":
+                artifact.unlink()
+            else:
+                broken.manifest_path.write_text("{invalid")
+            inventory = json.loads(await app._manage_project(["--firmware"]))
+            by_id = {item["id"]: item for item in inventory["links"]}
+            assert by_id[first["id"]]["status"] == "unavailable_image"
+            assert by_id[first["id"]]["image_reason"]
+            assert by_id[first["id"]]["analysis_status"] == "unavailable"
+            assert by_id[first["id"]]["analysis_reason"] == by_id[first["id"]]["image_reason"]
+            assert by_id[second["id"]]["status"] == "current"
+            invalid = next(
+                item for item in inventory["images"] if item["image_id"] == broken.image_id
+            )
+            assert invalid["status"] == "unavailable" and invalid["reason"]
+            saved = app._saved_project
+            assert saved is not None
+            assert project_firmware_functions(saved, second["id"])["image_id"] == valid.image_id
+            await app._execute_product_command(
+                "attach", ["attach", "project-firmware", str(second["id"])]
+            )
+            await app._manage_project(["--firmware-review", str(second["id"])])
+            snapshot = app.query_one(ReversePanel)._snapshot
+            assert snapshot is not None and snapshot.image.image_id == valid.image_id
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            await pilot.pause()
+            assert "1 unavailable" in str(app.query_one("#reverse-status", Static).render())
+            page = project_details(None, "firmware_links", 0, 10, saved_project=saved)
+            assert {item["status"] for item in page["items"]} == {"unavailable_image", "current"}
+            with pytest.raises(ValueError, match="unavailable_image"):
+                await app._manage_project(["--firmware-review", str(first["id"])])
+            app.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+    asyncio.run(workflow())
+
+
+def test_multi_elf_project_correlation_survives_offline_reload(tmp_path: Path) -> None:
+    """Keep distinct ELF/DWARF provenance through an offline multi-component workflow."""
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc is required")
+    root = tmp_path / "source"
+    _make_project(root)
+    paths = (
+        ("hello", "output/build/camelot_private/hello.elf", "hello_entry", "hello.c"),
+        (
+            "sample_c_app",
+            "output/build/camelot_private/sample-c-app.elf",
+            "sample_entry",
+            "sample.c",
+        ),
+    )
+    functions: dict[str, tuple[int, int, str]] = {}
+    for index, (_, path, function, filename) in enumerate(paths):
+        source = root / filename
+        source.write_text(
+            f"int {function}(int n) {{ return n + {index + 1}; }}\n"
+            f"int main(void) {{ return {function}(1); }}\n"
+        )
+        subprocess.run(
+            ["gcc", "-g", "-O0", "-no-pie", str(source), "-o", str(root / path)], check=True
+        )
+        with (root / path).open("rb") as stream:
+            elf = ELFFile(stream)
+            symbol = elf.get_section_by_name(".symtab").get_symbol_by_name(function)[0]
+            start, size = symbol["st_value"], symbol["st_size"]
+            section = elf.get_section(symbol["st_shndx"])
+            stream.seek(section["sh_offset"] + start - section["sh_addr"])
+            functions[function] = (start, size, stream.read(1).hex())
+    loaded = asyncio.run(load_project(FakeProjectRpc(chunk_size=65536), root, "camelot"))
+    projects = Projects(tmp_path / "projects")
+
+    async def workflow() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._append_output = Mock()
+        app._projects = projects
+        app._audit.set_project(loaded)
+        await app._manage_project(["--create", "device", "1"])
+        workspace = FirmwareWorkspace(projects.root / "device" / "firmware")
+        images = [workspace.import_image(root / path) for _, path, _, _ in paths]
+        duplicate = workspace.import_image(root / paths[0][1])
+        for image, (_, _, name, _) in zip(images, paths, strict=True):
+            start, size, encoded = functions[name]
+            analysis = _analysis_result(image, firmware_input_digest(image))
+            analysis["functions"] = [
+                {
+                    "start": start,
+                    "end": start + size,
+                    "name": name,
+                    "instructions": [
+                        {"address": start, "bytes": encoded, "mnemonic": "fixture", "operands": []}
+                    ],
+                    "memory_references": [],
+                    "calls": [],
+                    "basic_blocks": [],
+                }
+            ]
+            save_analysis_result(image, "ghidra", analysis)
+        inventory = json.loads(await app._manage_project(["--firmware"]))
+        hello = next(item for item in inventory["executables"] if item["path"] == paths[0][1])
+        assert set(hello["matching_images"]) == {images[0].image_id, duplicate.image_id}
+        assert images[1].image_id not in hello["matching_images"]
+        links = [
+            json.loads(
+                await app._manage_project(
+                    ["--firmware-link", "application", name, path, image.image_id, "ghidra"]
+                )
+            )
+            for image, (name, path, _, _) in zip(images, paths, strict=True)
+        ]
+        assert links[0]["artifact_sha256"] != links[1]["artifact_sha256"]
+        for link, (_, _, name, source) in zip(links, paths, strict=True):
+            start = functions[name][0]
+            await app._execute_product_command(
+                "attach",
+                [
+                    "attach",
+                    "project-correlate",
+                    str(link["id"]),
+                    hex(start),
+                    hex(start),
+                    "--source",
+                    source,
+                ],
+            )
+        saved = app._saved_project
+        assert saved is not None
+        before = json.loads(json.dumps(store.load(saved.database).report()["history"]))
+        for record, link, (_, path, name, source) in zip(before, links, paths, strict=True):
+            action = record["action"]
+            assert action["project_link_id"] == link["id"]
+            assert action["location"]["function_name"] == name
+            assert any(item["reference"] == f"project ELF: {path}" for item in action["artifacts"])
+            assert any(item["reference"] == source for item in action["artifacts"])
+
+        reopened = SilicoreDashboardApp("ws://127.0.0.1:1")
+        reopened._projects = projects
+        async with reopened.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await reopened._manage_project(["--load", "device"])
+            reopened.client.request = Mock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+            assert reopened._audit.project is None
+            for link, (_, _, name, source) in zip(links, paths, strict=True):
+                start = functions[name][0]
+                page = json.loads(
+                    await reopened._manage_project(["--firmware-functions", str(link["id"])])
+                )
+                assert page["image_id"] == link["image_id"]
+                assert page["items"][0]["name"] == name
+                await reopened._manage_project(["--firmware-review", str(link["id"]), hex(start)])
+                panel = reopened.query_one(ReversePanel)
+                assert panel._snapshot is not None
+                assert panel._snapshot.image.image_id == link["image_id"]
+                with pytest.raises(ValueError, match="matching active transferred project"):
+                    await reopened._execute_product_command(
+                        "attach",
+                        [
+                            "attach",
+                            "project-correlate",
+                            str(link["id"]),
+                            hex(start),
+                            hex(start),
+                            "--source",
+                            source,
+                        ],
+                    )
+            damaged = images[0].directory / "artifacts" / "firmware.elf"
+            original = damaged.read_bytes()
+            damaged.write_bytes(b"damaged")
+            start = functions[paths[1][2]][0]
+            await reopened._execute_product_command(
+                "attach",
+                ["attach", "project-correlate", str(links[1]["id"]), hex(start), hex(start)],
+            )
+            inventory = json.loads(await reopened._manage_project(["--firmware"]))
+            by_id = {item["id"]: item for item in inventory["links"]}
+            assert by_id[links[0]["id"]]["status"] == "unavailable_image"
+            assert by_id[links[1]["id"]]["status"] == "current"
+            damaged.write_bytes(original)
+            (root / paths[0][1]).write_bytes(b"modified")
+            inventory = json.loads(await reopened._manage_project(["--firmware"]))
+            by_id = {item["id"]: item for item in inventory["links"]}
+            assert by_id[links[0]["id"]]["status"] == "stale_artifact"
+            assert by_id[links[1]["id"]]["status"] == "current"
+            page = project_details(
+                None, "firmware_links", 0, 10, saved_project=reopened._saved_project
+            )
+            assert len(page["items"]) == 2
+            report = tmp_path / "multi-elf-report.json"
+            await reopened._execute_product_command("report", ["report", str(report)])
+            history = json.loads(report.read_text())["history"]
+            assert history[:2] == before
+            assert history[2]["action"]["project_link_id"] == links[1]["id"]
+            reopened.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+    asyncio.run(workflow())
+
+
 def test_linked_instruction_correlation_and_function_navigation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -539,21 +786,21 @@ def test_linked_reverse_review_offline_and_stale(
             assert panel._snapshot is previous
 
             entered, release = Event(), Event()
-            list_images = panel._workspace.list_images
+            inspect_images = panel._workspace.inspect_images
             first = True
 
-            def slow_refresh() -> tuple[FirmwareImage, ...]:
+            def slow_refresh() -> tuple[tuple[FirmwareImage, ...], dict[str, str]]:
                 nonlocal first
                 if first:
                     first = False
                     entered.set()
                     if not release.wait(10):
                         raise TimeoutError("test did not release image refresh")
-                    return ()
-                return list_images()
+                    return (), {}
+                return inspect_images()
 
             with monkeypatch.context() as patch:
-                patch.setattr(panel._workspace, "list_images", slow_refresh)
+                patch.setattr(panel._workspace, "inspect_images", slow_refresh)
                 refresh = asyncio.create_task(panel.refresh_images())
                 try:
                     assert await asyncio.to_thread(entered.wait, 10)

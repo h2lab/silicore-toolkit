@@ -447,6 +447,17 @@ class FirmwareWorkspace:
         """
         self.root = root.expanduser().resolve()
 
+    def _directories(self) -> tuple[Path, ...]:
+        if not self.root.exists():
+            return ()
+        if not self.root.is_dir():
+            raise NotADirectoryError(f"Firmware workspace is not a directory: {self.root}")
+        return tuple(
+            directory
+            for directory in sorted(self.root.iterdir(), key=lambda entry: entry.name)
+            if not directory.is_symlink() and directory.is_dir()
+        )
+
     def list_images(self) -> tuple[FirmwareImage, ...]:
         """Return validated manifests in the workspace.
 
@@ -457,17 +468,62 @@ class FirmwareWorkspace:
         OSError
             If the workspace cannot be inspected.
         """
-        if not self.root.exists():
-            return ()
-        if not self.root.is_dir():
-            raise NotADirectoryError(f"Firmware workspace is not a directory: {self.root}")
         images = []
-        for directory in sorted(self.root.iterdir(), key=lambda entry: entry.name):
-            if directory.is_symlink() or not directory.is_dir():
-                continue
+        for directory in self._directories():
             manifest = _load_manifest(directory / "manifest.json", directory.name)
             images.append(FirmwareImage(directory.name, directory, manifest))
         return tuple(images)
+
+    def inspect_images(self) -> tuple[tuple[FirmwareImage, ...], dict[str, str]]:
+        """List valid images and report each unavailable image independently.
+
+        Returns
+        -------
+        tuple[tuple[FirmwareImage, ...], dict[str, str]]
+            Valid images and unavailable image IDs with their failure reasons.
+
+        Raises
+        ------
+        OSError
+            If the workspace itself cannot be inspected.
+        """
+        images: list[FirmwareImage] = []
+        failures: dict[str, str] = {}
+        for directory in self._directories():
+            try:
+                manifest = _load_manifest(directory / "manifest.json", directory.name)
+            except (OSError, ValueError) as error:
+                failures[directory.name] = str(error) or type(error).__name__
+            else:
+                images.append(FirmwareImage(directory.name, directory, manifest))
+        return tuple(images), failures
+
+    def get_image(self, image_id: str) -> FirmwareImage | None:
+        """Return one validated image without loading unrelated image manifests.
+
+        Parameters
+        ----------
+        image_id : str
+            Exact image identifier.
+
+        Returns
+        -------
+        FirmwareImage or None
+            The validated selected image, or None if it does not exist.
+
+        Raises
+        ------
+        FirmwareError
+            If the selected image is invalid.
+        OSError
+            If the workspace or selected image cannot be inspected.
+        """
+        directory = next((item for item in self._directories() if item.name == image_id), None)
+        if directory is None:
+            return None
+        return FirmwareImage(
+            image_id, directory, _load_manifest(directory / "manifest.json", image_id)
+        )
 
     def import_image(self, source: Path, load_address: int | None = None) -> FirmwareImage:
         """Import an ELF or raw BIN without requiring a connected target.
