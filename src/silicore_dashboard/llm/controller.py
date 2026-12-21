@@ -19,6 +19,8 @@ from ..audit import AuditContext, AuditContextManager
 from ..analysis import AnalysisProvider
 from ..firmware import FirmwareWorkspace
 from ..metrics import MetricsRecorder, estimated_tokens
+from ..project_firmware import project_firmware_functions
+from ..projects import SavedProject
 from .approval import AuditorApprover
 from .confidentiality import TEST_DATA_WARNING, Redactor
 from .context import RpcRequester, fetch_target_context
@@ -241,6 +243,7 @@ class AgentController:
         audit: AuditContextManager | None = None,
         firmware_workspace: FirmwareWorkspace | None = None,
         analysis_provider: AnalysisProvider | None = None,
+        saved_project: Callable[[], SavedProject | None] | None = None,
     ) -> None:
         """Bind the provider to the server transport and the auditor interface."""
         self._settings = settings
@@ -248,6 +251,7 @@ class AgentController:
         self._audit = audit
         self._firmware_workspace = firmware_workspace
         self._analysis_provider = analysis_provider
+        self._saved_project = saved_project
         self._approver = approver
         self._sink = sink
         self._session_ids = session_ids
@@ -256,6 +260,7 @@ class AgentController:
         self._session: OpenedSession | None = None
         self._tools: tuple[ToolDefinition, ...] = ()
         self._store: ContextStore | None = None
+        self._store_path = settings.store_path
         self._recollection: str | None = None
         self._used = 0
         self._tokens = TokenUsage()
@@ -283,9 +288,29 @@ class AgentController:
 
     def audit_store(self) -> ContextStore:
         """Return the shared persistent journal for the dashboard's audit dossier."""
-        if self._settings.store_path is None:
+        if self._store_path is None:
             raise StoreError("audit dossiers require --llm-store FILE")
         return self._open_store()
+
+    def check_project_switch(self) -> None:
+        """Reject a switch that would abandon an active or in-memory journal."""
+        if self._session is not None or self.running:
+            raise StoreError("end the agent session before switching projects")
+        if self._store is not None and self._store.active_audit is not None:
+            raise StoreError("stop the audit dossier before switching projects")
+        if self._store is not None and self._store_path is None and self._store.has_data():
+            raise StoreError(
+                "cannot switch projects while an in-memory conversation journal exists"
+            )
+
+    def select_project_store(self, path: Path) -> None:
+        """Switch to an existing project journal after checking the current session."""
+        self.check_project_switch()
+        replacement = ContextStore(path, require_existing=True)
+        if self._store is not None:
+            self._store.close()
+        self._store = replacement
+        self._store_path = path
 
     def conversation_store(self) -> ContextStore:
         """Return the conversation journal, persistent only when configured."""
@@ -561,6 +586,7 @@ class AgentController:
                     redactions += masked
             span.set(redactions=redactions, test_data=redactor is None)
         project = None if audit is None else audit.project
+        saved_project = None if self._saved_project is None else self._saved_project()
         sources = None
         if project is not None and self._sources_allowed(provider.provider_id):
             with metrics.span("session.sources", session=session_id):
@@ -603,7 +629,7 @@ class AgentController:
             ).definitions(
                 include_sources=sources is not None,
                 include_knowledge=self._settings.knowledge is not None,
-                include_project=project is not None,
+                include_project=project is not None or saved_project is not None,
                 include_audit=shared is not None,
                 include_elf=elf is not None,
                 black_box=project is None,
@@ -633,9 +659,21 @@ class AgentController:
                 approval_timeout=self._settings.approval_timeout,
                 sources=sources,
                 sources_current=lambda: self._audit is not None and self._audit.project is project,
-                project_details=None if project is None else partial(project_details, project),
+                project_details=(
+                    None
+                    if project is None and saved_project is None
+                    else partial(project_details, project, saved_project=saved_project)
+                ),
+                project_firmware_functions=(
+                    None
+                    if saved_project is None
+                    else partial(project_firmware_functions, saved_project)
+                ),
                 product_tools=query_product if shared is not None else None,
-                project_current=lambda: self._audit is not None and self._audit.project is project,
+                project_current=lambda: (
+                    (self._audit is None or self._audit.project is project)
+                    and (self._saved_project is None or self._saved_project() is saved_project)
+                ),
                 elf=elf,
                 elf_current=lambda: self._audit is not None and self._audit.project is project,
                 knowledge=self._settings.knowledge,
@@ -769,7 +807,7 @@ class AgentController:
 
     def _open_store(self) -> ContextStore:
         if self._store is None:
-            path = self._settings.store_path
+            path = self._store_path
             if path is None:
                 self._store = ContextStore(":memory:")
             else:

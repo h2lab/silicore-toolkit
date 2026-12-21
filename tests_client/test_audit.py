@@ -4,16 +4,25 @@
 """The audit context aggregates the loaded project and pyGdbServer session state."""
 
 import asyncio
+from contextlib import closing
 from dataclasses import asdict, replace
+import hashlib
 import json
 from pathlib import Path
+import sqlite3
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
 from silicore_dashboard.app import SilicoreDashboardApp
-from silicore_audit import Review, store
+from silicore_audit import (
+    Controllability,
+    Review,
+    Trust,
+    project_threat_model,
+    store,
+)
 from silicore_dashboard.audit import (
     MAX_SVD_PERIPHERALS,
     AuditContext,
@@ -31,6 +40,7 @@ from silicore_dashboard.llm.provider import TextDelta, ToolResults, TurnFinished
 from silicore_dashboard.llm.scripted import ScriptedProvider
 from silicore_dashboard.project import LoadedProject, ProjectArtifact
 from silicore_dashboard.project_sources import SourceRoot, SourceWorkspace
+from silicore_dashboard.projects import Projects
 from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, ProjectComponent
 from test_llm_agent_cli import Recorder, TrackedProvider, _answer, _calls, _context
@@ -56,6 +66,217 @@ SVD = {
     ],
 }
 SERVER = {"ready": True, "ocd": {"executable": "openocd"}, "gdb": {"interpreter": "mi3"}}
+
+
+async def _select_product(
+    app: SilicoreDashboardApp, database: Path, *, create: bool = False
+) -> None:
+    projects = Projects(database.parent.parent)
+    if create:
+        context = app._audit.project or ProjectContext.from_loaded(_loaded(database.parent), NOW)
+        saved = projects.create(database.parent.name, "v1", context)
+    else:
+        saved = projects.load(database.parent.name)
+    assert saved.database == database
+    app._projects = projects
+    app._saved_project = saved
+    await app._product.select_project(saved)
+    app._audit.product_coverage = None
+    app._audit.product_tools = None
+
+
+@pytest.mark.parametrize("action", ["create", "open", "close"])
+def test_standalone_product_commands_are_rejected(tmp_path: Path, action: str) -> None:
+    from silicore_audit import AuditProject
+
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+    old = tmp_path / "old.sqlite"
+    if action == "open":
+        store.create(old, AuditProject("old", "v1"))
+    original = old.read_bytes() if old.exists() else None
+    command = {
+        "create": f'create "{old}" name v1',
+        "open": f'open "{old}"',
+        "close": "close",
+    }[action]
+
+    async def run() -> None:
+        with pytest.raises(ValueError, match="project --create or project --load"):
+            await app._execute_audit_command(f"audit product {command}")
+        assert app._product.path is None
+        await _select_product(app, tmp_path / "device" / "project.sqlite", create=True)
+        with pytest.raises(ValueError, match="project --create or project --load"):
+            await app._execute_audit_command(f"audit product {command}")
+        assert app._product.path == tmp_path / "device" / "project.sqlite"
+
+    asyncio.run(run())
+    assert (old.read_bytes() if old.exists() else None) == original
+
+
+def test_rtos_threat_assumptions_distinguish_components_and_control() -> None:
+    """Keep kernel trust separate from the compromised application scenario."""
+    project = DEFAULT_PROJECT_REGISTRY.describe(
+        "camelot", PROJECT + b"\n[application.sample_c_app]\nprovides = ['sample-c-app.elf']\n"
+    )
+    model = project_threat_model(
+        "camelot-apps",
+        "Compromised applications",
+        "camelot",
+        project,
+        compromised_applications=True,
+    )
+    components = {component.name: component for component in model.components}
+    assert components["kernel"].trust == Trust.TRUSTED
+    assert components["kernel"].controllability == Controllability.UNKNOWN
+    assert components["hello"].trust == Trust.UNTRUSTED
+    assert components["hello"].controllability == Controllability.CONTROLLED
+    assert components["sample_c_app"].controllability == Controllability.CONTROLLED
+    assert components["runtime"].trust == Trust.UNKNOWN
+    assert components["runtime"].controllability == Controllability.UNKNOWN
+
+    zephyr = DEFAULT_PROJECT_REGISTRY.describe(
+        "zephyr",
+        b"version: '0.1.0'\ncmake:\n"
+        b"  application: {source-dir: /workspace/app}\n"
+        b"  board: {name: board}\n"
+        b"  zephyr: {version: '4.1', zephyr-base: /workspace/zephyr}\n",
+    )
+    other = project_threat_model("zephyr", "Zephyr", "zephyr", zephyr)
+    assert [(item.kind, item.trust) for item in other.components] == [
+        ("application", Trust.UNKNOWN),
+        ("kernel", Trust.TRUSTED),
+    ]
+    assert all(item.controllability == Controllability.UNKNOWN for item in other.components)
+    with pytest.raises(ValueError, match="Unsupported RTOS"):
+        project_threat_model("unknown", "Unknown", "unknown", project)
+
+
+def test_threat_models_are_versioned_in_existing_product_journal(tmp_path: Path) -> None:
+    """Append revisions without overwriting history or accepting stale writes."""
+    from silicore_audit import AuditProject
+
+    path = tmp_path / "product.sqlite"
+    store.create(path, AuditProject("device", "v1"))
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DROP TABLE threat_models")
+    assert store.load_threat_models(path) == ()
+    project = DEFAULT_PROJECT_REGISTRY.describe("camelot", PROJECT)
+    first = project_threat_model("apps", "Initial", "camelot", project)
+    store.save_threat_model(path, first, 0)
+    second = replace(first, version=2, name="Revised")
+    store.save_threat_model(path, second, 1)
+    assert store.load_threat_models(path) == (first, second)
+    assert store.load(path) == AuditProject("device", "v1")
+    with pytest.raises(ValueError, match="changed"):
+        store.save_threat_model(path, second, 1)
+    with pytest.raises(ValueError, match="follow"):
+        store.save_threat_model(path, replace(second, version=4), 2)
+    assert store.load_threat_models(path) == (first, second)
+
+
+def test_threat_model_rejects_tampered_journal_key(tmp_path: Path) -> None:
+    """Do not silently rebind a saved assumption to another revision."""
+    from silicore_audit import AuditProject
+
+    path = tmp_path / "product.sqlite"
+    store.create(path, AuditProject("device", "v1"))
+    project = DEFAULT_PROJECT_REGISTRY.describe("camelot", PROJECT)
+    store.save_threat_model(path, project_threat_model("apps", "Initial", "camelot", project), 0)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE threat_models SET version = 2")
+    with pytest.raises(ValueError, match="does not match"):
+        store.load_threat_models(path)
+    with pytest.raises(ValueError, match="does not match"):
+        store.save_threat_model(path, project_threat_model("other", "Other", "camelot", project), 0)
+
+
+def test_legacy_threat_model_without_task_or_declaration_fields(tmp_path: Path) -> None:
+    """Reopen model revisions saved before task and declaration provenance existed."""
+    from silicore_audit import AuditProject
+
+    path = tmp_path / "product.sqlite"
+    store.create(path, AuditProject("device", "v1"))
+    description = DEFAULT_PROJECT_REGISTRY.describe("camelot", PROJECT)
+    original = project_threat_model("legacy", "Legacy", "camelot", description)
+    payload = asdict(original)
+    for key in ("tasks", "declaration_name", "declaration_sha256"):
+        del payload[key]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "INSERT INTO threat_models VALUES (?, ?, ?)",
+            (original.model_id, original.version, json.dumps(payload)),
+        )
+    assert store.load_threat_models(path) == (original,)
+
+
+def test_dashboard_threat_models_preserve_task_assumptions_and_history(tmp_path: Path) -> None:
+    """Configure a Camelot model offline and reopen its exact historical revisions."""
+    root = tmp_path / "sample project"
+    root.mkdir()
+    project = PROJECT + b"\n[application.sample_c_app]\nprovides = ['sample-c-app.elf']\n"
+    (root / "project.toml").write_bytes(project)
+    path = tmp_path / "audit" / "project.sqlite"
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+
+    async def run() -> None:
+        execute = app._execute_audit_command
+        await _select_product(app, path, create=True)
+        await execute(
+            f'audit product threat create apps "Compromised apps" camelot "{root}" '
+            "--compromised-applications"
+        )
+        await execute("audit product threat bind-task apps 1 hello-task hello")
+        await execute("audit product threat show apps 2")
+        displayed = json.loads(app._append_output.call_args.args[0])
+        assert displayed["model"]["declaration_sha256"] == hashlib.sha256(project).hexdigest()
+        assert displayed["task_assumptions"] == [
+            {
+                "task": "hello-task",
+                "application": "hello",
+                "trust": "untrusted",
+                "controllability": "controlled",
+                "basis": "auditor-declared assignment; not verified",
+            }
+        ]
+        with pytest.raises(ValueError, match="declared application"):
+            await execute("audit product threat bind-task apps 2 idle kernel")
+        with pytest.raises(ValueError, match="changed"):
+            await execute("audit product threat set apps 1 application hello trusted unknown")
+        await execute("audit product threat set apps 2 application hello trusted unknown")
+        await execute("audit product threat show apps 3")
+        assert json.loads(app._append_output.call_args.args[0])["task_assumptions"][0]["trust"] == (
+            "trusted"
+        )
+        await execute("audit product threat duplicate apps 2 copy Copy")
+        await execute("audit product threat unbind-task apps 3 hello-task")
+        with pytest.raises(ValueError, match="unknown task"):
+            await execute("audit product threat unbind-task apps 4 hello-task")
+        await _select_product(app, path)
+        await execute("audit product threat show apps 2")
+        assert json.loads(app._append_output.call_args.args[0])["task_assumptions"][0]["trust"] == (
+            "untrusted"
+        )
+        await execute("audit product threat list")
+        items = json.loads(app._append_output.call_args.args[0])
+        assert [(item["id"], item["version"]) for item in items] == [
+            ("apps", 1),
+            ("apps", 2),
+            ("apps", 3),
+            ("apps", 4),
+            ("copy", 1),
+        ]
+        document = tmp_path / "policy.txt"
+        document.write_text("policy")
+        other = SilicoreDashboardApp("ws://127.0.0.1:1")
+        other._append_output = Mock()
+        await _select_product(other, path)
+        await other._execute_audit_command(f'audit product attach document controller "{document}"')
+        with pytest.raises(ValueError, match="product changed"):
+            await execute("audit product threat unbind-task copy 1 hello-task")
+
+    asyncio.run(run())
 
 
 def _responses() -> dict[str, Any]:
@@ -105,13 +326,13 @@ def test_offline_product_review_replay_and_supersession(tmp_path: Path) -> None:
     """Require a current reference and invalidate decisions across revisions."""
     app = SilicoreDashboardApp("ws://127.0.0.1:1")
     app._append_output = Mock()
-    db = tmp_path / "release.sqlite"
+    db = tmp_path / "release" / "project.sqlite"
     report = tmp_path / "release.json"
     policy = tmp_path / "policy.txt"
     policy.write_text("draft")
 
     async def run() -> None:
-        await app.execute_command(f'audit product create "{db}" "Sample product" v1')
+        await _select_product(app, db, create=True)
         with pytest.raises(ValueError, match="overwrite"):
             app._check_audit_path(db)
         await app.execute_command(f'audit product attach document controller "{policy}"')
@@ -127,8 +348,7 @@ def test_offline_product_review_replay_and_supersession(tmp_path: Path) -> None:
         policy.write_text("approved")
         await app.execute_command(f'audit product attach document controller "{policy}"')
         assert app._audit.product_coverage is None
-        await app.execute_command("audit product close")
-        await app.execute_command(f'audit product open "{db}"')
+        await _select_product(app, db)
         await app.execute_command(f'audit product report "{report}"')
         with pytest.raises(FileExistsError):
             await app._execute_audit_command(f'audit product report "{report}"')
@@ -146,21 +366,20 @@ def test_product_observations_preserve_evidence_and_decisions(tmp_path: Path) ->
     """Keep findings independent of verdicts and bound to their historical inputs."""
     app = SilicoreDashboardApp("ws://127.0.0.1:1")
     app._append_output = Mock()
-    db = tmp_path / "observations.sqlite"
+    db = tmp_path / "observations" / "project.sqlite"
     policy = tmp_path / "procedure.txt"
     policy.write_text("version one")
     note = 'audit product note update 1 reviewer probable medium high "No owner" delay draft fix'
 
     async def run() -> None:
         execute = app._execute_audit_command
-        await execute(f'audit product create "{db}" device v1')
+        await _select_product(app, db, create=True)
         await execute(f'audit product attach document controller "{policy}"')
         await execute("audit product review update not_satisfied 1 reviewer incomplete")
         with pytest.raises(ValueError, match="confidence"):
             await execute(note.replace("high", "invalid"))
         await execute(note)
-        await execute("audit product close")
-        await execute(f'audit product open "{db}"')
+        await _select_product(app, db)
         before = store.load(db)
         assert before.coverage()["not_satisfied"] == 1
         assert before.findings()[0]["id"] == 3
@@ -189,7 +408,7 @@ def test_product_multi_evidence_findings_replay_export_and_drafts(tmp_path: Path
 
     app = SilicoreDashboardApp("ws://127.0.0.1:1")
     app._append_output = Mock()
-    db = tmp_path / "product.sqlite"
+    db = tmp_path / "product" / "project.sqlite"
     document = tmp_path / "input.txt"
     document.write_text("input/check/operation reference")
     result = tmp_path / "test.txt"
@@ -198,7 +417,7 @@ def test_product_multi_evidence_findings_replay_export_and_drafts(tmp_path: Path
 
     async def run() -> None:
         execute = app._execute_audit_command
-        await execute(f'audit product create "{db}" device v1')
+        await _select_product(app, db, create=True)
         await execute(f'audit product attach document app "{document}"')
         await execute(f'audit product attach test app "{result}"')
         note = "audit product note memory {} reviewer probable high medium path impact limits fix"
@@ -206,8 +425,7 @@ def test_product_multi_evidence_findings_replay_export_and_drafts(tmp_path: Path
             with pytest.raises(ValueError):
                 await execute(note.format(ids))
         await execute(note.format("1,2"))
-        await execute("audit product close")
-        await execute(f'audit product open "{db}"')
+        await _select_product(app, db)
         await execute("audit product observation 3")
         detail = json.loads(app._append_output.call_args.args[0])
         assert detail["supporting_evidence"]["2"]["action"]["kind"] == "test"
@@ -248,10 +466,10 @@ def test_product_project_and_target_attachments(tmp_path: Path) -> None:
     app._audit.set_project(_loaded(tmp_path))
     rpc = FakeRpc(_responses())
     app.client = rpc
-    db = tmp_path / "audit.sqlite"
+    db = tmp_path / "audit" / "project.sqlite"
 
     async def run() -> None:
-        await app._execute_audit_command(f'audit product create "{db}" example v1')
+        await _select_product(app, db, create=True)
         await app._execute_audit_command(f'audit product attach manifest camelot "{tmp_path}"')
         await app._execute_audit_command("audit product attach project")
         await app._execute_audit_command("audit product attach sources")
@@ -578,7 +796,7 @@ def test_dashboard_audit_command_reports_usage_errors() -> None:
 
 def test_dossier_exports_only_work_in_scope_and_survives_restart(tmp_path: Path) -> None:
     """A live agent session and a restarted dashboard share the dossier, not earlier turns."""
-    database = tmp_path / "audit.db"
+    database = tmp_path / "projects" / "device" / "project.sqlite"
     report = tmp_path / "report.json"
     raw = tmp_path / "raw.json"
     fact = ContextFact("test", "fixture")
@@ -604,7 +822,10 @@ def test_dossier_exports_only_work_in_scope_and_survives_restart(tmp_path: Path)
 
     def dashboard() -> SilicoreDashboardApp:
         provider = ScriptedProvider(((TextDelta("observed"), TurnFinished()),) * 2)
-        app = SilicoreDashboardApp("ws://localhost", AgentSettings(provider, store_path=database))
+        app = SilicoreDashboardApp(
+            "ws://localhost", AgentSettings(provider, store_path=tmp_path / "session.db")
+        )
+        app._projects = Projects(tmp_path / "projects")
         app._connected = True
         app.client.request = FakeRpc(responses).request  # type: ignore[method-assign]
         app._append_output = Mock()
@@ -616,14 +837,14 @@ def test_dossier_exports_only_work_in_scope_and_survives_restart(tmp_path: Path)
     async def workflow() -> None:
         first = dashboard()
         assert first._agent is not None
+        first._audit.set_project(_loaded(tmp_path))
+        await first._manage_project(["--create", "device", "v1"])
         await first._agent_request("before capture")
         await first.execute_command('audit start "Firmware review"')
         audit_id = first._agent.audit_store().active_audit
         assert audit_id is not None
-        product = tmp_path / "product.sqlite"
         procedure = tmp_path / "procedure.txt"
         procedure.write_text("policy")
-        await first.execute_command(f'audit product create "{product}" device v1')
         await first.execute_command(f'audit product attach document app "{procedure}"')
         await first.execute_command("audit product review update satisfied 99 operator wrong")
         await first.execute_command("audit product review update satisfied 1 operator accepted")
@@ -637,10 +858,8 @@ def test_dossier_exports_only_work_in_scope_and_survives_restart(tmp_path: Path)
 
         second = dashboard()
         assert second._agent is not None
+        await second._manage_project(["--load", "device"])
         await second.execute_command(f"audit resume {audit_id}")
-        await second.execute_command(f'audit product open "{product}"')
-        await second.execute_command("audit product close")
-        product.unlink()
         await second._agent_request("after restart")
         await second.execute_command(f'audit --export "{report}"')
         assert json.loads(report.read_text())["audit"]["status"] == "open"
@@ -671,8 +890,8 @@ def test_dossier_exports_only_work_in_scope_and_survives_restart(tmp_path: Path)
         r["outcome"] == "error" and "current evidence" in r["data"]["message"] for r in results
     )
     revisions = [r["data"]["product_audit"] for r in results if "product_audit" in r["data"]]
-    created, attached, reviewed, reopened, closed = revisions
-    assert created["revision"] == 0 and attached["revision"] == 1 and closed == {}
+    created, attached, reviewed, reopened = revisions
+    assert created["revision"] == 0 and attached["revision"] == 1
     assert reviewed["sha256"] == reopened["sha256"]
     assert reviewed["record"]["action"]["evidence_id"] == 1
     assert reopened["report"]["history"][0] == attached["record"]
@@ -699,7 +918,7 @@ def test_product_agent_drafts_are_journaled_not_decisions(tmp_path: Path) -> Non
     )
     recorder = Recorder()
     recorder.release.set()
-    db = tmp_path / "release.db"
+    db = tmp_path / "release" / "project.sqlite"
     doc = tmp_path / "policy.txt"
     doc.write_text("not disclosed")
     settings = AgentSettings(provider, store_path=tmp_path / "session.db")
@@ -725,7 +944,7 @@ def test_product_agent_drafts_are_journaled_not_decisions(tmp_path: Path) -> Non
         app._audit_journal = journal
         journal.start_audit("test", (await app._audit.refresh(app.client)).to_json())
         try:
-            await execute(f'audit product create "{db}" device v1')
+            await _select_product(app, db, create=True)
             await execute(f'audit product attach document controller "{doc}"')
             await execute("audit product share tools")
             await controller.submit("Review")

@@ -375,6 +375,7 @@ class AuditContextManager:
     def clear_project(self) -> None:
         """Forget the loaded project."""
         self._project = None
+        self._latest = None
 
     async def refresh(
         self,

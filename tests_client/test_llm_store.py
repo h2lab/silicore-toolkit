@@ -26,6 +26,7 @@ from silicore_dashboard.llm.store import (
     EntryKind,
     FirmwareConclusionDraft,
     StoreError,
+    import_journal,
 )
 
 
@@ -44,6 +45,53 @@ def _context(context_id: str = "ctx-target-1") -> TargetContext:
         ),
         svd_file=ContextFact("/srv/rp2350.svd", "svd"),
     )
+
+
+def test_import_legacy_journal_without_overwriting_or_migrating_source(tmp_path: Path) -> None:
+    source = tmp_path / "legacy.sqlite"
+    destination = tmp_path / "project.sqlite"
+    with ContextStore(source) as journal:
+        journal.create_session("legacy", "scripted", _context())
+        journal.append("legacy", EntryKind.USER, {"text": "retained"})
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("DROP TABLE firmware_conclusions")
+        db.execute("DROP TABLE reverse_symbols")
+        db.execute("PRAGMA user_version = 2")
+    original = source.read_bytes()
+    with ContextStore(destination):
+        pass
+
+    import_journal(source, destination)
+    assert source.read_bytes() == original
+    with ContextStore(destination) as journal:
+        assert journal.get_context("legacy") == _context()
+        assert journal.history("legacy")[0].payload == {"text": "retained"}
+    with pytest.raises(StoreError, match="not empty"):
+        import_journal(source, destination)
+    with ContextStore(destination) as journal:
+        assert len(journal.history("legacy")) == 1
+
+
+def test_import_invalid_schema_rolls_back_all_copied_tables(tmp_path: Path) -> None:
+    source = tmp_path / "bad.sqlite"
+    destination = tmp_path / "project.sqlite"
+    with ContextStore(source) as journal:
+        journal.create_session("legacy", "scripted", _context())
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("ALTER TABLE entries RENAME COLUMN payload TO invalid")
+    with ContextStore(destination):
+        pass
+    with pytest.raises(StoreError, match="unsupported source table"):
+        import_journal(source, destination)
+    with ContextStore(destination) as journal:
+        assert journal.list_sessions() == ()
+
+
+def test_open_existing_journal_never_creates_missing_file(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.sqlite"
+    with pytest.raises(sqlite3.OperationalError):
+        ContextStore(missing, require_existing=True)
+    assert not missing.exists()
 
 
 def test_session_and_all_history_kinds_survive_reopening(tmp_path: Path) -> None:

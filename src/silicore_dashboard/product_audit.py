@@ -5,7 +5,7 @@
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import io
 import json
@@ -15,7 +15,7 @@ import stat
 
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
-from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY
+from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, ProjectDescription
 from silicore_analysis.elf import correlate_elf_address
 from silicore_audit import (
     AnalysisEvidence,
@@ -23,15 +23,27 @@ from silicore_audit import (
     AuditAction,
     AuditArtifact,
     AuditProject,
+    ComponentAssumption,
+    Controllability,
     CorroboratedFinding,
     Evidence,
     RegisterReference,
     Review,
     SecurityFinding,
+    TaskAssignment,
+    ThreatModel,
+    Trust,
+    project_threat_model,
     store,
 )
 from silicore_audit.report import export
-from silicore_audit.model import CONTROLS, CONTROLS_VERSION, ElfAnalysisEvidence
+from silicore_audit.model import (
+    CONTROLS,
+    CONTROLS_VERSION,
+    ElfAnalysisEvidence,
+    ProjectElfAnalysisEvidence,
+    ProjectFirmwareEvidence,
+)
 
 from .audit import AuditContext, AuditContextManager, ProjectContext
 from .firmware import FirmwareWorkspace, firmware_input_digest
@@ -39,12 +51,15 @@ from .llm.contracts import JsonObject, JsonValue
 from .llm.firmware_evidence import load_firmware_analysis
 from .llm.sources import SourceBrowser
 from .project import RpcRequester
+from .project_firmware import current_project_firmware_link
+from .projects import SavedProject
 from .reverse import load_reverse_snapshot, verify_reverse_snapshot
 
-HELP = """audit product create DB NAME VERSION | open DB | close
-audit product attach project | sources | target LABEL
+HELP = """audit product attach project | sources | target LABEL
 audit product attach manifest RTOS ROOT
 audit product attach firmware IMAGE_ID COMPONENT | analysis IMAGE_ID COMPONENT PROVIDER
+audit product attach project-firmware LINK_ID
+audit product attach project-correlate LINK_ID FUNCTION INSTRUCTION [--svd FILE] [--source PROJECT_PATH]
 audit product attach instruction IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [SVD_FILE]
 audit product attach correlate IMAGE_ID COMPONENT PROVIDER FUNCTION INSTRUCTION [--svd FILE] [--source PROJECT_PATH]
 audit product attach identity IMAGE_ID COMPONENT RESULT_EVENT
@@ -53,6 +68,12 @@ audit product scope | requirements | evidence | assess | coverage | findings
 audit product review REQUIREMENT satisfied|not_satisfied|not_applicable ID REVIEWER REASON
 audit product note REQUIREMENT ID[,SUPPORTING_ID...] REVIEWER CLASS SEVERITY CONFIDENCE SUMMARY IMPACT LIMITS ADVICE
 audit product observations | observation RECORD_ID | summary
+audit product threat create ID NAME RTOS ROOT [--compromised-applications]
+audit product threat list | show ID VERSION
+audit product threat set ID VERSION KIND COMPONENT TRUST CONTROLLABILITY
+audit product threat bind-task ID VERSION TASK APPLICATION
+audit product threat unbind-task ID VERSION TASK
+audit product threat duplicate ID VERSION NEW_ID NAME
 audit product share on|tools|off | report NEW.json|NEW.pdf"""
 
 
@@ -144,6 +165,12 @@ def _tools(project: AuditProject) -> Callable[[str, JsonObject], JsonObject]:
                     "artifacts": len(evidence.artifacts),
                     "limitation": evidence.limitation[:320],
                 }
+                if isinstance(evidence, (ProjectFirmwareEvidence, ProjectElfAnalysisEvidence)):
+                    item["project_firmware"] = {
+                        "project": evidence.project_name,
+                        "link_id": evidence.project_link_id,
+                        "status": "historical; revalidate before use",
+                    }
                 if isinstance(evidence, AnalysisEvidence):
                     location = evidence.location
                     item["location"] = {
@@ -259,7 +286,7 @@ def _instruction(
     instruction_address: str,
     svd: str | None,
 ) -> AnalysisEvidence:
-    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    image = workspace.get_image(image_id)
     if image is None:
         raise ValueError("unknown firmware image")
     function_start = int(function_address, 0)
@@ -336,7 +363,7 @@ def _correlate(
     original = _instruction(
         workspace, image_id, component, provider, function, instruction, flags.get("--svd")
     )
-    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    image = workspace.get_image(image_id)
     if image is None:
         raise ValueError("unknown firmware image")
     artifacts = image.manifest["artifacts"]
@@ -390,6 +417,18 @@ def _correlate(
     )
 
 
+def _project_declaration(rtos: str, directory: str) -> tuple[ProjectDescription, str, str]:
+    if rtos not in DEFAULT_PROJECT_REGISTRY.names:
+        raise ValueError("unknown RTOS project type")
+    root = Path(directory).expanduser().resolve(strict=True)
+    manifest = DEFAULT_PROJECT_REGISTRY.manifest(rtos).project_file
+    path = root / manifest
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("expected a regular local project declaration")
+    data = path.read_bytes()
+    return DEFAULT_PROJECT_REGISTRY.describe(rtos, data), manifest, hashlib.sha256(data).hexdigest()
+
+
 def _local(
     args: list[str], workspace: FirmwareWorkspace, project: ProjectContext | None
 ) -> Evidence:
@@ -405,16 +444,7 @@ def _local(
                 workspace, image_id, component, provider, function, instruction, svd
             )
         case ["manifest", rtos, directory]:
-            if rtos not in DEFAULT_PROJECT_REGISTRY.names:
-                raise ValueError("unknown RTOS project type")
-            root = Path(directory).expanduser().resolve(strict=True)
-            manifest = DEFAULT_PROJECT_REGISTRY.manifest(rtos).project_file
-            path = root / manifest
-            if path.is_symlink() or not path.is_file():
-                raise ValueError("expected a regular local project declaration")
-            data = path.read_bytes()
-            description = DEFAULT_PROJECT_REGISTRY.describe(rtos, data)
-            digest = hashlib.sha256(data).hexdigest()
+            description, manifest, digest = _project_declaration(rtos, directory)
             return Evidence(
                 "sources",
                 description.name or rtos,
@@ -453,6 +483,193 @@ def _local(
             raise ValueError(HELP)
 
 
+def _project_firmware_evidence(saved: SavedProject, link_id: int) -> Evidence:
+    link = current_project_firmware_link(saved, link_id)
+    provider = link.get("provider")
+    kind, component, artifact, digest, image = (
+        link.get("kind"),
+        link.get("component"),
+        link.get("artifact_path"),
+        link.get("artifact_sha256"),
+        link.get("image_id"),
+    )
+    if not all(isinstance(value, str) for value in (kind, component, artifact, digest, image)):
+        raise ValueError("invalid project firmware link identity")
+    assert isinstance(kind, str)
+    assert isinstance(component, str)
+    assert isinstance(artifact, str)
+    assert isinstance(digest, str)
+    assert isinstance(image, str)
+    artifacts: tuple[AuditArtifact, ...] = (
+        AuditArtifact(component, f"project ELF: {artifact}", digest),
+        AuditArtifact(component, f"firmware image: {image}", digest),
+    )
+    if provider is not None:
+        analysis_digest = link.get("analysis_sha256")
+        if not isinstance(provider, str) or not isinstance(analysis_digest, str):
+            raise ValueError("invalid project firmware analysis identity")
+        artifacts += (AuditArtifact(component, f"{provider} result", analysis_digest),)
+    return ProjectFirmwareEvidence(
+        "analysis" if provider is not None else "firmware",
+        f"project {saved.name}, link {link_id}, {kind}/{component}",
+        artifacts,
+        "Explicit association of matching local ELF snapshots; not proof of target identity, "
+        "source build provenance, analysis completeness or source authorization.",
+        saved.name,
+        link_id,
+    )
+
+
+def _project_correlate(
+    saved: SavedProject,
+    args: list[str],
+    workspace: FirmwareWorkspace,
+    project: ProjectContext | None,
+) -> ProjectElfAnalysisEvidence:
+    if len(args) < 3:
+        raise ValueError(HELP)
+    link_id = int(args[0])
+    link = current_project_firmware_link(saved, link_id, require_analysis=True)
+    image, component, provider, path, digest, analysis_digest = (
+        link.get("image_id"),
+        link.get("component"),
+        link.get("provider"),
+        link.get("artifact_path"),
+        link.get("artifact_sha256"),
+        link.get("analysis_sha256"),
+    )
+    if not all(
+        isinstance(value, str)
+        for value in (image, component, provider, path, digest, analysis_digest)
+    ):
+        raise ValueError("invalid project firmware link identity")
+    assert isinstance(image, str) and isinstance(component, str) and isinstance(provider, str)
+    assert isinstance(path, str) and isinstance(digest, str) and isinstance(analysis_digest, str)
+    if workspace.root.resolve() != saved.firmware.resolve():
+        raise ValueError("firmware workspace changed; reload the named project")
+    if "--source" in args[3:] and (project is None or project.to_json() != saved.snapshot):
+        raise ValueError("source access requires the matching active transferred project")
+    original = _correlate([image, component, provider, *args[1:]], workspace, project)
+    if original.artifacts[0].sha256 != digest or original.artifacts[1].sha256 != analysis_digest:
+        raise ValueError("project firmware analysis changed during correlation")
+    if current_project_firmware_link(saved, link_id, require_analysis=True) != link:
+        raise ValueError("project firmware association changed during correlation")
+    return ProjectElfAnalysisEvidence(
+        original.kind,
+        f"project {saved.name}, link {link_id}: {original.source}",
+        (*original.artifacts, AuditArtifact(component, f"project ELF: {path}", digest)),
+        original.limitation + "; project association does not verify target or source provenance",
+        original.location,
+        original.elf,
+        saved.name,
+        link_id,
+    )
+
+
+def _threat_model(models: tuple[ThreatModel, ...], model_id: str, version: str) -> ThreatModel:
+    number = int(version)
+    selected = next(
+        (model for model in models if model.model_id == model_id and model.version == number),
+        None,
+    )
+    if selected is None:
+        raise ValueError("unknown threat model revision")
+    return selected
+
+
+def _recorded_threat_model(model: ThreatModel) -> str:
+    return json.dumps({"status": "recorded", "model": asdict(model)}, indent=2)
+
+
+def _threat_command(path: Path, project: AuditProject, args: list[str]) -> str:
+    match args:
+        case ["create", model_id, name, rtos, directory] | [
+            "create",
+            model_id,
+            name,
+            rtos,
+            directory,
+            "--compromised-applications",
+        ]:
+            description, declaration, digest = _project_declaration(rtos, directory)
+            model = project_threat_model(
+                model_id,
+                name,
+                rtos,
+                description,
+                compromised_applications=len(args) == 6,
+            )
+            model = replace(model, declaration_name=declaration, declaration_sha256=digest)
+            store.save_threat_model(path, model, 0, expected_project=project)
+            return _recorded_threat_model(model)
+        case ["list"]:
+            models = store.load_threat_models(path)
+            return json.dumps(
+                [
+                    {"id": item.model_id, "version": item.version, "name": item.name}
+                    for item in models
+                ],
+                indent=2,
+            )
+        case ["show", model_id, version]:
+            model = _threat_model(store.load_threat_models(path), model_id, version)
+            applications = {
+                item.name: item for item in model.components if item.kind == "application"
+            }
+            return json.dumps(
+                {
+                    "model": asdict(model),
+                    "task_assumptions": [
+                        {
+                            "task": task.task,
+                            "application": task.application,
+                            "trust": applications[task.application].trust,
+                            "controllability": applications[task.application].controllability,
+                            "basis": "auditor-declared assignment; not verified",
+                        }
+                        for task in model.tasks
+                    ],
+                    "limitation": "Assumptions only; no task identity or compromise verified.",
+                },
+                indent=2,
+            )
+        case ["set", model_id, version, kind, component, trust, controllability]:
+            model = _threat_model(store.load_threat_models(path), model_id, version)
+            selected = ComponentAssumption(
+                component, kind, Trust(trust), Controllability(controllability)
+            )
+            if not any((item.kind, item.name) == (kind, component) for item in model.components):
+                raise ValueError("unknown threat model component")
+            components = tuple(
+                selected if (item.kind, item.name) == (kind, component) else item
+                for item in model.components
+            )
+            updated = replace(model, version=model.version + 1, components=components)
+        case ["bind-task", model_id, version, task, application]:
+            model = _threat_model(store.load_threat_models(path), model_id, version)
+            assignment = TaskAssignment(task, application)
+            tasks = tuple(item for item in model.tasks if item.task != task) + (assignment,)
+            updated = replace(model, version=model.version + 1, tasks=tasks)
+        case ["unbind-task", model_id, version, task]:
+            model = _threat_model(store.load_threat_models(path), model_id, version)
+            if not any(item.task == task for item in model.tasks):
+                raise ValueError("unknown task assignment")
+            updated = replace(
+                model,
+                version=model.version + 1,
+                tasks=tuple(item for item in model.tasks if item.task != task),
+            )
+        case ["duplicate", model_id, version, new_id, name]:
+            model = _threat_model(store.load_threat_models(path), model_id, version)
+            updated = replace(model, model_id=new_id, name=name, version=1)
+            store.save_threat_model(path, updated, 0, expected_project=project)
+            return _recorded_threat_model(updated)
+        case _:
+            raise ValueError(HELP)
+    store.save_threat_model(path, updated, model.version, expected_project=project)
+    return _recorded_threat_model(updated)
+
+
 def _identity(
     image_id: str,
     component: str,
@@ -463,7 +680,7 @@ def _identity(
     if dossier is None:
         raise ValueError("start an audit dossier before attaching an identity result")
     metadata, events = dossier
-    image = next((item for item in workspace.list_images() if item.image_id == image_id), None)
+    image = workspace.get_image(image_id)
     if image is None:
         raise ValueError("unknown firmware image")
     if len(image.manifest["artifacts"]) != 1 or image.manifest["artifacts"][0]["format"] != "elf":
@@ -576,7 +793,7 @@ def _identity(
 
 
 class ProductSession:
-    """Hold the currently selected product separately from the conversation journal."""
+    """Operate on the product journal of the selected dashboard project."""
 
     def __init__(self) -> None:
         """Start without a selected product."""
@@ -604,6 +821,13 @@ class ProductSession:
             data["record"] = json.loads(json.dumps(asdict(project.records[-1])))
         return data
 
+    async def select_project(self, project: SavedProject) -> None:
+        """Select the product journal of a validated named project."""
+        async with self._lock:
+            path = project.database.resolve()
+            product = await asyncio.to_thread(store.load, path)
+            self._active = path, product
+
     async def execute(
         self,
         args: list[str],
@@ -611,10 +835,15 @@ class ProductSession:
         workspace: FirmwareWorkspace,
         client: RpcRequester,
         dossier: tuple[JsonObject, list[JsonObject]] | None = None,
+        *,
+        expected_path: Path | None = None,
+        saved_project: SavedProject | None = None,
     ) -> str:
         """Serialize operator commands and prevent cross-product writes."""
         async with self._lock:
-            return await self._execute(args, audit, workspace, client, dossier)
+            if expected_path is not None and self.path != expected_path:
+                raise ValueError("product changed; reopen the project tab before continuing")
+            return await self._execute(args, audit, workspace, client, dossier, saved_project)
 
     async def _execute(
         self,
@@ -623,31 +852,20 @@ class ProductSession:
         workspace: FirmwareWorkspace,
         client: RpcRequester,
         dossier: tuple[JsonObject, list[JsonObject]] | None,
+        saved_project: SavedProject | None,
     ) -> str:
         match args:
             case [] | ["help"]:
                 return HELP
-            case ["close"]:
-                self._active = None
-                audit.product_coverage = None
-                audit.product_tools = None
-                return "Product closed"
-            case ["create", filename, _, _] | ["open", filename]:
-                path = Path(filename).expanduser().resolve()
-                if args[0] == "create":
-                    project = AuditProject(args[2], args[3])
-                    await asyncio.to_thread(store.create, path, project)
-                else:
-                    project = await asyncio.to_thread(store.load, path)
-                self._active = path, project
-                audit.product_coverage = None
-                audit.product_tools = None
-                return f"{project.name} {project.version}: revision {len(project.records)}"
+            case ["create" | "open" | "close", *_]:
+                raise ValueError("use project --create or project --load to select a project")
         if self._active is None:
-            raise ValueError("use audit product create or open first")
+            raise ValueError("use project --create or project --load first")
         path, project = self._active
         action: AuditAction
         match args:
+            case ["threat", *params]:
+                return await asyncio.to_thread(_threat_command, path, project, params)
             case ["attach", "target", label]:
                 action = _target(await audit.refresh(client), label)
             case ["attach", "project" | "sources" as kind]:
@@ -655,6 +873,18 @@ class ProductSession:
             case ["attach", "identity", image_id, component, sequence]:
                 action = await asyncio.to_thread(
                     _identity, image_id, component, int(sequence), workspace, dossier
+                )
+            case ["attach", "project-firmware", link_id]:
+                if saved_project is None or saved_project.database.resolve() != path:
+                    raise ValueError("selected named project changed; reload it before continuing")
+                action = await asyncio.to_thread(
+                    _project_firmware_evidence, saved_project, int(link_id)
+                )
+            case ["attach", "project-correlate", *params]:
+                if saved_project is None or saved_project.database.resolve() != path:
+                    raise ValueError("selected named project changed; reload it before continuing")
+                action = await asyncio.to_thread(
+                    _project_correlate, saved_project, params, workspace, audit.project
                 )
             case ["attach", *params]:
                 action = await asyncio.to_thread(_local, params, workspace, audit.project)

@@ -44,7 +44,7 @@ from silicore_dashboard.llm.orchestrator import AgentBudget, RunOutcome
 from silicore_dashboard.llm.registry import default_registry
 from silicore_dashboard.llm.scripted import ScriptedProvider
 from silicore_dashboard.llm.store import ContextStore, EntryKind
-from test_audit import _loaded
+from test_audit import _loaded, _select_product
 from test_llm_agent_cli import _context
 
 _LANGUAGE_ID = "ARM:LE:32:v7"
@@ -170,9 +170,10 @@ def test_product_attaches_only_verified_analysis(tmp_path: Path) -> None:
     app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=root)
     app._append_output = Mock()
     report = tmp_path / "product.json"
+    db = tmp_path / "product" / "project.sqlite"
 
     async def run() -> None:
-        await app._execute_audit_command(f'audit product create "{tmp_path}/db" product v1')
+        await _select_product(app, db, create=True)
         await app._execute_audit_command(f"audit product attach firmware {image.image_id} app")
         command = f"audit product attach analysis {image.image_id} app ghidra"
         await app._execute_audit_command(command)
@@ -218,14 +219,14 @@ def test_product_instruction_evidence_reopens_with_svd_and_finding(tmp_path: Pat
         <peripherals><peripheral><name>GPIOA</name><baseAddress>0x40000000</baseAddress>
         <registers><register><name>ODR</name><addressOffset>0x14</addressOffset>
         <size>32</size></register></registers></peripheral></peripherals></device>""")
-    db = tmp_path / "product.sqlite"
+    db = tmp_path / "product" / "project.sqlite"
     report = tmp_path / "report.json"
     app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=root)
     app._append_output = Mock()
 
     async def run() -> None:
         execute = app._execute_audit_command
-        await execute(f'audit product create "{db}" device v1')
+        await _select_product(app, db, create=True)
         command = f"audit product attach instruction {image.image_id} app ghidra"
         with pytest.raises(ValueError, match="instruction"):
             await execute(f"{command} 0x8001000 0x8001002")
@@ -234,8 +235,7 @@ def test_product_instruction_evidence_reopens_with_svd_and_finding(tmp_path: Pat
             "audit product note analysis 1 reviewer probable medium high "
             '"Review required" "Unknown" "Static only" "Inspect source"'
         )
-        await execute("audit product close")
-        await execute(f'audit product open "{db}"')
+        await _select_product(app, db)
         await execute("audit product observation 2")
         observation = json.loads(app._append_output.call_args.args[0])
         evidence = observation["evidence"]["action"]
@@ -296,7 +296,7 @@ def test_product_correlates_instruction_with_dwarf_and_authorized_source(
     app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
     app._append_output = Mock()
     app._audit.set_project(_loaded(tmp_path))
-    db = tmp_path / "product.sqlite"
+    db = tmp_path / "product" / "project.sqlite"
     original_digest = hashlib.sha256(source.read_bytes()).hexdigest()
     (tmp_path / "links").mkdir()
     (tmp_path / "links" / "example.c").symlink_to(source)
@@ -307,7 +307,7 @@ def test_product_correlates_instruction_with_dwarf_and_authorized_source(
         <size>32</size></register></registers></peripheral></peripherals></device>""")
 
     async def run() -> None:
-        await app._execute_audit_command(f'audit product create "{db}" device v1')
+        await _select_product(app, db, create=True)
         command = (
             f"audit product attach correlate {image.image_id} app ghidra {start:#x} {address:#x}"
         )
@@ -318,8 +318,7 @@ def test_product_correlates_instruction_with_dwarf_and_authorized_source(
         await app._execute_audit_command(f'{command} --source example.c --svd "{svd}"')
         source.write_text("changed source; correspondence with the ELF is not proven\n")
         await app._execute_audit_command(f'{command} --source example.c --svd "{svd}"')
-        await app._execute_audit_command("audit product close")
-        await app._execute_audit_command(f'audit product open "{db}"')
+        await _select_product(app, db)
         project = product_store.load(db)
         evidence = project.report()["history"][0]["action"]
         assert "answer" in evidence["elf"]["symbols"]
@@ -470,15 +469,14 @@ def test_product_identity_attachment_from_real_session_journal(tmp_path: Path) -
     )
     _, events = journal.read_audit()
     sequence = next(e["sequence"] for e in events if e["kind"] == "llm_tool_result")
-    db = tmp_path / "product.sqlite"
+    db = tmp_path / "product" / "project.sqlite"
 
     async def run() -> None:
-        await app._execute_audit_command(f'audit product create "{db}" device v1')
+        await _select_product(app, db, create=True)
         await app._execute_audit_command(
             f"audit product attach identity {image.image_id} app {sequence}"
         )
-        await app._execute_audit_command("audit product close")
-        await app._execute_audit_command(f'audit product open "{db}"')
+        await _select_product(app, db)
 
     try:
         asyncio.run(run())
@@ -1173,9 +1171,7 @@ def test_ghidra_opens_hidden_workspace_through_temporary_alias(
         "conflicting-variant",
     ],
 )
-def test_ghidra_recognizes_only_plausible_cortex_m_dump_vectors(
-    tmp_path: Path, case: str
-) -> None:
+def test_ghidra_recognizes_only_plausible_cortex_m_dump_vectors(tmp_path: Path, case: str) -> None:
     image = _raw_image(FirmwareWorkspace(tmp_path / "workspace"), tmp_path)
     image.manifest["origin"] = {"kind": "target-dump"}
     image.manifest["target"] = {
@@ -1214,9 +1210,7 @@ def test_ghidra_recognizes_only_plausible_cortex_m_dump_vectors(
 
 
 @pytest.mark.parametrize("failure", ["overlap", "disassemble", "create"])
-def test_ghidra_reset_seed_reports_failures(
-    pyghidra_api: SimpleNamespace, failure: str
-) -> None:
+def test_ghidra_reset_seed_reports_failures(pyghidra_api: SimpleNamespace, failure: str) -> None:
     program = Mock()
     manager = program.getFunctionManager.return_value
     manager.getFunctionAt.return_value = None
@@ -1581,7 +1575,9 @@ def test_dashboard_resolves_indirect_references_without_agent(tmp_path: Path) ->
     asyncio.run(app.execute_command(f"firmware resolve-indirect {image.image_id}"))
 
     assert (image.directory / "analysis" / "ghidra-indirect-v1.json").is_file()
-    assert any("unresolved_expressions" in call.args[0] for call in app._append_output.call_args_list)
+    assert any(
+        "unresolved_expressions" in call.args[0] for call in app._append_output.call_args_list
+    )
 
 
 def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
@@ -1854,13 +1850,10 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     outside_result.write_text(json.dumps(result), encoding="utf-8")
     app._append_output.reset_mock()
     asyncio.run(
-        app.execute_command(
-            f"firmware correlate {image.image_id} {outside_result} {svd_path}"
-        )
+        app.execute_command(f"firmware correlate {image.image_id} {outside_result} {svd_path}")
     )
     assert any(
-        call.kwargs.get("error") is True
-        and "RESULT_FILE must name a file inside" in call.args[0]
+        call.kwargs.get("error") is True and "RESULT_FILE must name a file inside" in call.args[0]
         for call in app._append_output.call_args_list
     )
 
@@ -1880,10 +1873,13 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
             f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08001000"
         )
     )
-    assert sum(
-        call.kwargs.get("error") is True and "digest does not match" in call.args[0]
-        for call in app._append_output.call_args_list
-    ) == 2
+    assert (
+        sum(
+            call.kwargs.get("error") is True and "digest does not match" in call.args[0]
+            for call in app._append_output.call_args_list
+        )
+        == 2
+    )
     agent_request.assert_not_awaited()
 
 

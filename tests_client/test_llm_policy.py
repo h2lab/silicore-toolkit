@@ -80,6 +80,23 @@ def test_product_observation_requires_approval_and_respects_prohibition() -> Non
     )
 
 
+def test_linked_functions_require_approval_and_respect_underlying_prohibition() -> None:
+    call = ToolCall("functions", "project_firmware_functions", {"link_id": 1})
+    assert (
+        ProtectionPolicy().evaluate(_plan(call), _context()).outcome
+        is PolicyOutcome.REQUIRE_APPROVAL
+    )
+    for denied in ("project_firmware_functions", "firmware_functions", "project_details"):
+        assert (
+            ProtectionPolicy(
+                denied_tools=(denied,), firmware_enabled=True, firmware_analysis_enabled=True
+            )
+            .evaluate(_plan(call), _context())
+            .outcome
+            is PolicyOutcome.DENY
+        )
+
+
 def test_firmware_acquisition_obeys_approvals_and_memory_prohibitions() -> None:
     candidates = ToolCall("c", "firmware_dump_candidates", {})
     dump = ToolCall(

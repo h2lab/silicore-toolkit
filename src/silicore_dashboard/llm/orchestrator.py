@@ -710,7 +710,11 @@ class AgentOrchestrator:
             masked = [self._redactor.result(result) for result in results]
             self._notify_redactions(sum(count for _, count in masked))
             results = tuple(result for result, _ in masked)
-        project_ids = {call.call_id for call in calls if call.name == "project_details"}
+        project_ids = {
+            call.call_id
+            for call in calls
+            if call.name in ("project_details", "project_firmware_functions")
+        }
         composite_ids = {
             call.call_id
             for call in calls

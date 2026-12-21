@@ -4,6 +4,7 @@
 """Local, provider-independent conversation journal backed by SQLite."""
 
 from dataclasses import asdict, dataclass
+from contextlib import closing
 from datetime import datetime, timezone
 from enum import StrEnum, auto
 import json
@@ -85,6 +86,73 @@ _CONCLUSION_SCHEMA = (
 
 class StoreError(RuntimeError):
     """The database schema or stored conversation data is incompatible or invalid."""
+
+
+def import_journal(source: Path, destination: Path) -> None:
+    """Copy a legacy conversation journal into an empty managed journal.
+
+    The source is read-only and both databases are held in transactions during
+    the copy. Existing destination conversations, audits or annotations are
+    never merged or replaced.
+    """
+    if source.resolve() == destination.resolve() or (
+        source.exists() and destination.exists() and source.samefile(destination)
+    ):
+        raise ValueError("source and destination must be different databases")
+    tables = (
+        ("sessions", 1),
+        ("contexts", 1),
+        ("entries", 1),
+        ("audits", 2),
+        ("audit_events", 2),
+        ("reverse_symbols", 3),
+        ("firmware_conclusions", 4),
+    )
+    with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as old:
+        old.execute("PRAGMA foreign_keys = ON")
+        old.execute("PRAGMA trusted_schema = OFF")
+        old.execute("BEGIN")
+        application = old.execute("PRAGMA application_id").fetchone()[0]
+        version = old.execute("PRAGMA user_version").fetchone()[0]
+        if application != _APPLICATION_ID or version not in (1, 2, 3, 4):
+            raise StoreError("unsupported source conversation database")
+        if old.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise StoreError("source conversation database failed integrity check")
+        if old.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise StoreError("source conversation database has broken references")
+        with ContextStore(destination, require_existing=True) as target:
+            db = target._connection
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS dashboard_project_imports_v1 "
+                    "(kind TEXT PRIMARY KEY, source TEXT NOT NULL)"
+                )
+                if db.execute(
+                    "SELECT 1 FROM dashboard_project_imports_v1 WHERE kind = 'llm'"
+                ).fetchone():
+                    raise StoreError("destination conversation journal is not empty")
+                for table, _ in tables:
+                    if db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None:
+                        raise StoreError("destination conversation journal is not empty")
+                for table, introduced in tables:
+                    if version < introduced:
+                        continue
+                    old_columns = [row[1] for row in old.execute(f"PRAGMA table_info({table})")]
+                    new_columns = [row[1] for row in db.execute(f"PRAGMA table_info({table})")]
+                    if not old_columns or old_columns != new_columns:
+                        raise StoreError(f"unsupported source table: {table}")
+                    placeholders = ", ".join("?" for _ in old_columns)
+                    db.executemany(
+                        f"INSERT INTO {table} VALUES ({placeholders})",
+                        old.execute(f"SELECT * FROM {table}"),
+                    )
+                if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise StoreError("imported conversation database has broken references")
+                db.execute(
+                    "INSERT INTO dashboard_project_imports_v1 VALUES ('llm', ?)",
+                    (str(source.resolve()),),
+                )
 
 
 class EntryKind(StrEnum):
@@ -220,11 +288,14 @@ class ContextStore:
     Callers supply the path and must protect the containing directory.
     """
 
-    def __init__(self, path: str | Path) -> None:
-        """Open or migrate a conversation database."""
+    def __init__(self, path: str | Path, *, require_existing: bool = False) -> None:
+        """Open or migrate a conversation database, optionally requiring an existing file."""
         self._active_audit: str | None = None
         self._writer = uuid4().hex
-        self._connection = sqlite3.connect(path, isolation_level="IMMEDIATE")
+        connection_path = Path(path).resolve().as_uri() + "?mode=rw" if require_existing else path
+        self._connection = sqlite3.connect(
+            connection_path, uri=require_existing, isolation_level="IMMEDIATE"
+        )
         self._connection.row_factory = sqlite3.Row
         try:
             self._connection.execute("PRAGMA foreign_keys = ON")
@@ -232,6 +303,21 @@ class ContextStore:
         except (sqlite3.Error, StoreError):
             self._connection.close()
             raise
+
+    def has_data(self) -> bool:
+        """Return whether the journal contains conversations, audits or annotations."""
+        for table in (
+            "sessions",
+            "contexts",
+            "entries",
+            "audits",
+            "audit_events",
+            "reverse_symbols",
+            "firmware_conclusions",
+        ):
+            if self._connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+                return True
+        return False
 
     def _initialize(self) -> None:
         with self._connection:

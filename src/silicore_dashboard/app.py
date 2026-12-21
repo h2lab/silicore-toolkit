@@ -97,9 +97,17 @@ from .llm.rendering import (
     describe_usage,
     printable,
 )
-from .llm.store import ContextStore, StoreError
+from .llm.store import ContextStore, StoreError, import_journal
 from .llm.skills import SkillBrowser
 from .project import load_project, supported_project_types
+from .project_firmware import (
+    import_project_firmware,
+    link_project_firmware,
+    project_firmware_functions,
+    project_firmware_inventory,
+)
+from .projects import Projects, SavedProject
+from .project_screen import ProjectPanel
 from .rpc import JsonRpcClient, RpcError
 from .reverse_screen import ReversePanel
 from .workspace import download_workspace_file, validate_workspace_filename
@@ -488,6 +496,8 @@ class SilicoreDashboardApp(App[None]):
         self._firmware_agent_calls: dict[str, str] = {}
         self._audit = AuditContextManager()
         self._product = ProductSession()
+        self._projects = Projects()
+        self._saved_project: SavedProject | None = None
         self._agent_settings = agent
         self._audit_journal: ContextStore | None = None
         self._audit_transition = False
@@ -504,6 +514,7 @@ class SilicoreDashboardApp(App[None]):
                 audit=self._audit,
                 firmware_workspace=self._firmware_workspace,
                 analysis_provider=self._analysis_provider,
+                saved_project=lambda: self._saved_project,
             )
         )
         self._connected = False
@@ -614,7 +625,17 @@ class SilicoreDashboardApp(App[None]):
                     self._agent_settings is not None and self._agent_settings.store_path is not None
                 )
                 yield ReversePanel(
-                    self._firmware_workspace, skills, self.client, journal, persistent
+                    self._firmware_workspace,
+                    skills,
+                    self.client,
+                    journal,
+                    persistent,
+                    project_command=self._project_form_command,
+                    project_context=lambda: self._audit.project,
+                    product_path=lambda: self._product.path,
+                    project_manage=self._project_management_form,
+                    saved_project=lambda: self._saved_project,
+                    project_changing=lambda: self._audit_transition,
                 )
             with Vertical(id="target-column"):
                 yield Static("TARGET INFORMATION", classes="panel-title")
@@ -710,10 +731,20 @@ class SilicoreDashboardApp(App[None]):
         """Refresh firmware images and keep central tabs visible when panels are stacked."""
         if event.tabbed_content.id != "central-tabs":
             return
+        self.query_one("#reverse-status", Static).display = event.pane.id != "project-tab"
+        self.query_one("#reverse-link-context", Static).display = self.query_one(
+            ReversePanel
+        ).has_linked_review and event.pane.id not in {"project-tab", "central-output"}
         if event.pane.id == "reverse-tab-image":
             self.run_worker(
                 self.query_one(ReversePanel).refresh_images(),
                 group="reverse-refresh",
+                exclusive=True,
+            )
+        elif event.pane.id == "project-tab":
+            self.run_worker(
+                self.query_one(ProjectPanel).refresh_project(),
+                group="project-refresh",
                 exclusive=True,
             )
         if event.pane.id != "central-output" and self.default_screen.has_class("compact"):
@@ -916,10 +947,11 @@ class SilicoreDashboardApp(App[None]):
 
     async def _agent_command(self, name: str, argument: str = "") -> None:
         local = name in {"/status", "/sessions", "/list", "/tools", "/use"}
+        offline = local or name in {"/cancel", "/end"}
         if not local and self._audit_transition:
             self._append_output("Wait for the audit snapshot to complete", error=True)
             return
-        agent = self._agent if local and self._agent is not None else self._agent_ready()
+        agent = self._agent if offline and self._agent is not None else self._agent_ready()
         if agent is None:
             return
         if not local:
@@ -1151,6 +1183,9 @@ class SilicoreDashboardApp(App[None]):
             }
         )
         local = local or local_firmware
+        local = local or (
+            len(words) > 1 and words[0].lower() == "project" and words[1].startswith("--")
+        )
         if not self._connected and not local:
             self._append_output("Not connected to pyGdbServer", error=True)
             return
@@ -1190,7 +1225,15 @@ class SilicoreDashboardApp(App[None]):
             if await self._execute_project_command(command):
                 project = self._audit.project
                 self._finish_manual(operation, "ok", {} if project is None else project.to_json())
-                await self._audit_checkpoint()
+                arguments = shlex.split(command)
+                if tuple(arguments[1:2]) not in {
+                    ("--firmware",),
+                    ("--firmware-import",),
+                    ("--firmware-link",),
+                    ("--firmware-functions",),
+                    ("--firmware-review",),
+                }:
+                    await self._audit_checkpoint()
                 return
             firmware = await self._execute_firmware_command(command)
             if firmware is not None:
@@ -1206,7 +1249,7 @@ class SilicoreDashboardApp(App[None]):
         except asyncio.CancelledError:
             self._finish_manual(operation, "cancelled", {})
             raise
-        except (AnalysisError, RpcError, OSError, ValueError) as error:
+        except (AnalysisError, RpcError, OSError, ValueError, StoreError, sqlite3.Error) as error:
             self._finish_manual(operation, "error", {"message": str(error)})
             raise
         finally:
@@ -1294,11 +1337,37 @@ class SilicoreDashboardApp(App[None]):
         if name != "project":
             return False
         arguments = shlex.split(command)[1:]
+        if arguments and arguments[0].startswith("--"):
+            output = await self._manage_project(arguments, own_command=True)
+            self._append_output(output)
+            return True
         if len(arguments) not in (2, 4) or (len(arguments) == 4 and arguments[2] != "--workspace"):
             raise ValueError(
                 "Usage: project <path> <type> [--workspace <path>] "
                 f"(types: {', '.join(supported_project_types())})"
             )
+        if (
+            self._audit_transition
+            or self._manual_running > 1
+            or self._agent_running
+            or self._core_selecting
+            or (self.is_running and self.query_one(ReversePanel).busy)
+        ):
+            raise StoreError("wait for the current operation before loading an RTOS project")
+        self._audit_transition = True
+        try:
+            await self._transfer_project(arguments)
+        finally:
+            self._audit_transition = False
+        return True
+
+    async def _transfer_project(self, arguments: list[str]) -> None:
+        if self._saved_project is not None and (
+            str(Path(arguments[0]).expanduser().resolve())
+            != self._saved_project.snapshot["local_root"]
+            or arguments[1] != self._saved_project.snapshot["rtos"]
+        ):
+            raise ValueError("the RTOS project does not match the selected dashboard project")
         result = await load_project(
             self.client,
             Path(arguments[0]),
@@ -1306,7 +1375,11 @@ class SilicoreDashboardApp(App[None]):
             progress=self._append_output,
             workspace=Path(arguments[3]) if len(arguments) == 4 else None,
         )
-        self._audit.set_project(result)
+        context = self._audit.set_project(result)
+        if self._saved_project is not None:
+            self._saved_project = await asyncio.to_thread(
+                self._projects.update, self._saved_project, context
+            )
         tasks = ", ".join(result.task_names) or "none"
         self._append_output(
             f"Loaded {result.rtos} project {result.local_root} ({len(result.files)} files)"
@@ -1322,7 +1395,224 @@ class SilicoreDashboardApp(App[None]):
             self._append_output(
                 "Audit context changed: use /new so the agent receives the loaded project"
             )
-        return True
+
+    async def _project_management_form(self, args: list[str]) -> str:
+        command = shlex.join(["project", *args])
+        self._append_output(f"› {command}")
+        try:
+            result = await self._manage_project(args)
+            self._append_output(result)
+            return result
+        except (OSError, ValueError, StoreError, sqlite3.Error) as error:
+            self._append_output(str(error), error=True)
+            raise
+
+    async def _manage_project(self, args: list[str], *, own_command: bool = False) -> str:
+        if args == ["--list"]:
+            return json.dumps(await asyncio.to_thread(self._projects.list))
+        if args == ["--show"]:
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("load a named project first")
+            return json.dumps(
+                {
+                    "project": saved.name,
+                    "status": "historical snapshot; not verified against the target",
+                    "source_access": "saved authorization is not restored",
+                    "saved_rtos_context": saved.snapshot,
+                },
+                indent=2,
+            )
+        if args[:1] == ["--firmware-review"]:
+            if len(args) not in (2, 3):
+                raise ValueError("Usage: project --firmware-review LINK_ID [FUNCTION_ADDRESS]")
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("load a named project first")
+            if not self.is_running:
+                raise ValueError("opening a review requires the dashboard interface")
+            panel = self.query_one(ReversePanel)
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or panel.busy
+            ):
+                raise StoreError("wait for the current operation before opening project firmware")
+            link_id = int(args[1])
+            address = int(args[2], 0) if len(args) == 3 else None
+            operation = self._begin_manual(shlex.join(["project", *args]))
+            self._manual_running += 1
+            try:
+                result = await panel.open_project_firmware(saved, link_id, address)
+            except asyncio.CancelledError:
+                self._finish_manual(operation, "cancelled", {})
+                raise
+            except (AnalysisError, OSError, ValueError, StoreError, sqlite3.Error) as error:
+                self._finish_manual(operation, "error", {"message": str(error)})
+                raise
+            finally:
+                self._manual_running -= 1
+            self._finish_manual(operation, "ok", {"project_firmware_review": result})
+            return json.dumps(result, indent=2)
+        if args[:1] in (
+            ["--firmware"],
+            ["--firmware-import"],
+            ["--firmware-link"],
+            ["--firmware-functions"],
+        ):
+            if args[0] == "--firmware" and len(args) != 1:
+                raise ValueError("Usage: project --firmware")
+            if args[0] == "--firmware-import" and len(args) != 4:
+                raise ValueError("Usage: project --firmware-import KIND COMPONENT ARTIFACT")
+            if args[0] == "--firmware-link" and len(args) not in (5, 6):
+                raise ValueError(
+                    "Usage: project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]"
+                )
+            if args[0] == "--firmware-functions" and len(args) not in (2, 3):
+                raise ValueError("Usage: project --firmware-functions LINK_ID [OFFSET]")
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("load a named project first")
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or (self.is_running and self.query_one(ReversePanel).busy)
+            ):
+                raise StoreError("wait for the current operation before accessing project firmware")
+            self._audit_transition = True
+            try:
+                if args[0] == "--firmware":
+                    result = await asyncio.to_thread(project_firmware_inventory, saved)
+                elif args[0] == "--firmware-import":
+                    operation = self._begin_manual(shlex.join(["project", *args]))
+                    try:
+                        result = await asyncio.to_thread(
+                            import_project_firmware, saved, args[1], args[2], args[3]
+                        )
+                    except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                        self._finish_manual(operation, "error", {"message": str(error)})
+                        raise
+                    self._finish_manual(operation, "ok", {"project_firmware_import": result})
+                elif args[0] == "--firmware-functions":
+                    offset = int(args[2]) if len(args) == 3 else 0
+                    operation = self._begin_manual(shlex.join(["project", *args]))
+                    try:
+                        result = await asyncio.to_thread(
+                            project_firmware_functions, saved, int(args[1]), offset
+                        )
+                    except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                        self._finish_manual(operation, "error", {"message": str(error)})
+                        raise
+                    self._finish_manual(operation, "ok", {"project_firmware_functions": result})
+                else:
+                    provider = args[5] if len(args) == 6 else None
+                    operation = self._begin_manual(shlex.join(["project", *args]))
+                    try:
+                        result = await asyncio.to_thread(
+                            link_project_firmware,
+                            saved,
+                            args[1],
+                            args[2],
+                            args[3],
+                            args[4],
+                            provider,
+                        )
+                    except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                        self._finish_manual(operation, "error", {"message": str(error)})
+                        raise
+                    self._finish_manual(
+                        operation, "ok", {"project_firmware": {"project": saved.name, **result}}
+                    )
+                return json.dumps(result, indent=2)
+            finally:
+                self._audit_transition = False
+        if len(args) == 2 and args[0] == "--import-llm":
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("load a named project before importing a journal")
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or (self.is_running and self.query_one(ReversePanel).busy)
+            ):
+                raise StoreError("wait for the current operation before importing")
+            if self._audit_journal is not None and self._audit_journal.active_audit is not None:
+                raise StoreError("stop the audit dossier before importing")
+            if self._agent is not None:
+                self._agent.check_project_switch()
+            self._audit_transition = True
+            try:
+                source = Path(args[1]).expanduser()
+                await asyncio.to_thread(import_journal, source, saved.database)
+                return f"Imported {source} into project {saved.name}"
+            finally:
+                self._audit_transition = False
+        if len(args) not in (2, 3) or args[0] not in {"--create", "--load"}:
+            raise ValueError(
+                "Usage: project --list | --show | --load NAME | --create NAME VERSION | "
+                "--import-llm FILE | --firmware | "
+                "--firmware-import KIND COMPONENT ARTIFACT | "
+                "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
+                "--firmware-functions LINK_ID [OFFSET] | "
+                "--firmware-review LINK_ID [FUNCTION_ADDRESS]"
+            )
+        if (args[0] == "--load" and len(args) != 2) or (args[0] == "--create" and len(args) != 3):
+            raise ValueError("Usage: project --list | --load NAME | --create NAME VERSION")
+        if (
+            self._audit_transition
+            or self._manual_running > int(own_command)
+            or self._agent_running
+            or self._core_selecting
+            or (self.is_running and self.query_one(ReversePanel).busy)
+        ):
+            raise StoreError("wait for the current operation before switching projects")
+        if self._audit_journal is not None and self._audit_journal.active_audit is not None:
+            raise StoreError("stop the audit dossier before switching projects")
+        if self._agent is not None:
+            self._agent.check_project_switch()
+        self._audit_transition = True
+        try:
+            if args[0] == "--create":
+                project = self._audit.project
+                if project is None:
+                    raise ValueError("load an RTOS project before creating a dashboard project")
+                saved = await asyncio.to_thread(self._projects.create, args[1], args[2], project)
+            else:
+                saved = await asyncio.to_thread(self._projects.load, args[1])
+            # Validate the conversation schema before changing the current product.
+            with ContextStore(saved.database, require_existing=True):
+                pass
+            replacement = ProductSession()
+            await replacement.select_project(saved)
+            if self._agent is not None:
+                self._agent.select_project_store(saved.database)
+            self._product = replacement
+            self._audit.product_coverage = None
+            self._audit.product_tools = None
+            self._audit_journal = None
+            self._saved_project = saved
+            self._firmware_workspace.root = saved.firmware
+            self._firmware_candidates.clear()
+            if args[0] == "--load":
+                self._audit.clear_project()
+            if self.is_running:
+                panel = self.query_one(ReversePanel)
+                await panel.project_changed()
+            return (
+                f"Project {saved.name}: {saved.database}\n"
+                "Saved RTOS context is historical; reload it into GDB and reauthorize source "
+                "access explicitly. Artifact identity is not verified against the target."
+                if args[0] == "--load"
+                else f"Project {saved.name}: {saved.database}"
+            )
+        finally:
+            self._audit_transition = False
 
     async def _execute_firmware_command(self, command: str) -> JsonObject | None:
         """Import, list or explicitly acquire a firmware image."""
@@ -1848,7 +2138,18 @@ class SilicoreDashboardApp(App[None]):
             "suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]"
         )
 
-    async def _execute_product_command(self, command: str, args: list[str]) -> None:
+    async def _project_form_command(self, args: list[str], expected_path: Path | None) -> str:
+        command = shlex.join(["audit", "product", *args])
+        self._append_output(f"› {command}")
+        try:
+            return await self._execute_product_command(command, args, expected_path=expected_path)
+        except (AnalysisError, RpcError, OSError, ValueError, StoreError, sqlite3.Error) as error:
+            self._append_output(str(error), error=True)
+            raise
+
+    async def _execute_product_command(
+        self, command: str, args: list[str], *, expected_path: Path | None = None
+    ) -> str:
         if self._audit_transition:
             raise StoreError("wait for the audit snapshot to complete")
         journal = self._audit_journal
@@ -1866,7 +2167,13 @@ class SilicoreDashboardApp(App[None]):
                 else None
             )
             result = await self._product.execute(
-                args, self._audit, self._firmware_workspace, self.client, dossier
+                args,
+                self._audit,
+                self._firmware_workspace,
+                self.client,
+                dossier,
+                expected_path=expected_path,
+                saved_project=self._saved_project,
             )
         except asyncio.CancelledError:
             self._finish_manual(operation, "cancelled", {})
@@ -1876,9 +2183,10 @@ class SilicoreDashboardApp(App[None]):
             raise
         else:
             if recording:
-                data = self._product.checkpoint(full=args[:1] in (["open"], ["create"]))
+                data = self._product.checkpoint()
                 self._finish_manual(operation, "ok", {"product_audit": data, "output": result})
             self._append_output(result)
+            return result
         finally:
             self._manual_running -= 1
 
@@ -2200,8 +2508,24 @@ def _help_text(
             "    Zephyr: --workspace explicitly authorizes only build-declared source trees "
             "inside that client workspace; source disclosure still requires provider consent."
         ),
+        Text(
+            "  project --create NAME VERSION  Create a named project from the loaded RTOS project."
+        ),
+        Text("  project --list | --show | --load NAME  List, inspect and reopen projects offline."),
+        Text("  project --firmware  List project ELF candidates and saved firmware links."),
+        Text(
+            "  project --firmware-import KIND COMPONENT ARTIFACT  "
+            "Import one declared ELF without analyzing or linking it."
+        ),
+        Text(
+            "  project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]  "
+            "Link a matching ELF and optional analysis."
+        ),
+        Text("  project --firmware-functions LINK_ID [OFFSET]  List linked analysis functions."),
+        Text("  project --import-llm FILE  Import an old conversation journal explicitly."),
+        Text("    Reopened RTOS context is historical; reloading it does not verify the target."),
         Text("  audit [FILE]  Show the audit context; optionally save it as JSON to a local FILE."),
-        Text("    audit start TITLE | status | resume ID | stop  Manage a dossier (--llm-store)."),
+        Text("    audit start TITLE | status | resume ID | stop  Manage a persistent dossier."),
         Text("    audit product help  Manage local product evidence and human reviews."),
         Text("    audit --export FILE [--id ID] [--raw]  Export a validated JSON dossier."),
         Text(

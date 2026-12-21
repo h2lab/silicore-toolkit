@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 from textual.widgets import Input, Select, Static
 
-from silicore_dashboard.audit import AuditContextManager
+from silicore_dashboard.audit import AuditContextManager, ProjectContext
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
 from silicore_dashboard.llm.approval_panel import ApprovalPanel
@@ -68,11 +68,12 @@ from silicore_dashboard.llm.provider import (
 from silicore_dashboard.llm.project.details import MAX_PROJECT_DETAILS_BYTES
 from silicore_dashboard.llm.recollection import RECOLLECTION_HEADER
 from silicore_dashboard.llm.scripted import ScriptedSession, ScriptedTurn
-from silicore_dashboard.llm.store import ContextStore, EntryKind
+from silicore_dashboard.llm.store import ContextStore, EntryKind, StoreError
 from silicore_dashboard.llm.tools import ToolCatalogue
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.metrics import JsonlMetricsRecorder
 from silicore_dashboard.project import LoadedProject, ProjectArtifact
+from silicore_dashboard.projects import Projects
 from silicore_dashboard.rpc import JsonRpcClient
 from pyGdbToolkit.shared.rtos import ProjectDescription
 from agent_harness import AgentApp, type_agent, until
@@ -200,6 +201,68 @@ async def _controller(
         sink=recorder.events.append,
         session_ids=session_ids,
     )
+
+
+def test_switch_project_journals_preserves_sessions_and_guards_active_audits(
+    tmp_path: Path,
+) -> None:
+    paths = (tmp_path / "a.sqlite", tmp_path / "b.sqlite")
+    for path in paths:
+        with ContextStore(path):
+            pass
+    recorder = Recorder()
+    controller = AgentController(
+        AgentSettings(TrackedProvider()),
+        JsonRpcClient("ws://127.0.0.1:1"),
+        approver=recorder.approver,
+        sink=recorder.events.append,
+    )
+    controller.select_project_store(paths[0])
+    controller.conversation_store().create_session("a", "scripted", _context())
+    controller._session = OpenedSession("active", _context())
+    with pytest.raises(StoreError, match="end the agent session"):
+        controller.select_project_store(paths[1])
+    controller._session = None
+    controller.audit_store().start_audit("active", {})
+    with pytest.raises(StoreError, match="stop the audit"):
+        controller.select_project_store(paths[1])
+    controller.audit_store().stop_audit({})
+    controller.select_project_store(paths[1])
+    assert controller.sessions() == ()
+    controller.select_project_store(paths[0])
+    assert controller.sessions()[0].session_id == "a"
+    asyncio.run(controller.close())
+
+
+def test_offline_project_loading_switches_agent_history(tmp_path: Path) -> None:
+    projects = Projects(tmp_path / "projects")
+    context = ProjectContext(
+        "camelot", "/local/source", "/old/server", ProjectDescription("demo", "1", ()), (), "then"
+    )
+    first = projects.create("first", "1", context)
+    projects.create("second", "1", context)
+    with ContextStore(first.database) as journal:
+        journal.create_session("saved", "scripted", _context())
+        journal.append("saved", EntryKind.USER, {"text": "old observation"})
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1", AgentSettings(TrackedProvider()))
+        app._projects = projects
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._connected = False
+            await app.execute_command("project --load first")
+            assert app._agent is not None
+            assert app._agent.sessions()[0].session_id == "saved"
+            assert app._audit.project is None
+            await app.execute_command("project --load second")
+            assert app._agent.sessions() == ()
+            await app.execute_command("project --load first")
+            assert app._agent.conversation_store().history("saved")[0].payload == {
+                "text": "old observation"
+            }
+
+    asyncio.run(exercise())
 
 
 def test_settings_reject_unbounded_approval_deadlines() -> None:
@@ -1097,8 +1160,11 @@ def test_provider_receives_a_masked_audit_context() -> None:
             client = JsonRpcClient(server.url)
             await client.connect()
             controller = AgentController(
-                AgentSettings(provider), client, approver=Recorder().approver,
-                sink=lambda event: None, audit=audit
+                AgentSettings(provider),
+                client,
+                approver=Recorder().approver,
+                sink=lambda event: None,
+                audit=audit,
             )
             opened = await controller.new_session()
             (session,) = provider.sessions
@@ -1207,6 +1273,177 @@ def test_project_details_are_available_without_source_consent_and_masked(tmp_pat
                 )
                 assert "hunter2" in observed.results[0].content
                 assert "local.project.details" not in server.methods
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
+def test_agent_can_inspect_saved_firmware_links_without_restoring_sources(tmp_path: Path) -> None:
+    from silicore_dashboard.project import load_project
+    from silicore_dashboard.project_firmware import link_project_firmware
+    from test_firmware import _minimal_elf
+    from test_project import FakeProjectRpc, _make_project
+
+    async def exercise() -> None:
+        root = tmp_path / "source"
+        _make_project(root)
+        elf = "output/build/camelot_private/hello.elf"
+        (root / elf).write_bytes(_minimal_elf())
+        audit = AuditContextManager()
+        context = audit.set_project(await load_project(FakeProjectRpc(), root, "camelot"))
+        saved = Projects(tmp_path / "projects").create("device", "1", context)
+        image = FirmwareWorkspace(saved.firmware).import_image(root / elf)
+        link_project_firmware(saved, "application", "hello", elf, image.image_id)
+        audit.clear_project()
+        provider = TrackedProvider(
+            _calls(
+                ToolCall("p1", "project_details", {"section": "firmware_links"}),
+                ToolCall("p2", "project_details", {"section": "source_roots"}),
+            ),
+            _answer("ok"),
+        )
+        recorder = Recorder()
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+                audit=audit,
+                saved_project=lambda: saved,
+            )
+            try:
+                outcome = await controller.submit("Inspect saved associations")
+                assert outcome.reason == "completed" and not recorder.requests
+                session = provider.sessions[0]
+                names = {tool.name for tool in session.tools}
+                assert "project_details" in names
+                assert "read" not in names and "elf_inspect" not in names
+                results = session.inputs[1]
+                assert isinstance(results, ToolResults)
+                page = json.loads(results.results[0].content)["result"]
+                assert page["items"][0]["image_id"] == image.image_id
+                assert page["items"][0]["status"] == "current"
+                assert "do not verify target" in page["limitation"]
+                unavailable = json.loads(results.results[1].content)["result"]
+                assert "not authorized" in unavailable["unavailable_reason"]
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
+def test_agent_rejects_changed_saved_project_before_disclosure(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        audit = AuditContextManager()
+        context = audit.set_project(
+            LoadedProject(
+                "zephyr",
+                tmp_path,
+                "/srv/project",
+                (),
+                ProjectDescription("demo", None, ()),
+                {},
+            )
+        )
+        saved = Projects(tmp_path / "projects").create("device", "1", context)
+        audit.clear_project()
+        selected = [saved]
+        provider = TrackedProvider(
+            _calls(ToolCall("p1", "project_details", {"section": "firmware_links"})),
+            _answer("ok"),
+        )
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=None,
+                sink=lambda event: None,
+                audit=audit,
+                saved_project=lambda: selected[0],
+            )
+            try:
+                await controller.ensure_session()
+                selected[0] = replace(saved, snapshot=dict(saved.snapshot))
+                await controller.submit("Inspect saved associations")
+                results = provider.sessions[0].inputs[1]
+                assert isinstance(results, ToolResults)
+                assert results.results[0].is_error
+                assert "project changed" in results.results[0].content
+            finally:
+                await controller.close()
+                await client.close()
+
+    asyncio.run(exercise())
+
+
+def test_agent_linked_functions_require_approval_and_mask_results(tmp_path: Path) -> None:
+    from silicore_dashboard.analysis import save_analysis_result
+    from silicore_dashboard.project import load_project
+    from silicore_dashboard.project_firmware import link_project_firmware
+    from test_analysis import _analysis_result
+    from test_firmware import _minimal_elf
+    from test_project import FakeProjectRpc, _make_project
+
+    async def exercise() -> None:
+        root = tmp_path / "source"
+        _make_project(root)
+        elf = "output/build/camelot_private/hello.elf"
+        (root / elf).write_bytes(_minimal_elf())
+        audit = AuditContextManager()
+        context = audit.set_project(await load_project(FakeProjectRpc(), root, "camelot"))
+        saved = Projects(tmp_path / "projects").create("device", "1", context)
+        image = FirmwareWorkspace(saved.firmware).import_image(root / elf)
+        analysis = _analysis_result(image, firmware_input_digest(image))
+        analysis["functions"] = [
+            {
+                "start": 0x8001000,
+                "end": 0x8001004,
+                "name": "api_key=hunter2",
+                "instructions": [],
+                "memory_references": [],
+                "calls": [],
+                "basic_blocks": [],
+            }
+        ]
+        save_analysis_result(image, "ghidra", analysis)
+        link_project_firmware(saved, "application", "hello", elf, image.image_id, "ghidra")
+        audit.clear_project()
+        provider = TrackedProvider(
+            _calls(ToolCall("p1", "project_firmware_functions", {"link_id": 1})),
+            _answer("ok"),
+        )
+        recorder = Recorder()
+        recorder.release.set()
+        async with FakeRpcServer(_responses()) as server:
+            client = JsonRpcClient(server.url)
+            await client.connect()
+            controller = AgentController(
+                AgentSettings(provider),
+                client,
+                approver=recorder.approver,
+                sink=recorder.events.append,
+                audit=audit,
+                saved_project=lambda: saved,
+            )
+            try:
+                await controller.submit("Inspect linked functions")
+                assert len(recorder.requests) == 1
+                session = provider.sessions[0]
+                assert "project_firmware_functions" in {tool.name for tool in session.tools}
+                results = session.inputs[1]
+                assert isinstance(results, ToolResults)
+                assert not results.results[0].is_error
+                assert "hunter2" not in results.results[0].content
+                assert "[REDACTED:credential-assignment]" in results.results[0].content
+                assert json.loads(results.results[0].content)["result"]["link_id"] == 1
             finally:
                 await controller.close()
                 await client.close()
