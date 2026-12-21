@@ -162,12 +162,29 @@ builds per-function profiles from provider-resolved memory references. Its
 local CMSIS-SVD loader produces the same register metadata shape without
 depending on target-side toolkit modules.
 
-The normalized in-memory model also defines `InputSource`,
-`SensitiveOperation` and `DataFlowPath` records for future technical flow
-evidence. Version-1 imports leave these collections empty; the current provider
-does not infer sources, sensitive operations or data-flow relationships. A
-call-reachable path, when later reported, must remain distinct from proven
-data-dependency evidence.
+The normalized in-memory model defines `InputSource`, `SensitiveOperation`
+and `DataFlowPath` records. `discover_static_inputs_and_operations` classifies
+exact, resolved API basenames from a bounded catalog and retains Ghidra memory
+references as static memory-operation candidates. This includes common network,
+UART, USB, file, IPC and driver APIs, selected copy/allocation/persistent-write
+calls, and Camelot-style syscall names. For example, `copy_from_kernel` is
+classified as a Camelot `kernel_exchange` input: it reads the task's dedicated,
+statically-defined SVC exchange area. That area can carry IPC payloads as well
+as other syscall/event data, so the API name alone does not establish the
+payload's origin. It is not treated as an arbitrary pointer copy, and its
+payload is not assumed to be attacker-controlled. Discovery records the API
+call site; it does not recover the exchange area's address or configured size.
+Those must come from the build's `_s_svcexchange` symbol,
+`CONFIG_SVC_EXCHANGE_AREA_LEN` and final task layout.
+Camelot-specific call rules live in `silicore_analysis.camelot`; additional
+OS classifiers can be registered in `silicore_analysis.flow`. Classifiers
+currently run without selecting or identifying an OS, so a matching name is
+only a candidate and does not establish that the image actually uses Camelot.
+Ambiguous names such as `read`, unresolved indirect
+calls, uncatalogued APIs, application entry points and callbacks are not
+guessed. These candidates do not imply execution or vulnerability.
+`data_flow_paths` remains empty until data dependencies are actually traced;
+call reachability alone must not be reported as taint evidence.
 
 Each match retains the source instruction, referenced address, operation
 when the provider identifies one, peripheral/register names, candidate SVD

@@ -1436,6 +1436,73 @@ def test_firmware_evidence_page_preserves_complete_records_within_result_limit(
     asyncio.run(exercise())
 
 
+def test_firmware_input_and_operation_views_are_svd_free(tmp_path: Path) -> None:
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        directory = image.directory / "analysis"
+        directory.mkdir()
+        data = _static_analysis(image.image_id, firmware_input_digest(image))
+        function = data["functions"][0]
+        function["end"] = 0x08000008
+        function["instructions"] = [
+            {"address": 0x08000000, "bytes": "6800", "mnemonic": "ldr", "operands": []},
+            {"address": 0x08000002, "bytes": "6000", "mnemonic": "str", "operands": []},
+            {"address": 0x08000004, "bytes": "f000", "mnemonic": "bl", "operands": ["recv"]},
+            {"address": 0x08000006, "bytes": "f000", "mnemonic": "bl", "operands": ["memcpy"]},
+        ]
+        function["calls"] = [
+            {"source": 0x08000004, "target": 0x08000100, "target_name": "zsock_recv"},
+            {"source": 0x08000006, "target": 0x08000110, "target_name": "memcpy"},
+        ]
+        (directory / "fixture-v1.json").write_text(json.dumps(data))
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        requester = RecordingRequester()
+        gateway = ToolGateway(
+            requester,
+            ProtectionPolicy(firmware_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+        )
+        for view in ("input_sources", "sensitive_operations"):
+            (result,) = await gateway.execute(
+                _plan(
+                    ToolCall(
+                        f"evidence-{view}",
+                        "firmware_hardware_evidence",
+                        {"image_id": image.image_id, "provider": "fixture", "view": view},
+                    )
+                ),
+                _context(),
+            )
+            assert not result.is_error
+            page = json.loads(result.content)["result"]
+            assert page["view"] == view
+            assert page["svd_sha256"] is None
+            if view == "input_sources":
+                assert page["items"] == [
+                    {
+                        "kind": "network",
+                        "function": "setup",
+                        "function_address": 0x08000000,
+                        "instruction_address": 0x08000004,
+                        "target_name": "zsock_recv",
+                        "target_address": 0x08000100,
+                    }
+                ]
+            else:
+                kinds = {item["kind"] for item in page["items"]}
+                assert {"memory_access", "copy"} <= kinds
+        assert not any(method == "svd.correlation_snapshot" for method, _, _ in requester.requests)
+
+    asyncio.run(exercise())
+
+
 def _metrics(path: Path) -> list[dict[str, Any]]:
     records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
     return [record for record in records if record["stage"].startswith("gateway.")]

@@ -720,10 +720,11 @@ _FIRMWARE_TOOLS = (
     _Tool(
         "firmware_hardware_evidence",
         "Inspect static memory references or correlate them with the SVD loaded in the "
-        "current GDB session. Views: peripherals, matches, unmatched, references, "
+        "current GDB session, or inspect catalogued input and sensitive-operation candidates. "
+        "Views: input_sources, sensitive_operations, peripherals, matches, unmatched, references, "
         "indirect_matches, indirect_references, indirect_failures. Run "
         "firmware_resolve_indirect first for indirect views. References and failures "
-        "work without an SVD; matching views require one. Results are static "
+        "and input/operation views work without an SVD; matching views require one. Results are static "
         "evidence, not proof of runtime access. Indirect evidence can include snapshot "
         "values and inferred call arguments. Requires approval to disclose evidence. "
         "Set include_indirect on a standard view to combine validated reconstructed and "
@@ -740,6 +741,8 @@ _FIRMWARE_TOOLS = (
                 False,
                 default="peripherals",
                 choices=(
+                    "input_sources",
+                    "sensitive_operations",
                     "peripherals",
                     "matches",
                     "unmatched",

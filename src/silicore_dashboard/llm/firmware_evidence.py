@@ -9,7 +9,11 @@ import re
 from dataclasses import replace
 from typing import Any, cast
 
-from silicore_analysis import correlate_mmio, import_provider_result
+from silicore_analysis import (
+    correlate_mmio,
+    discover_static_inputs_and_operations,
+    import_provider_result,
+)
 from silicore_analysis.model import FirmwareAnalysis, MemoryReference
 from silicore_dashboard.analysis import verify_analysis_input
 from silicore_dashboard.analysis.indirect import indirect_references, reconstruction_json
@@ -57,7 +61,7 @@ def load_firmware_analysis(image: FirmwareImage, provider: str) -> tuple[Firmwar
         raise ValueError(
             "firmware analysis result must remain inside its image directory"
         ) from error
-    analysis = import_provider_result(document)
+    analysis = discover_static_inputs_and_operations(import_provider_result(document))
     verify_analysis_input(image, analysis, provider)
     return analysis, hashlib.sha256(data).hexdigest()
 
@@ -96,13 +100,42 @@ def firmware_evidence_page(
     """Return one complete page, bound to the exact analysis and SVD snapshots."""
     if (indirect is None) != (indirect_digest is None):
         raise ValueError("indirect evidence and its digest must be supplied together")
+    if indirect is not None and view in ("input_sources", "sensitive_operations"):
+        raise ValueError("indirect reconstruction is not part of input or operation discovery")
     reconstructed = indirect_references(indirect) if indirect is not None else ()
     records: list[JsonObject] = []
     svd_digest: str | None = None
     device_name: str | None = None
     matched_count: int | None = None
     unmatched_count: int | None = None
-    if view == "references":
+    if view == "input_sources":
+        function_names = {function.start: function.name for function in analysis.functions}
+        records = [
+            {
+                "kind": source.kind,
+                "function": function_names.get(source.function_address),
+                "function_address": source.function_address,
+                "instruction_address": source.instruction_address,
+                "target_name": source.target_name,
+                "target_address": source.target_address,
+            }
+            for source in analysis.input_sources
+        ]
+    elif view == "sensitive_operations":
+        function_names = {function.start: function.name for function in analysis.functions}
+        records = [
+            {
+                "kind": operation.kind,
+                "function": function_names.get(operation.function_address),
+                "function_address": operation.function_address,
+                "instruction_address": operation.instruction_address,
+                "target_name": operation.target_name,
+                "target_address": operation.target_address,
+                "reference_kind": operation.reference_kind,
+            }
+            for operation in analysis.sensitive_operations
+        ]
+    elif view == "references":
         for function in analysis.functions:
             for reference in function.memory_references:
                 records.append(
@@ -224,10 +257,16 @@ def firmware_evidence_page(
         "items": items,
         "next_offset": None,
         "note": (
-            "Static provider references and SVD mappings are not proof of runtime access; "
-            "field candidates do not prove field-level accesses. Verify that the loaded SVD "
-            "matches the analyzed firmware. The analysis input digest was verified against "
-            "the current image."
+            "Static input-source and sensitive-operation candidates use a bounded exact-name "
+            "catalog plus provider memory references. They do not prove execution, attacker "
+            "control, data flow, or vulnerability; uncatalogued and ambiguous names are omitted."
+            if view in ("input_sources", "sensitive_operations")
+            else (
+                "Static provider references and SVD mappings are not proof of runtime access; "
+                "field candidates do not prove field-level accesses. Verify that the loaded SVD "
+                "matches the analyzed firmware. The analysis input digest was verified against "
+                "the current image."
+            )
         ),
     }
     if indirect is not None:

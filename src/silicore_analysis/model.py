@@ -6,10 +6,32 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 import re
-from typing import Literal
+from typing import Literal, TypeAlias
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _INSTRUCTION_BYTES = re.compile(r"(?:[0-9a-f]{2})+")
+
+InputSourceKind: TypeAlias = Literal[
+    "network",
+    "uart",
+    "usb",
+    "file",
+    "application",
+    "ipc",
+    "kernel_exchange",
+    "callback",
+    "driver",
+    "unknown",
+]
+SensitiveOperationKind: TypeAlias = Literal[
+    "memory_access",
+    "copy",
+    "allocation",
+    "persistent_write",
+    "privileged_call",
+    "control_flow_transfer",
+]
+DataFlowDependency: TypeAlias = Literal["data", "control", "call", "unknown"]
 
 
 class AnalysisImportError(ValueError):
@@ -126,8 +148,7 @@ class InputSource:
 
     Attributes
     ----------
-    kind : Literal["network", "uart", "usb", "file", "application",
-                   "ipc", "callback", "driver", "unknown"]
+    kind : InputSourceKind
         Technical input category; it does not indicate attacker control.
     function_address : int
         Entry address of the function containing the input point.
@@ -135,14 +156,15 @@ class InputSource:
         Address of the input instruction or call site.
     target_name : str or None
         Provider-resolved input API or entry-point name, if available.
+    target_address : int or None
+        Provider-resolved API/callee address, not the input buffer address.
     """
 
-    kind: Literal[
-        "network", "uart", "usb", "file", "application", "ipc", "callback", "driver", "unknown"
-    ]
+    kind: InputSourceKind
     function_address: int
     instruction_address: int
     target_name: str | None
+    target_address: int | None = None
 
 
 @dataclass(frozen=True)
@@ -151,9 +173,7 @@ class SensitiveOperation:
 
     Attributes
     ----------
-    kind : Literal["memory_access", "copy", "allocation",
-                   "persistent_write", "privileged_call",
-                   "control_flow_transfer"]
+    kind : SensitiveOperationKind
         Technical operation category; it does not indicate a vulnerability.
     function_address : int
         Entry address of the function containing the operation.
@@ -161,19 +181,18 @@ class SensitiveOperation:
         Address of the operation or call site.
     target_name : str or None
         Provider-resolved operation name, if available.
+    target_address : int or None
+        Referenced memory address or provider-resolved call target.
+    reference_kind : str or None
+        Provider reference kind for a static memory reference.
     """
 
-    kind: Literal[
-        "memory_access",
-        "copy",
-        "allocation",
-        "persistent_write",
-        "privileged_call",
-        "control_flow_transfer",
-    ]
+    kind: SensitiveOperationKind
     function_address: int
     instruction_address: int
     target_name: str | None
+    target_address: int | None = None
+    reference_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -190,7 +209,7 @@ class DataFlowPath:
         Ordered function entry addresses along the candidate path.
     callsite_addresses : tuple[int, ...]
         Ordered call-site addresses for interprocedural edges.
-    dependency : Literal["data", "control", "call", "unknown"]
+    dependency : DataFlowDependency
         Observed relationship. ``call`` means call reachability only, not data flow.
     limitations : tuple[str, ...]
         Unresolved conditions or analysis limitations for this path.
@@ -200,7 +219,7 @@ class DataFlowPath:
     sink: SensitiveOperation
     function_addresses: tuple[int, ...]
     callsite_addresses: tuple[int, ...]
-    dependency: Literal["data", "control", "call", "unknown"]
+    dependency: DataFlowDependency
     limitations: tuple[str, ...]
 
 

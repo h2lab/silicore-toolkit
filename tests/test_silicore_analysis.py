@@ -15,14 +15,38 @@ from silicore_analysis import (
     SnapshotRead,
     SvdLoadError,
     correlate_mmio,
+    discover_static_inputs_and_operations,
     import_provider_result,
     load_svd_device,
 )
+from silicore_analysis.camelot import classify_call
 
 
 def _provider_result(
     references: list[dict[str, object]] | None = None,
+    calls: tuple[tuple[int, int, str], ...] = (),
 ) -> dict[str, object]:
+    call_records = [
+        {"source": source, "target": target, "target_name": name} for source, target, name in calls
+    ]
+    instructions = [
+        {
+            "address": 0x08000000,
+            "bytes": "6800",
+            "mnemonic": "ldr",
+            "operands": ["r0", "[r1]"],
+        },
+        *(
+            {
+                "address": source,
+                "bytes": "f000",
+                "mnemonic": "bl",
+                "operands": [name],
+            }
+            for source, _, name in calls
+        ),
+    ]
+    function_end = max((source + 2 for source, _, _ in calls), default=0x08000004)
     return {
         "schema_version": 1,
         "provider": "fixture",
@@ -38,16 +62,9 @@ def _provider_result(
         "functions": [
             {
                 "start": 0x08000000,
-                "end": 0x08000004,
+                "end": function_end,
                 "name": "read_gpio",
-                "instructions": [
-                    {
-                        "address": 0x08000000,
-                        "bytes": "6800",
-                        "mnemonic": "ldr",
-                        "operands": ["r0", "[r1]"],
-                    }
-                ],
+                "instructions": instructions,
                 "memory_references": (
                     references
                     if references is not None
@@ -59,8 +76,8 @@ def _provider_result(
                         }
                     ]
                 ),
-                "calls": [],
-                "basic_blocks": [{"start": 0x08000000, "end": 0x08000004, "successors": []}],
+                "calls": call_records,
+                "basic_blocks": [{"start": 0x08000000, "end": function_end, "successors": []}],
             }
         ],
     }
@@ -124,12 +141,80 @@ def test_import_and_correlate_resolved_indirect_reference() -> None:
     assert profile.unmatched_references == ()
 
 
-def test_v1_import_does_not_infer_input_or_data_flow_evidence() -> None:
-    analysis = import_provider_result(_provider_result())
+def test_static_discovery_classifies_known_api_and_memory_reference_candidates() -> None:
+    analysis = discover_static_inputs_and_operations(
+        import_provider_result(
+            _provider_result(
+                calls=(
+                    (0x08000004, 0x08000100, "zephyr::zsock_recv"),
+                    (0x08000006, 0x08000110, "sentry_uapi::copy_from_kernel"),
+                    (0x08000008, 0x08000120, "read"),
+                    (0x0800000A, 0x08000130, "memcpy"),
+                    (0x0800000C, 0x08000140, "flash_area_write"),
+                    (0x0800000E, 0x08000150, "malloc"),
+                    (0x08000010, 0x08000160, "__sys_send_ipc"),
+                    (0x08000012, 0x08000170, "longjmp"),
+                )
+            )
+        )
+    )
 
-    assert analysis.input_sources == ()
-    assert analysis.sensitive_operations == ()
+    assert [(source.kind, source.target_name) for source in analysis.input_sources] == [
+        ("network", "zephyr::zsock_recv"),
+        ("kernel_exchange", "sentry_uapi::copy_from_kernel"),
+    ]
+    assert {
+        (
+            operation.kind,
+            operation.target_name,
+            operation.reference_kind,
+        )
+        for operation in analysis.sensitive_operations
+    } == {
+        ("memory_access", None, "READ"),
+        ("copy", "memcpy", None),
+        ("allocation", "malloc", None),
+        ("persistent_write", "flash_area_write", None),
+        ("privileged_call", "__sys_send_ipc", None),
+        ("control_flow_transfer", "longjmp", None),
+    }
     assert analysis.data_flow_paths == ()
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("copy_from_kernel", ("kernel_exchange", ())),
+        ("send_ipc", (None, ("privileged_call",))),
+        ("get_process_handle", (None, ("privileged_call",))),
+        ("__sys_send_ipc", (None, ("privileged_call",))),
+        ("sysgate_log", (None, ("privileged_call",))),
+        ("copy_to_kernel", (None, ())),
+        ("unknown", (None, ())),
+    ],
+)
+def test_camelot_call_classifier(name: str, expected: object) -> None:
+    assert classify_call(name) == expected
+
+
+def test_static_discovery_is_idempotent_with_camelot_calls() -> None:
+    analysis = import_provider_result(
+        _provider_result(
+            calls=(
+                (0x08000004, 0x08000100, "sentry_uapi::copy_from_kernel"),
+                (0x08000006, 0x08000110, "sentry_uapi::send_ipc"),
+            )
+        )
+    )
+    discovered = discover_static_inputs_and_operations(analysis)
+
+    assert discover_static_inputs_and_operations(discovered) == discovered
+    assert [(source.kind, source.target_address) for source in discovered.input_sources] == [
+        ("kernel_exchange", 0x08000100)
+    ]
+    assert ("privileged_call", "sentry_uapi::send_ipc") in {
+        (operation.kind, operation.target_name) for operation in discovered.sensitive_operations
+    }
 
 
 def test_correlate_combines_reconstructed_contexts_and_unmatched_evidence() -> None:

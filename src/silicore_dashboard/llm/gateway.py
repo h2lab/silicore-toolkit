@@ -1635,8 +1635,16 @@ class ToolGateway:
         if image is None:
             raise ValueError(f"firmware image not found: {image_id}")
         analysis, digest = await asyncio.to_thread(load_firmware_analysis, image, provider)
+        if include_indirect and view in ("input_sources", "sensitive_operations"):
+            raise ValueError("include_indirect applies only to reference and hardware views")
         svd: object = None
-        if view not in ("references", "indirect_references", "indirect_failures"):
+        if view not in (
+            "references",
+            "input_sources",
+            "sensitive_operations",
+            "indirect_references",
+            "indirect_failures",
+        ):
             svd = await self._client.request(
                 "svd.correlation_snapshot", {"timeout": call.timeout}, timeout=call.timeout + 5
             )
