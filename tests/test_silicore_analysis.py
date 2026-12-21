@@ -19,7 +19,7 @@ from silicore_analysis import (
     import_provider_result,
     load_svd_device,
 )
-from silicore_analysis.camelot import classify_call
+from silicore_analysis.camelot import ExchangeArea, classify_call, compare_exchange_to_build
 
 
 def _provider_result(
@@ -215,6 +215,20 @@ def test_static_discovery_is_idempotent_with_camelot_calls() -> None:
     assert ("privileged_call", "sentry_uapi::send_ipc") in {
         (operation.kind, operation.target_name) for operation in discovered.sensitive_operations
     }
+
+
+@pytest.mark.parametrize("configured", [None, True, 0, "-1", "invalid"])
+def test_camelot_exchange_rejects_invalid_configuration(configured: object) -> None:
+    layout = {
+        "regions": [{"name": "task", "type": "ram", "start_address": "0x2000", "size": "0x100"}]
+    }
+    with pytest.raises(ValueError, match="configured exchange size"):
+        compare_exchange_to_build(
+            ExchangeArea(0x2000, 0x2080),
+            layout,
+            {"CONFIG_SVC_EXCHANGE_AREA_LEN": configured},
+            "task",
+        )
 
 
 def test_correlate_combines_reconstructed_contexts_and_unmatched_evidence() -> None:

@@ -10,7 +10,7 @@ import struct
 from elftools.common.exceptions import ELFError
 from elftools.elf.elffile import ELFFile
 
-from silicore_analysis.camelot import exchange_area_from_elf
+from silicore_analysis.camelot import ExchangeArea, exchange_area_from_elf
 from silicore_analysis.model import FirmwareAnalysis
 from silicore_dashboard.firmware import FirmwareImage
 
@@ -20,15 +20,8 @@ from .firmware_evidence import _page_records
 _MAX_ELF_BYTES = 64 * 1024 * 1024
 
 
-def camelot_exchange_page(
-    image: FirmwareImage,
-    analysis: FirmwareAnalysis,
-    result_digest: str,
-    offset: int,
-    limit: int,
-    expected_snapshot: str | None,
-) -> JsonObject:
-    """Return ELF-bound Camelot exchange metadata without asserting runtime placement."""
+def load_exchange_area(image: FirmwareImage, analysis: FirmwareAnalysis) -> ExchangeArea:
+    """Read exchange bounds from a snapshot verified against the analysis input digest."""
     artifacts = image.manifest["artifacts"]
     if len(artifacts) != 1 or artifacts[0]["format"] != "elf":
         raise ValueError("Camelot exchange evidence requires one ELF firmware artifact")
@@ -46,9 +39,21 @@ def camelot_exchange_page(
     if len(data) != artifact["size"] or hashlib.sha256(data).hexdigest() != analysis.sha256:
         raise ValueError("firmware ELF changed; request fresh evidence")
     try:
-        area = exchange_area_from_elf(ELFFile(io.BytesIO(data)))
+        return exchange_area_from_elf(ELFFile(io.BytesIO(data)))
     except (ELFError, struct.error, OverflowError) as error:
         raise ValueError(f"cannot inspect firmware ELF: {error}") from error
+
+
+def camelot_exchange_page(
+    image: FirmwareImage,
+    analysis: FirmwareAnalysis,
+    result_digest: str,
+    offset: int,
+    limit: int,
+    expected_snapshot: str | None,
+) -> JsonObject:
+    """Return ELF-bound Camelot exchange metadata without asserting runtime placement."""
+    area = load_exchange_area(image, analysis)
     snapshot = hashlib.sha256(
         f"{result_digest}:{analysis.sha256}:camelot_exchange".encode("ascii")
     ).hexdigest()

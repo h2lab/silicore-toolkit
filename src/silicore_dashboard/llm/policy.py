@@ -425,6 +425,19 @@ class ProtectionPolicy:
             return PolicyDecision(
                 PolicyOutcome.DENY, ("underlying project or firmware disclosure is prohibited",)
             )
+        if call.name == "project_camelot_exchange":
+            if self._denied_tools & {
+                "project_details",
+                "firmware_hardware_evidence",
+                "elf_inspect",
+            }:
+                return PolicyDecision(
+                    PolicyOutcome.DENY, ("underlying project or firmware disclosure is prohibited",)
+                )
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                ("discloses linked firmware and transferred Camelot project build metadata",),
+            )
         if call.name in ("firmware_functions", "firmware_decompile", "project_firmware_functions"):
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,

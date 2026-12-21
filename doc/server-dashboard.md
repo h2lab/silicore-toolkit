@@ -342,6 +342,7 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | `project --firmware-import KIND COMPONENT ARTIFACT` | Import one declared ELF into the selected project's firmware workspace; does not analyze or link it. |
 | `project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]` | Record an explicit ELF/image association and optionally bind a saved analysis snapshot. |
 | `project --firmware-functions LINK_ID [OFFSET]` | List a page of functions from the association's unchanged analysis. |
+| `project --firmware-exchange LINK_ID LAYOUT_TASK` | Compare a linked Camelot application ELF with a selected task's layout and transferred kernel configuration. |
 | `project --firmware-review LINK_ID [FUNCTION_ADDRESS]` | Open the exact linked analysis in the interactive reverse view. |
 | `project --import-llm FILE` | Explicitly import a legacy conversation journal into the selected project's empty conversation journal. |
 
@@ -442,6 +443,15 @@ instruction/DWARF details. None of these links proves execution or a source buil
 The agent can request `project_firmware_functions` for paginated function names
 after auditor approval, including after offline project reload; it uses the
 recorded analysis rather than a replacement.
+
+For Camelot application links, `project --firmware-exchange LINK_ID LAYOUT_TASK`
+compares the ELF exchange bounds with the explicitly named layout RAM region and
+the kernel's configured exchange size. The agent can request the equivalent
+`project_camelot_exchange` tool with auditor approval. Layout and configuration
+bytes must still match their transferred digests; mismatches between their
+values and the ELF are reported separately. Select the exact layout name:
+it can differ from the declared component name. This selection does not prove
+their identity or a common build, and the result does not verify the live target.
 
 The linked reverse review is also available from the selected association in
 **Project**. It revalidates the association and displays its project, component

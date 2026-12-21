@@ -992,6 +992,19 @@ _PROJECT_TOOLS = (
             _Parameter("limit", "integer", "Maximum functions per page.", False, 1, 10, default=5),
         ),
     ),
+    _Tool(
+        "project_camelot_exchange",
+        "Compare a linked Camelot application ELF exchange area with a caller-selected layout "
+        "task and the transferred kernel configuration. Requires approval. A chosen task is "
+        "not proof of component identity, common build provenance or live target state.",
+        "local.project.camelot_exchange",
+        parameters=(
+            _Parameter(
+                "link_id", "integer", "Project firmware link ID.", minimum=1, maximum=2**63 - 1
+            ),
+            _Parameter("task", "string", "Exact task name in the Camelot layout.", max_length=256),
+        ),
+    ),
 )
 
 _ELF_FILE = _Parameter(

@@ -99,6 +99,7 @@ from .llm.rendering import (
 )
 from .llm.store import ContextStore, StoreError, import_journal
 from .llm.skills import SkillBrowser
+from .camelot import project_camelot_exchange
 from .project import load_project, supported_project_types
 from .project_firmware import (
     import_project_firmware,
@@ -1231,6 +1232,7 @@ class SilicoreDashboardApp(App[None]):
                     ("--firmware-import",),
                     ("--firmware-link",),
                     ("--firmware-functions",),
+                    ("--firmware-exchange",),
                     ("--firmware-review",),
                 }:
                     await self._audit_checkpoint()
@@ -1461,6 +1463,7 @@ class SilicoreDashboardApp(App[None]):
             ["--firmware-import"],
             ["--firmware-link"],
             ["--firmware-functions"],
+            ["--firmware-exchange"],
         ):
             if args[0] == "--firmware" and len(args) != 1:
                 raise ValueError("Usage: project --firmware")
@@ -1472,6 +1475,8 @@ class SilicoreDashboardApp(App[None]):
                 )
             if args[0] == "--firmware-functions" and len(args) not in (2, 3):
                 raise ValueError("Usage: project --firmware-functions LINK_ID [OFFSET]")
+            if args[0] == "--firmware-exchange" and len(args) != 3:
+                raise ValueError("Usage: project --firmware-exchange LINK_ID LAYOUT_TASK")
             saved = self._saved_project
             if saved is None:
                 raise ValueError("load a named project first")
@@ -1497,6 +1502,16 @@ class SilicoreDashboardApp(App[None]):
                         self._finish_manual(operation, "error", {"message": str(error)})
                         raise
                     self._finish_manual(operation, "ok", {"project_firmware_import": result})
+                elif args[0] == "--firmware-exchange":
+                    operation = self._begin_manual(shlex.join(["project", *args]))
+                    try:
+                        result = await asyncio.to_thread(
+                            project_camelot_exchange, saved, int(args[1]), args[2]
+                        )
+                    except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                        self._finish_manual(operation, "error", {"message": str(error)})
+                        raise
+                    self._finish_manual(operation, "ok", {"project_camelot_exchange": result})
                 elif args[0] == "--firmware-functions":
                     offset = int(args[2]) if len(args) == 3 else 0
                     operation = self._begin_manual(shlex.join(["project", *args]))
@@ -1560,6 +1575,7 @@ class SilicoreDashboardApp(App[None]):
                 "--firmware-import KIND COMPONENT ARTIFACT | "
                 "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
                 "--firmware-functions LINK_ID [OFFSET] | "
+                "--firmware-exchange LINK_ID LAYOUT_TASK | "
                 "--firmware-review LINK_ID [FUNCTION_ADDRESS]"
             )
         if (args[0] == "--load" and len(args) != 2) or (args[0] == "--create" and len(args) != 3):
@@ -2522,6 +2538,7 @@ def _help_text(
             "Link a matching ELF and optional analysis."
         ),
         Text("  project --firmware-functions LINK_ID [OFFSET]  List linked analysis functions."),
+        Text("  project --firmware-exchange LINK_ID LAYOUT_TASK  Compare Camelot exchange bounds."),
         Text("  project --import-llm FILE  Import an old conversation journal explicitly."),
         Text("    Reopened RTOS context is historical; reloading it does not verify the target."),
         Text("  audit [FILE]  Show the audit context; optionally save it as JSON to a local FILE."),

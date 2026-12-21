@@ -1683,6 +1683,62 @@ def test_linked_functions_refuse_changed_project_without_disclosure(changed_befo
     assert calls == ([] if changed_before else [1])
 
 
+@pytest.mark.parametrize("changed_before", [True, False])
+def test_camelot_exchange_refuses_changed_project_without_disclosure(changed_before: bool) -> None:
+    calls: list[tuple[int, str]] = []
+
+    def exchange(link_id: int, task: str) -> dict[str, Any]:
+        calls.append((link_id, task))
+        return {"secret": "must not be disclosed"}
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        return request.respond(approved=True)
+
+    gateway = ToolGateway(
+        RecordingRequester(),
+        ProtectionPolicy(),
+        approver=approve,
+        project_camelot_exchange=exchange,
+        project_current=lambda: not changed_before and not calls,
+    )
+    plan = _plan(ToolCall("p", "project_camelot_exchange", {"link_id": 1, "task": "hello"}))
+    with pytest.raises(GatewayError, match="project changed") as error:
+        asyncio.run(gateway.execute(plan, _context()))
+    assert error.value.results == ()
+    assert calls == ([] if changed_before else [(1, "hello")])
+
+
+def test_camelot_exchange_gateway_passes_explicit_task_after_approval() -> None:
+    calls: list[tuple[int, str]] = []
+
+    def exchange(link_id: int, task: str) -> dict[str, Any]:
+        calls.append((link_id, task))
+        return {"layout_task": task, "checks": {"starts_at_ram": False}}
+
+    async def approve(request: ApprovalRequest) -> ApprovalResponse:
+        assert not calls
+        return request.respond(approved=True)
+
+    gateway = ToolGateway(
+        RecordingRequester(),
+        ProtectionPolicy(),
+        approver=approve,
+        project_camelot_exchange=exchange,
+        project_current=lambda: True,
+    )
+    (result,) = asyncio.run(
+        gateway.execute(
+            _plan(
+                ToolCall("p", "project_camelot_exchange", {"link_id": 2, "task": "sample-c-app"})
+            ),
+            _context(),
+        )
+    )
+    assert not result.is_error
+    assert json.loads(result.content)["result"]["checks"]["starts_at_ram"] is False
+    assert calls == [(2, "sample-c-app")]
+
+
 def test_project_details_obey_local_policy_and_require_a_project() -> None:
     call = ToolCall("p", "project_details", {"section": "artifacts"})
     context = _context()

@@ -24,6 +24,100 @@ class ExchangeArea:
     end: int
 
 
+@dataclass(frozen=True)
+class ExchangeBuildComparison:
+    """Observed task RAM and configured exchange size compared with ELF bounds."""
+
+    ram_start: int
+    ram_end: int
+    configured_size: int
+    starts_at_ram: bool
+    fits_in_ram: bool
+    matches_configured_size: bool
+
+
+def _build_integer(value: object, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a non-negative integer")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        try:
+            number = int(value, 0)
+        except ValueError as error:
+            raise ValueError(f"{label} must be a non-negative integer") from error
+    else:
+        raise ValueError(f"{label} must be a non-negative integer")
+    if not 0 <= number < 1 << 64:
+        raise ValueError(f"{label} is outside the supported address domain")
+    return number
+
+
+def compare_exchange_to_build(
+    area: ExchangeArea, layout: object, config: object, task: str
+) -> ExchangeBuildComparison:
+    """Compare ELF bounds with one explicitly selected task and kernel configuration.
+
+    Parameters
+    ----------
+    area : ExchangeArea
+        Bounds obtained from the selected ELF.
+    layout : object
+        Decoded Camelot layout JSON.
+    config : object
+        Decoded generated kernel configuration JSON.
+    task : str
+        Exact task name selected from the layout; no component mapping is inferred.
+
+    Returns
+    -------
+    ExchangeBuildComparison
+        Independent comparisons, including mismatches.
+
+    Raises
+    ------
+    ValueError
+        If the selected region or configuration is missing, ambiguous or malformed.
+    """
+    if not task.strip() or len(task) > 256:
+        raise ValueError("layout task name must contain 1 to 256 characters")
+    if not isinstance(layout, dict) or not isinstance(layout.get("regions"), list):
+        raise ValueError("Camelot layout must contain a regions array")
+    regions = layout["regions"]
+    if len(regions) > 100_000:
+        raise ValueError("Camelot layout exceeds the region limit")
+    if any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("name"), str)
+        or not isinstance(item.get("type"), str)
+        for item in regions
+    ):
+        raise ValueError("Camelot layout contains an invalid region")
+    selected = [item for item in regions if item["name"] == task and item["type"] == "ram"]
+    if len(selected) != 1:
+        raise ValueError("selected task must have exactly one RAM region in the layout")
+    region = selected[0]
+    start = _build_integer(region.get("start_address"), "RAM start")
+    size = _build_integer(region.get("size"), "RAM size")
+    if size == 0 or start + size > 1 << 64:
+        raise ValueError("selected RAM region has invalid bounds")
+    if not isinstance(config, dict):
+        raise ValueError("Camelot kernel configuration must be an object")
+    configured_size = _build_integer(
+        config.get("CONFIG_SVC_EXCHANGE_AREA_LEN"), "configured exchange size"
+    )
+    if configured_size == 0:
+        raise ValueError("configured exchange size must be positive")
+    return ExchangeBuildComparison(
+        start,
+        start + size,
+        configured_size,
+        area.start == start,
+        start <= area.start < area.end <= start + size,
+        area.end - area.start == configured_size,
+    )
+
+
 def exchange_area_from_elf(elf: ELFFile) -> ExchangeArea:
     """Find exchange bounds in an executable ELF with consistent linker metadata.
 

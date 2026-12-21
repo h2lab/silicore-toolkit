@@ -33,17 +33,18 @@ from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.audit import ProjectContext
 from silicore_dashboard.audit_report import make_report, write_report
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
+from silicore_dashboard.camelot import project_camelot_exchange
 from silicore_dashboard.llm.store import ContextStore, StoreError
 from silicore_dashboard.llm.project.details import project_details
 from silicore_dashboard.project import load_project
 from silicore_dashboard.product_audit import _tools
-from silicore_dashboard.project_firmware import project_firmware_functions
+from silicore_dashboard.project_firmware import link_project_firmware, project_firmware_functions
 from silicore_dashboard.projects import Projects
 from silicore_dashboard.reverse_screen import ReversePanel
 from test_analysis import _analysis_result
 from test_audit import FakeRpc, _responses
 from test_firmware import _minimal_elf
-from test_project import FakeProjectRpc, _make_project
+from test_project import KCONFIG, FakeProjectRpc, _make_project
 
 
 def test_project_firmware_associations_survive_reload_and_detect_stale_inputs(
@@ -145,6 +146,90 @@ def test_project_firmware_associations_survive_reload_and_detect_stale_inputs(
         reopened.client.request.assert_not_called()  # type: ignore[attr-defined]
 
     asyncio.run(workflow())
+
+
+@pytest.mark.parametrize("scenario", ["match", "ram_mismatch", "size_mismatch", "duplicate"])
+def test_camelot_exchange_compares_selected_build_artifacts(tmp_path: Path, scenario: str) -> None:
+    if shutil.which("gcc") is None:
+        pytest.skip("gcc is required")
+    root = tmp_path / "source"
+    _make_project(root)
+    elf_path = "output/build/camelot_private/sample-c-app.elf"
+    source = root / "exchange.c"
+    source.write_text(
+        '__attribute__((section(".svcexchange"), used)) char exchange[128];\n'
+        '__asm__(".globl _s_svcexchange\\n.set _s_svcexchange,exchange\\n'
+        '.globl _e_svcexchange\\n.set _e_svcexchange,exchange+128\\n");\n'
+        "int main(void) { return 0; }\n"
+    )
+    subprocess.run(["gcc", "-no-pie", str(source), "-o", str(root / elf_path)], check=True)
+    with (root / elf_path).open("rb") as stream:
+        start = int(ELFFile(stream).get_section_by_name(".svcexchange")["sh_addr"])
+    ram_start = start + 64 if scenario == "ram_mismatch" else start
+    region = {
+        "name": "sample-c-app",
+        "type": "ram",
+        "start_address": hex(ram_start),
+        "size": "0x200",
+    }
+    layout_path = root / "output/build/camelot_private/layout.json"
+    layout_path.write_text(
+        json.dumps({"regions": [region, region] if scenario == "duplicate" else [region]})
+    )
+    config_path = root / KCONFIG
+    config_path.write_text(
+        json.dumps(
+            {"CONFIG_SVC_EXCHANGE_AREA_LEN": "256" if scenario == "size_mismatch" else "128"}
+        )
+    )
+    loaded = asyncio.run(load_project(FakeProjectRpc(chunk_size=65536), root, "camelot"))
+    projects = Projects(tmp_path / "projects")
+    saved = projects.create("device", "1", ProjectContext.from_loaded(loaded, "now"))
+    image = FirmwareWorkspace(saved.firmware).import_image(root / elf_path)
+    save_analysis_result(image, "ghidra", _analysis_result(image, firmware_input_digest(image)))
+    link = link_project_firmware(
+        saved, "application", "sample_c_app", elf_path, image.image_id, "ghidra"
+    )
+    link_id = link["id"]
+    assert isinstance(link_id, int)
+    if scenario == "duplicate":
+        with pytest.raises(ValueError, match="exactly one RAM region"):
+            project_camelot_exchange(saved, link_id, "sample-c-app")
+        return
+    result = project_camelot_exchange(projects.load("device"), link_id, "sample-c-app")
+    assert result["component"] == "sample_c_app"
+    assert result["layout_task"] == "sample-c-app"
+    assert result["exchange"] == {"start": start, "end": start + 128, "size": 128}
+    assert result["checks"] == {
+        "starts_at_ram": scenario != "ram_mismatch",
+        "fits_in_ram": scenario != "ram_mismatch",
+        "matches_configured_size": scenario != "size_mismatch",
+    }
+    assert (
+        result["layout_artifact"]["sha256"] == hashlib.sha256(layout_path.read_bytes()).hexdigest()
+    )
+    assert (
+        result["config_artifact"]["sha256"] == hashlib.sha256(config_path.read_bytes()).hexdigest()
+    )
+    with pytest.raises(ValueError, match="exactly one RAM region"):
+        project_camelot_exchange(saved, link_id, "sample_c_app")
+
+    async def prompt() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._projects = projects
+        await app._manage_project(["--load", "device"])
+        response = await app._manage_project(["--firmware-exchange", str(link_id), "sample-c-app"])
+        assert json.loads(response)["checks"] == result["checks"]
+
+    asyncio.run(prompt())
+    original_layout = layout_path.read_bytes()
+    layout_path.write_text("{}")
+    with pytest.raises(ValueError, match="changed since transfer"):
+        project_camelot_exchange(saved, link_id, "sample-c-app")
+    layout_path.write_bytes(original_layout)
+    config_path.write_text("{}")
+    with pytest.raises(ValueError, match="changed since transfer"):
+        project_camelot_exchange(saved, link_id, "sample-c-app")
 
 
 def test_declared_project_elf_import_is_explicit_and_unlinked(tmp_path: Path) -> None:
