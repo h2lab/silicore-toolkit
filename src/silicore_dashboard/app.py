@@ -1406,7 +1406,7 @@ class SilicoreDashboardApp(App[None]):
             result = await self._manage_project(args)
             self._append_output(result)
             return result
-        except (OSError, ValueError, StoreError, sqlite3.Error) as error:
+        except (OSError, ValueError, StoreError, sqlite3.Error, RpcError) as error:
             self._append_output(str(error), error=True)
             raise
 
@@ -1569,9 +1569,10 @@ class SilicoreDashboardApp(App[None]):
                 return f"Imported {source} into project {saved.name}"
             finally:
                 self._audit_transition = False
-        if len(args) not in (2, 3) or args[0] not in {"--create", "--load"}:
+        if len(args) not in (2, 3) or args[0] not in {"--create", "--load", "--reload"}:
             raise ValueError(
-                "Usage: project --list | --show | --load NAME | --create NAME VERSION | "
+                "Usage: project --list | --show | --load NAME | --reload NAME | "
+                "--create NAME VERSION | "
                 "--import-llm FILE | --firmware | "
                 "--firmware-import KIND COMPONENT ARTIFACT | "
                 "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
@@ -1579,8 +1580,14 @@ class SilicoreDashboardApp(App[None]):
                 "--firmware-exchange LINK_ID LAYOUT_TASK | "
                 "--firmware-review LINK_ID [FUNCTION_ADDRESS]"
             )
-        if (args[0] == "--load" and len(args) != 2) or (args[0] == "--create" and len(args) != 3):
-            raise ValueError("Usage: project --list | --load NAME | --create NAME VERSION")
+        if (args[0] in {"--load", "--reload"} and len(args) != 2) or (
+            args[0] == "--create" and len(args) != 3
+        ):
+            raise ValueError(
+                "Usage: project --list | --load NAME | --reload NAME | --create NAME VERSION"
+            )
+        if args[0] == "--reload" and not self._connected:
+            raise ValueError("reloading a project requires a server connection")
         if (
             self._audit_transition
             or self._manual_running > int(own_command)
@@ -1602,6 +1609,20 @@ class SilicoreDashboardApp(App[None]):
                 saved = await asyncio.to_thread(self._projects.create, args[1], args[2], project)
             else:
                 saved = await asyncio.to_thread(self._projects.load, args[1])
+            transfer: list[str] | None = None
+            if args[0] == "--reload":
+                root, rtos = saved.snapshot["local_root"], saved.snapshot["rtos"]
+                if not isinstance(root, str) or not isinstance(rtos, str):
+                    raise ValueError("invalid saved RTOS project")
+                transfer = [root, rtos]
+                source_access = saved.snapshot.get("source_access")
+                if source_access is not None:
+                    workspace = (
+                        source_access.get("workspace") if isinstance(source_access, dict) else None
+                    )
+                    if not isinstance(workspace, str):
+                        raise ValueError("invalid saved source workspace")
+                    transfer.extend(["--workspace", workspace])
             # Validate the conversation schema before changing the current product.
             with ContextStore(saved.database, require_existing=True):
                 pass
@@ -1616,11 +1637,21 @@ class SilicoreDashboardApp(App[None]):
             self._saved_project = saved
             self._firmware_workspace.root = saved.firmware
             self._firmware_candidates.clear()
-            if args[0] == "--load":
+            if args[0] in {"--load", "--reload"}:
                 self._audit.clear_project()
             if self.is_running:
                 panel = self.query_one(ReversePanel)
                 await panel.project_changed()
+            if transfer is not None:
+                try:
+                    await self._transfer_project(transfer)
+                except (OSError, ValueError, StoreError, sqlite3.Error, RpcError) as error:
+                    self._audit.clear_project()
+                    raise ValueError(
+                        f"Project {saved.name} selected, but RTOS reload failed: {error}; "
+                        "server state may have changed"
+                    ) from error
+                return f"Project {saved.name} reloaded; target firmware identity is not verified."
             return (
                 f"Project {saved.name}: {saved.database}\n"
                 "Saved RTOS context is historical; reload it into GDB and reauthorize source "
@@ -2536,6 +2567,9 @@ def _help_text(
             "  project --create NAME VERSION  Create a named project from the loaded RTOS project."
         ),
         Text("  project --list | --show | --load NAME  List, inspect and reopen projects offline."),
+        Text(
+            "  project --reload NAME  Reload the RTOS project and revalidate saved source access."
+        ),
         Text("  project --firmware  List project ELF candidates and saved firmware links."),
         Text(
             "  project --firmware-import KIND COMPONENT ARTIFACT  "

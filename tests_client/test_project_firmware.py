@@ -279,7 +279,7 @@ def test_declared_project_elf_import_is_explicit_and_unlinked(tmp_path: Path) ->
     asyncio.run(workflow())
 
 
-def test_project_panel_imports_selected_elf_without_linking(tmp_path: Path) -> None:
+def test_project_command_imports_selected_elf_without_linking(tmp_path: Path) -> None:
     root = tmp_path / "source"
     _make_project(root)
     elf = "output/build/camelot_private/hello.elf"
@@ -295,23 +295,14 @@ def test_project_panel_imports_selected_elf_without_linking(tmp_path: Path) -> N
         async with app.run_test(size=(160, 70)) as pilot:
             await pilot.pause()
             await app._manage_project(["--create", "device", "1"])
-            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
-            app.query_one("#project-firmware-section", Collapsible).collapsed = False
-            await pilot.pause()
-            app.query_one("#project-firmware-refresh", Button).press()
-            await pilot.pause(0.2)
-            selector = app.query_one("#project-firmware-elf", Select)
-            selector.value = json.dumps(["application", "hello", elf])
-            app.query_one("#project-firmware-import", Button).press()
-            await pilot.pause(0.3)
-            image_id = app.query_one("#project-firmware-image", Select).value
-            assert isinstance(image_id, str)
-            assert image_id != Select.NULL
-            data = "\n".join(
-                line.text for line in app.query_one("#project-firmware-view", RichLog).lines
+            result = json.loads(
+                await app._manage_project(["--firmware-import", "application", "hello", elf])
             )
-            assert image_id in data
-            assert "links:" in data and "(empty list)" in data
+            image_id = result["image_id"]
+            assert isinstance(image_id, str)
+            inventory = json.loads(await app._manage_project(["--firmware"]))
+            assert inventory["images"][0]["image_id"] == image_id
+            assert inventory["links"] == []
 
     asyncio.run(workflow())
 
@@ -723,7 +714,7 @@ def test_linked_instruction_correlation_and_function_navigation(
     asyncio.run(workflow())
 
 
-def test_linked_functions_and_instruction_from_project_form(tmp_path: Path) -> None:
+def test_linked_functions_and_instruction_from_project_commands(tmp_path: Path) -> None:
     root = tmp_path / "source"
     _make_project(root)
     elf = "output/build/camelot_private/hello.elf"
@@ -759,30 +750,15 @@ def test_linked_functions_and_instruction_from_project_form(tmp_path: Path) -> N
             await app._manage_project(
                 ["--firmware-link", "application", "hello", elf, image.image_id, "ghidra"]
             )
-            app.query_one("#central-tabs", TabbedContent).active = "project-tab"
-            app.query_one("#project-firmware-section", Collapsible).collapsed = False
-            await pilot.pause()
-
-            async def click(selector: str) -> None:
-                button = app.query_one(selector, Button)
-                button.press()
-                await pilot.pause(0.3)
-
-            await click("#project-firmware-refresh")
-            app.query_one("#project-firmware-saved", Select).value = "1"
-            app.query_one("#project-firmware-navigation", Collapsible).collapsed = False
-            await pilot.pause()
-            await click("#project-firmware-functions")
-            text = "\n".join(
-                line.text for line in app.query_one("#project-firmware-view", RichLog).lines
-            )
+            text = await app._manage_project(["--firmware-functions", "1"])
             assert "entry" in text
-            app.query_one("#project-firmware-function", Input).value = "0x8001000"
-            app.query_one("#project-firmware-instruction", Input).value = "0x8001000"
-            await click("#project-firmware-correlate")
+            await app._project_form_command(
+                ["attach", "project-correlate", "1", "0x8001000", "0x8001000"],
+                projects.root / "device" / "project.sqlite",
+            )
             project = store.load(projects.root / "device" / "project.sqlite")
             assert project.report()["history"][0]["action"]["project_link_id"] == 1
-            await click("#project-firmware-review")
+            await app._manage_project(["--firmware-review", "1", "0x8001000"])
             panel = app.query_one(ReversePanel)
             assert app.query_one("#central-tabs", TabbedContent).active == "reverse-tab-symbols"
             assert panel._snapshot is not None
@@ -1192,7 +1168,7 @@ def test_project_firmware_evidence_pdf_preserves_link(tmp_path: Path) -> None:
     assert "answer" in text
 
 
-def test_project_firmware_link_from_form_and_dossier(tmp_path: Path) -> None:
+def test_project_firmware_link_from_command_and_dossier(tmp_path: Path) -> None:
     root = tmp_path / "source"
     _make_project(root)
     elf = "output/build/camelot_private/hello.elf"
@@ -1222,31 +1198,15 @@ def test_project_firmware_link_from_form_and_dossier(tmp_path: Path) -> None:
                 ).to_json()
                 journal.start_audit("Review", snapshot)
                 app._audit_journal = journal
-                app.query_one("#central-tabs", TabbedContent).active = "project-tab"
-                app.query_one("#project-firmware-section", Collapsible).collapsed = False
-                await pilot.pause()
-                for selector in ("#project-firmware-refresh", "#project-firmware-link"):
-                    if selector.endswith("link"):
-                        app.query_one("#project-firmware-elf", Select).value = json.dumps(
-                            ["application", "hello", elf]
-                        )
-                        app.query_one("#project-firmware-image", Select).value = image.image_id
-                    button = app.query_one(selector, Button)
-                    button.scroll_visible(animate=False, force=True, immediate=True)
-                    await pilot.pause(0.1)
-                    assert await pilot.click(selector)
-                    await pilot.pause(0.2)
-                app.query_one("#project-firmware-saved", Select).value = "1"
-                button = app.query_one("#project-firmware-attach", Button)
-                button.scroll_visible(animate=False, force=True, immediate=True)
-                await pilot.pause(0.1)
-                assert await pilot.click("#project-firmware-attach")
-                await pilot.pause(0.2)
-                data = "\n".join(
-                    line.text for line in app.query_one("#project-firmware-view", RichLog).lines
+                await app._manage_project(
+                    ["--firmware-link", "application", "hello", elf, image.image_id]
                 )
-                assert image.image_id in data
-                assert "current" in data
+                await app._project_form_command(
+                    ["attach", "project-firmware", "1"],
+                    projects.root / "device" / "project.sqlite",
+                )
+                inventory = json.loads(await app._manage_project(["--firmware"]))
+                assert inventory["links"][0]["image_id"] == image.image_id
                 metadata, events = journal.read_audit()
                 links = [
                     event["payload"]["data"]["project_firmware"]

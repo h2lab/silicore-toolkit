@@ -192,7 +192,7 @@ are checked against saved analysis before review. Existing saved results can
 be reviewed without enabling Ghidra. Importing and inspecting an image does
 not establish that a connected target runs that image.
 
-### Inspect evidence and approve names
+### Inspect firmware and name functions
 
 Select the central **Firmware** tab, expand **Image and sources** if necessary,
 select the image and enter its provider identifier (`ghidra` for the standard
@@ -219,32 +219,24 @@ The tabs show:
 - **Firmware**: manifest, artifacts, regions, unreadable blocks and hashes.
 - **Symbols**: filter by name or hexadecimal entry address, select a function,
   inspect its instructions, calls, recovered CFG blocks and recorded LLM
-  interpretations, and save an auditor-selected local name and note. **Show
-  evidence** switches to that function's evidence. The original Ghidra name
-  remains visible, and the local name can also be used in the filter.
-- **Devices** and **Registers**: SVD-correlated peripheral and register activity
-  per function; **Devices** also shows recorded LLM interpretations of peripherals.
-- **Evidence**: instruction addresses, operations, candidate fields, mapping
-  confidence, reconstruction provenance and unmatched references. Filter by
-  function, address, peripheral or register; **Previous** and **Next** browse
-  all matching entries, 100 per page.
-- **Proposals**: rule decisions, suggested names, confidence and supporting
-  evidence. With no applicable skill there are no automatic proposals.
-- **Approved**: the saved annotations and original names.
-- **Agent**: paginated journal entries from conversations with successful
-  observations of this image. A conversation may also discuss other images;
-  arbitrary conversation text is not automatically attributed to individual functions.
+  interpretations, and save an auditor-selected local name and note. The original
+  function name remains visible, and the local name can also be used in the filter.
+- **Devices and registers**: SVD-correlated peripheral and register activity per
+  function, together with recorded LLM interpretations of peripherals.
+
+The Evidence, Proposals, Approved and Agent review tabs are temporarily absent.
+Existing records remain in their journals and annotation files; they are not deleted.
 For example, ask the agent to analyze the dumped image, correlate it with the
 loaded target SVD, and explain functions that configure `GPIOA`. After approval
 of evidence disclosure, the agent can use `firmware_record_conclusion` to record
 each interpretation against an exact function entry or peripheral. Load the same
-image and SVD in **Firmware**: **Symbols** and **Devices** refresh as
+image and SVD in **Firmware**: **Symbols** and **Devices and registers** refresh as
 conclusions arrive. Each entry is explicitly an unapproved LLM interpretation,
 with its evidence, confidence, date, provider, session and context. The newest
 entry and prior, potentially contradictory entries are retained. A different or
 unloaded SVD is marked historical, not treated as the loaded snapshot. Function
 name suggestions are not applied automatically. Inspect the register evidence
-and linked **Agent** conversation; if a suggestion is supported, enter the
+and conversation output; if a suggestion is supported, enter the
 chosen name and rationale in **Symbols**.
 
 The agent must actually call the recording tool: ordinary responses and older
@@ -261,26 +253,8 @@ digests; changed inputs require a new review. Recorded LLM conclusions are
 bound to the saved analysis digest and, when used, the canonical SVD model digest;
 they never modify Ghidra, approved annotations or local auditor names.
 
-For example, if the evidence contains writes to `GPIOA.MODER` and
-`GPIOA.OTYPER`, the STM32 skill may propose `configure_gpioa`. Confirm that
-the SVD matches the device, inspect the function and evidence, then select
-that exact proposal in **Proposals** and click **Approve**. The button saves a
-local annotation; it does not rename a live function or modify Ghidra.
-**Remove** removes the selected function's saved annotation. In **Approved**,
-enter a new filename and click **Export approved** to write JSON; an existing
-file is never overwritten. The workspace copy is retained in
-`analysis/PROVIDER-annotations-v1.json`, including original names and the
-analysis/SVD digests. A changed image, analysis or SVD requires reloading and
-invalidates annotations tied to the previous snapshot. If the saved
-annotations belong to a different snapshot, loading reports an error. Preserve
-or move the annotation file elsewhere before reviewing the new snapshot; restore
-it only with its original inputs. Do not edit the recorded digests to bypass
-this check.
-
-The current review tabs do not reinject annotations into Ghidra; the
-export is for external review. **Symbols** entries are kept separately in the
-SQLite journal and are not included in the rule-annotation JSON export.
-Before saving a rule approval or local symbol against a target SVD, the
+**Symbols** entries are kept in the SQLite journal and do not modify Ghidra.
+Before saving a local symbol against a target SVD, the
 dashboard rechecks the target context and SVD digest. Static references and field candidates do not
 prove that a register or field is accessed at runtime. Rule matches and
 confidence are interpretations, not proof of a function's role.
@@ -350,6 +324,7 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | `project --list` | List named projects, including when offline. |
 | `project --show` | Display the selected project's historical RTOS metadata. |
 | `project --load NAME` | Reopen a named project and its local state without contacting the server. |
+| `project --reload NAME` | Select a named project and reload its RTOS project, revalidating any saved source workspace; requires a server connection. |
 | `project --firmware` | List declared project ELFs, matching firmware images and saved link statuses. |
 | `project --firmware-import KIND COMPONENT ARTIFACT` | Import one declared ELF into the selected project's firmware workspace; does not analyze or link it. |
 | `project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]` | Record an explicit ELF/image association and optionally bind a saved analysis snapshot. |
@@ -371,15 +346,19 @@ Names contain only ASCII letters, digits, `-` and `_`, start with a letter or
 digit, and have at most 64 characters. Each project has a private directory
 `~/.silicore-toolkit/projects/NAME/`, containing `project.sqlite` for the
 product journal, threat models, conversations and dossiers, and `firmware/`
-for its images. Select and reload projects from the **Project** tab as well
-as the prompt. A new project never overwrites an existing directory.
+for its images. The **Project** tab selects and actively reloads projects; it
+can also create a project with an initial threat model. A new project never
+overwrites an existing directory.
 
 Loading restores the saved local product and conversation state, firmware
 workspace and historical RTOS metadata; it does **not** load GDB, verify the
-connected target or reauthorize source access. To reload it into GDB, reconnect
-and execute `project <path> <type> [--workspace <path>]` again for the same
-project; source access requires explicit authorization. This does not establish
-that the target runs the transferred artifacts.
+connected target or reauthorize source access. Use `project --reload NAME` or
+the **Project** tab to transfer the saved RTOS project and revalidate the
+previously authorized source workspace. Alternatively execute `project <path>
+<type> [--workspace <path>]` again. Source disclosure to a model still requires
+provider consent. None of these operations establishes that the target runs the
+transferred artifacts. If transfer fails after selection, the selected project
+remains historical and the error is reported.
 End the agent session with `/end` and stop an active audit dossier before
 switching projects. A nonempty in-memory conversation journal cannot be
 discarded by switching projects; create or load a project before using it.
@@ -396,14 +375,11 @@ project --firmware-link application hello output/build/camelot_private/hello.elf
 ```
 
 Replace the component, artifact path, image ID and optional provider with values
-from your project and inventory. The **Project** tab provides the same inventory
-and explicit selection. Only a complete ELF digest match can be linked; duplicate
+from your project and inventory. Only a complete ELF digest match can be linked; duplicate
 matching images are shown separately and are never selected automatically. An
 association without a provider identifies an image but not an analysis.
-Use **Import selected ELF** to copy a declared project ELF into that project's
-firmware workspace without running analysis or creating a link. The prompt
-command has the same behavior; analyze the resulting image separately if desired,
-then select the image and explicitly create the association.
+The import command does not run analysis or create a link; analyze the resulting
+image separately if desired, then explicitly create the association.
 If the source ELF changes during the copy, the imported image is retained for
 inspection but the command reports the mismatch and does not create an association.
 
@@ -421,8 +397,7 @@ the paginated `project_details` section `firmware_links`; each link includes
 its current artifact and analysis status. A reloaded historical project does
 not grant source access or imply an active target context.
 
-Select a saved association in the **Project** tab and attach it as product
-evidence, or use:
+Attach a saved association as product evidence using:
 
 ```text
 audit product attach project-firmware LINK_ID
@@ -443,8 +418,7 @@ project --firmware-review LINK_ID [FUNCTION_ADDRESS]
 audit product attach project-correlate LINK_ID FUNCTION_ADDRESS INSTRUCTION_ADDRESS
 ```
 
-The **Project** tab offers the same operations. A selected provider result is
-required, and its digest and the ELF association are checked again during each
+An associated provider result is required, and its digest and the ELF association are checked again during each
 operation. The instruction must belong to the selected function. Add `--svd
 FILE` for an optional local SVD, or `--source PROJECT_PATH` to record the digest
 of an explicitly selected source whose name matches a DWARF location. Source
@@ -465,18 +439,17 @@ values and the ELF are reported separately. Select the exact layout name:
 it can differ from the declared component name. This selection does not prove
 their identity or a common build, and the result does not verify the live target.
 
-The linked reverse review is also available from the selected association in
-**Project**. It revalidates the association and displays its project, component
+The linked reverse review command revalidates the association and displays its project, component
 and digests. An optional function address must identify exactly one function.
 Opening uses static analysis only: it clears previous SVD selections and does
 not contact the target or authorize source access. The displayed review is a
 snapshot and may subsequently become stale; its association is checked again
-before saving or exporting annotations. Loading an image manually opens a
+before saving a local name. Loading an image manually opens a
 separate review without project-link provenance.
 
 Older conversation journals are not imported automatically. After selecting a
-new project, use `project --import-llm FILE` or the button in the **Project**
-tab. The destination conversation journal must be empty; the import can be
+new project, use `project --import-llm FILE`. The destination conversation
+journal must be empty; the import can be
 performed only once and the source is read-only. Conversation imports preserve
 historical contexts, dossiers and annotations,
 but do not copy firmware images. Import those images separately. The legacy
@@ -555,23 +528,13 @@ when the recipient may see the unmasked data. PDF generation is separate.
 
 ### Threat-model assumptions
 
-After loading an RTOS project, select the central **Project** tab. In
-**Named projects**, create a project or select and load an existing one.
-Under **Create threat model**, enter an ID and name and optionally
-select the compromised-applications scenario. The loaded project's RTOS and
-local declaration are used automatically.
-
-Use **Review threat models** to select a saved revision and inspect its
-assumptions. The remaining sections edit a component's trust and
-controllability, bind or unbind an explicitly named task, or duplicate the
-selected model. Each edit creates a new revision. Refresh the list after
-changes made elsewhere; changing the selected project invalidates the displayed
-selection. Status and errors appear in the tab.
-
-The form executes the same `audit product` commands as the prompt, records them
-in an active dossier and shows their output in **Output**. Prompt commands
-remain available independently, including offline creation from a declaration.
-No target execution is performed by these forms.
+After loading an RTOS project, use **Create project** in the central **Project**
+tab. Enter its name and version and select default assumptions or compromised
+applications. Creation stores an `initial` threat model in the project's journal;
+it does not automatically make that model active for an assessment or LLM session.
+Use the prompt to inspect or modify existing models. Each edit creates a new
+revision. If model creation fails after the project is created, the error is
+reported and the model can be created through the prompt.
 
 A project's journal can retain multiple versioned threat models. Create a
 model directly from a local RTOS declaration without connecting to a target:
