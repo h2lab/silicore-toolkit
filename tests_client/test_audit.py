@@ -6,6 +6,7 @@
 import asyncio
 from contextlib import closing
 from dataclasses import asdict, replace
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -141,6 +142,95 @@ def test_threat_model_rejects_tampered_journal_key(tmp_path: Path) -> None:
         store.load_threat_models(path)
     with pytest.raises(ValueError, match="does not match"):
         store.save_threat_model(path, project_threat_model("other", "Other", "camelot", project), 0)
+
+
+def test_legacy_threat_model_without_task_or_declaration_fields(tmp_path: Path) -> None:
+    """Reopen model revisions saved before task and declaration provenance existed."""
+    from silicore_audit import AuditProject
+
+    path = tmp_path / "product.sqlite"
+    store.create(path, AuditProject("device", "v1"))
+    description = DEFAULT_PROJECT_REGISTRY.describe("camelot", PROJECT)
+    original = project_threat_model("legacy", "Legacy", "camelot", description)
+    payload = asdict(original)
+    for key in ("tasks", "declaration_name", "declaration_sha256"):
+        del payload[key]
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "INSERT INTO threat_models VALUES (?, ?, ?)",
+            (original.model_id, original.version, json.dumps(payload)),
+        )
+    assert store.load_threat_models(path) == (original,)
+
+
+def test_dashboard_threat_models_preserve_task_assumptions_and_history(tmp_path: Path) -> None:
+    """Configure a Camelot model offline and reopen its exact historical revisions."""
+    root = tmp_path / "sample project"
+    root.mkdir()
+    project = PROJECT + b"\n[application.sample_c_app]\nprovides = ['sample-c-app.elf']\n"
+    (root / "project.toml").write_bytes(project)
+    path = tmp_path / "audit.sqlite"
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+
+    async def run() -> None:
+        execute = app._execute_audit_command
+        await execute(f'audit product create "{path}" demo v1')
+        await execute(
+            f'audit product threat create apps "Compromised apps" camelot "{root}" '
+            "--compromised-applications"
+        )
+        await execute("audit product threat bind-task apps 1 hello-task hello")
+        await execute("audit product threat show apps 2")
+        displayed = json.loads(app._append_output.call_args.args[0])
+        assert displayed["model"]["declaration_sha256"] == hashlib.sha256(project).hexdigest()
+        assert displayed["task_assumptions"] == [
+            {
+                "task": "hello-task",
+                "application": "hello",
+                "trust": "untrusted",
+                "controllability": "controlled",
+                "basis": "auditor-declared assignment; not verified",
+            }
+        ]
+        with pytest.raises(ValueError, match="declared application"):
+            await execute("audit product threat bind-task apps 2 idle kernel")
+        with pytest.raises(ValueError, match="changed"):
+            await execute("audit product threat set apps 1 application hello trusted unknown")
+        await execute("audit product threat set apps 2 application hello trusted unknown")
+        await execute("audit product threat show apps 3")
+        assert json.loads(app._append_output.call_args.args[0])["task_assumptions"][0]["trust"] == (
+            "trusted"
+        )
+        await execute("audit product threat duplicate apps 2 copy Copy")
+        await execute("audit product threat unbind-task apps 3 hello-task")
+        with pytest.raises(ValueError, match="unknown task"):
+            await execute("audit product threat unbind-task apps 4 hello-task")
+        await execute("audit product close")
+        await execute(f'audit product open "{path}"')
+        await execute("audit product threat show apps 2")
+        assert json.loads(app._append_output.call_args.args[0])["task_assumptions"][0]["trust"] == (
+            "untrusted"
+        )
+        await execute("audit product threat list")
+        items = json.loads(app._append_output.call_args.args[0])
+        assert [(item["id"], item["version"]) for item in items] == [
+            ("apps", 1),
+            ("apps", 2),
+            ("apps", 3),
+            ("apps", 4),
+            ("copy", 1),
+        ]
+        document = tmp_path / "policy.txt"
+        document.write_text("policy")
+        other = SilicoreDashboardApp("ws://127.0.0.1:1")
+        other._append_output = Mock()
+        await other._execute_audit_command(f'audit product open "{path}"')
+        await other._execute_audit_command(f'audit product attach document controller "{document}"')
+        with pytest.raises(ValueError, match="product changed"):
+            await execute("audit product threat unbind-task copy 1 hello-task")
+
+    asyncio.run(run())
 
 
 def _responses() -> dict[str, Any]:

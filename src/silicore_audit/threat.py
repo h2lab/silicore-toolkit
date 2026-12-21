@@ -5,6 +5,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum, auto, unique
+import re
 from types import MappingProxyType
 
 from pyGdbToolkit.shared.rtos import ProjectDescription
@@ -66,6 +67,22 @@ class ComponentAssumption:
 
 
 @dataclass(frozen=True)
+class TaskAssignment:
+    """An auditor-declared task-to-application relationship, not an observation."""
+
+    task: str
+    application: str
+
+    def __post_init__(self) -> None:
+        """Require nonempty task and application identifiers."""
+        if any(
+            not isinstance(value, str) or not value.strip()
+            for value in (self.task, self.application)
+        ):
+            raise ValueError("task and application names must not be empty")
+
+
+@dataclass(frozen=True)
 class ThreatModel:
     """One immutable revision of assumptions for an audit project."""
 
@@ -74,6 +91,9 @@ class ThreatModel:
     name: str
     rtos: str
     components: tuple[ComponentAssumption, ...]
+    tasks: tuple[TaskAssignment, ...] = ()
+    declaration_name: str | None = None
+    declaration_sha256: str | None = None
 
     def __post_init__(self) -> None:
         """Validate identity, revision and distinct component assumptions."""
@@ -91,6 +111,27 @@ class ThreatModel:
         identities = [(component.kind, component.name) for component in self.components]
         if len(identities) != len(set(identities)):
             raise ValueError("duplicate component assumptions")
+        if not isinstance(self.tasks, tuple) or not all(
+            isinstance(task, TaskAssignment) for task in self.tasks
+        ):
+            raise ValueError("invalid task assignments")
+        task_names = [task.task for task in self.tasks]
+        if len(task_names) != len(set(task_names)):
+            raise ValueError("duplicate task assignments")
+        applications = {
+            component.name for component in self.components if component.kind == "application"
+        }
+        if any(task.application not in applications for task in self.tasks):
+            raise ValueError("task assignment requires a declared application")
+        if (self.declaration_name is None) != (self.declaration_sha256 is None):
+            raise ValueError("declaration name and digest must be supplied together")
+        if self.declaration_name is not None and (
+            not isinstance(self.declaration_name, str)
+            or not self.declaration_name.strip()
+            or not isinstance(self.declaration_sha256, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", self.declaration_sha256)
+        ):
+            raise ValueError("invalid declaration name or SHA-256 digest")
 
 
 def project_threat_model(

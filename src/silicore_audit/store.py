@@ -25,7 +25,7 @@ from .model import (
     Review,
     SecurityFinding,
 )
-from .threat import ComponentAssumption, Controllability, ThreatModel, Trust
+from .threat import ComponentAssumption, Controllability, TaskAssignment, ThreatModel, Trust
 
 _THREAT_SCHEMA = """CREATE TABLE IF NOT EXISTS threat_models (
     model_id TEXT NOT NULL, version INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -133,7 +133,13 @@ def record(path: Path, expected: AuditProject, action: AuditAction) -> AuditProj
         return updated
 
 
-def save_threat_model(path: Path, model: ThreatModel, expected_version: int) -> None:
+def save_threat_model(
+    path: Path,
+    model: ThreatModel,
+    expected_version: int,
+    *,
+    expected_project: AuditProject | None = None,
+) -> None:
     """Append a model revision to a product journal, rejecting concurrent changes.
 
     Parameters
@@ -144,6 +150,8 @@ def save_threat_model(path: Path, model: ThreatModel, expected_version: int) -> 
         Revision to append.
     expected_version : int
         Previously observed revision, or zero when creating a model.
+    expected_project : AuditProject | None
+        Product revision currently shown to the auditor, if applicable.
 
     Raises
     ------
@@ -156,7 +164,9 @@ def save_threat_model(path: Path, model: ThreatModel, expected_version: int) -> 
         raise ValueError("threat model version must follow the expected version")
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        _read(db)
+        current_project = _read(db)
+        if expected_project is not None and current_project != expected_project:
+            raise ValueError("product changed; reopen the product before continuing")
         db.execute(_THREAT_SCHEMA)
         models = _read_threat_models(db)
         current = max(
@@ -183,16 +193,21 @@ def _read_threat_models(db: sqlite3.Connection) -> tuple[ThreatModel, ...]:
     ):
         try:
             data = json.loads(raw)
-            if not isinstance(data, dict) or set(data) != {
-                "model_id",
-                "version",
-                "name",
-                "rtos",
-                "components",
-            }:
+            required = {"model_id", "version", "name", "rtos", "components"}
+            optional = {"tasks", "declaration_name", "declaration_sha256"}
+            if (
+                not isinstance(data, dict)
+                or not required <= data.keys()
+                or data.keys() - required - optional
+            ):
                 raise ValueError("invalid threat model fields")
             if not isinstance(data["components"], list):
                 raise ValueError("invalid threat model components")
+            tasks = data.get("tasks", [])
+            if not isinstance(tasks, list) or not all(
+                isinstance(item, dict) and set(item) == {"task", "application"} for item in tasks
+            ):
+                raise ValueError("invalid task assignments")
             components = []
             for item in data["components"]:
                 if not isinstance(item, dict) or set(item) != {
@@ -216,6 +231,9 @@ def _read_threat_models(db: sqlite3.Connection) -> tuple[ThreatModel, ...]:
                 data["name"],
                 data["rtos"],
                 tuple(components),
+                tuple(TaskAssignment(**item) for item in tasks),
+                data.get("declaration_name"),
+                data.get("declaration_sha256"),
             )
             if (model.model_id, model.version) != (model_id, version):
                 raise ValueError("threat model identity does not match its journal key")

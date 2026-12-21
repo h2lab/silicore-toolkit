@@ -409,6 +409,45 @@ when the recipient may see the unmasked data. PDF generation is separate.
 
 ## Product assurance
 
+### Threat-model assumptions
+
+An open product journal can retain multiple versioned threat models. Create a
+model directly from a local RTOS declaration without connecting to a target:
+
+```text
+audit product create release.sqlite "Example device" 1.0
+audit product threat create apps "Compromised applications" camelot "/path/to/project" --compromised-applications
+audit product threat show apps 1
+audit product threat bind-task apps 1 hello-task hello
+audit product threat show apps 2
+audit product threat set apps 2 application hello trusted unknown
+audit product threat duplicate apps 2 alternative "Alternative assumptions"
+audit product threat list
+```
+
+Quote names and paths containing spaces. The optional
+`--compromised-applications` assumes that declared applications are untrusted
+and attacker-controlled; without it their trust and control remain unknown.
+The Camelot and Zephyr kernel components are initially trusted, while their
+attacker controllability remains unknown. The project declaration filename and
+SHA-256 are retained in the model; this does not establish what is running.
+
+`bind-task` is an explicit auditor-supplied relationship, not detection of a
+task or proof that it is compromised. Only declared applications can be bound.
+The displayed task assumptions follow the bound application's classifications.
+Use `unbind-task ID VERSION TASK` to remove a relationship. Component `set`
+accepts trust `trusted`, `untrusted` or `unknown`, and controllability
+`controlled`, `not_controlled` or `unknown`. Each change creates a new revision;
+the supplied version must still be current. Older revisions and duplicates remain
+available after reopening the product journal.
+
+These commands do not select an active model or bind a model to findings,
+campaigns, reports or LLM sessions. They do not automatically import tasks or
+verify the project against the target. Project-directory management and the
+unified project database are not yet implemented.
+
+### Product journal
+
 `audit product` keeps a separate local SQLite journal per release. It does not
 require `--llm-store`, Ghidra, an agent or a connected target. From the
 dashboard prompt:
