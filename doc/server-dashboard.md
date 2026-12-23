@@ -132,7 +132,13 @@ list, even when the server is disconnected. The central panel retains the
 available. On a narrow terminal the panels stack vertically. Focus the tab bar
 and use the left and right arrow keys to reach tabs outside the visible width.
 The dashboard reports a connection failure when offline, but local operations
-remain available. Submitting a command or agent request selects **Output** so
+remain available. `firmware list`, `firmware select`, `firmware architecture`,
+`firmware cfg` and the local path-analysis commands work without pyGdbServer.
+If the server disconnects, the dashboard reports the loss and remains available
+for local analysis.
+`firmware candidates` and `firmware dump` still require a connected target;
+`firmware suggest` requires a server connection for agent context. Submitting
+a command or agent request selects **Output** so
 its response remains visible. `--firmware-workspace DIR` selects the local
 workspace until a named project is selected; a selected project uses its own
 `firmware/` directory.
@@ -194,8 +200,20 @@ firmware decompile IMAGE_ID 0x08001000
 ```
 
 Use the address of an actual listed function in place of `0x08001000`.
-For a raw binary, provide its actual load address and a Ghidra language
-appropriate to the binary:
+For a raw binary, the default angr provider can infer a Cortex-M candidate or
+request an explicit architecture selection:
+
+```text
+firmware read ./firmware.bin --address 0x08000000
+firmware list
+firmware select 1
+firmware architecture
+firmware cfg
+```
+
+The inferred architecture and entry point are hypotheses, not proof. For
+Ghidra's interactive capabilities, provide a language appropriate to the
+binary:
 
 ```console
 silicore-dashboard --enable-ghidra --ghidra-home /opt/ghidra \
@@ -203,7 +221,7 @@ silicore-dashboard --enable-ghidra --ghidra-home /opt/ghidra \
 ```
 
 ```text
-firmware import ./firmware.bin --address 0x08000000
+firmware read ./firmware.bin --address 0x08000000
 firmware list
 firmware analyze IMAGE_ID
 firmware resolve-indirect IMAGE_ID
@@ -211,8 +229,11 @@ firmware correlate IMAGE_ID ghidra-v1.json ./stm32u5.svd --include-indirect
 ```
 
 The address and language above are examples, not defaults to assume. The
-optional indirect scan reconstructs addresses from static data and snapshot
-values; it is bounded and may miss accesses. ELF, BIN and dump identities
+numeric index displayed by `firmware list` can replace `IMAGE_ID` in these
+commands; UUIDs remain valid. The selected firmware is used by subsequent
+firmware analysis commands when `IMAGE_ID` is omitted; explicit IDs remain
+available. The optional indirect scan reconstructs addresses from static data
+and snapshot values; it is bounded and may miss accesses. ELF, BIN and dump identities
 are checked against saved analysis before review. Existing saved results can
 be reviewed without enabling Ghidra. Importing and inspecting an image does
 not establish that a connected target runs that image.

@@ -9,6 +9,7 @@ import json
 from typing import Any
 
 from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import ConnectionClosed
 
 
 class RpcError(Exception):
@@ -61,6 +62,12 @@ class JsonRpcClient:
             async with self._send_lock:
                 await self.websocket.send(json.dumps(message, ensure_ascii=False))
             return await asyncio.wait_for(future, timeout)
+        except ConnectionClosed as error:
+            if not future.done():
+                future.cancel()
+            elif not future.cancelled():
+                future.exception()
+            raise ConnectionError(f"WebSocket disconnected: {error}") from error
         finally:
             self._pending.pop(request_id, None)
 
@@ -69,11 +76,15 @@ class JsonRpcClient:
         if self.websocket is None:
             raise ConnectionError("not connected to pyGdbServer")
         message = {"jsonrpc": "2.0", "method": method, "params": dict(params or {})}
-        async with self._send_lock:
-            await self.websocket.send(json.dumps(message, ensure_ascii=False))
+        try:
+            async with self._send_lock:
+                await self.websocket.send(json.dumps(message, ensure_ascii=False))
+        except ConnectionClosed as error:
+            raise ConnectionError(f"WebSocket disconnected: {error}") from error
 
     async def _read_messages(self) -> None:
         assert self.websocket is not None
+        disconnected = "WebSocket disconnected"
         try:
             async for payload in self.websocket:
                 message = json.loads(payload)
@@ -100,9 +111,11 @@ class JsonRpcClient:
                     except asyncio.QueueFull:
                         pass
         except Exception as error:
+            disconnected = f"WebSocket disconnected: {error}"
+        finally:
             for future in self._pending.values():
                 if not future.done():
-                    future.set_exception(ConnectionError(f"WebSocket disconnected: {error}"))
+                    future.set_exception(ConnectionError(disconnected))
             self._pending.clear()
 
     async def close(self) -> None:

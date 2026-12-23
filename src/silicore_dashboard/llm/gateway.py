@@ -22,6 +22,7 @@ from silicore_dashboard.analysis import (
     AnalysisError,
     AnalysisIndirectProvider,
     AnalysisInteractionProvider,
+    AnalysisPathProvider,
     AnalysisProvider,
     save_analysis_result,
 )
@@ -867,6 +868,10 @@ class ToolGateway:
                         "firmware_dump_candidates",
                         "firmware_dump_region",
                         "firmware_analyze",
+                        "firmware_cfg",
+                        "firmware_paths",
+                        "firmware_check_path",
+                        "firmware_reachability",
                         "firmware_resolve_indirect",
                         "firmware_functions",
                         "firmware_decompile",
@@ -1503,6 +1508,10 @@ class ToolGateway:
             }
         if call.name in (
             "firmware_analyze",
+            "firmware_cfg",
+            "firmware_paths",
+            "firmware_check_path",
+            "firmware_reachability",
             "firmware_resolve_indirect",
             "firmware_functions",
             "firmware_decompile",
@@ -1757,7 +1766,16 @@ class ToolGateway:
         image = next((item for item in images if item.image_id == arguments["image_id"]), None)
         if image is None:
             raise AnalysisError(f"firmware image not found: {arguments['image_id']}")
-        if call.name == "firmware_analyze":
+        if call.name in {
+            "firmware_cfg",
+            "firmware_paths",
+            "firmware_check_path",
+            "firmware_reachability",
+        } and not isinstance(provider, AnalysisPathProvider):
+            raise AnalysisError(
+                f"analysis provider {provider.provider_id!r} does not support angr path analysis"
+            )
+        if call.name in {"firmware_analyze", "firmware_cfg"}:
             result = await asyncio.wait_for(
                 asyncio.to_thread(provider.analyze, image), timeout=call.timeout
             )
@@ -1775,6 +1793,18 @@ class ToolGateway:
                 "result_file": f"{provider.provider_id}-v1.json",
                 "limitations": result.get("limitations", []),
             }
+        if call.name in {"firmware_paths", "firmware_check_path", "firmware_reachability"}:
+            if not isinstance(provider, AnalysisPathProvider):
+                raise AnalysisError("angr path analysis is unavailable")
+            operation = {
+                "firmware_paths": "paths",
+                "firmware_check_path": "check-path",
+                "firmware_reachability": "reachability",
+            }[call.name]
+            return await asyncio.wait_for(
+                asyncio.to_thread(provider.explore_paths, image, operation, arguments),
+                timeout=call.timeout,
+            )
         if call.name == "firmware_resolve_indirect":
             if not isinstance(provider, AnalysisIndirectProvider):
                 raise AnalysisError(

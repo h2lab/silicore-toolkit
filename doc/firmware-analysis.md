@@ -238,7 +238,10 @@ The local dashboard commands are:
 
 ```text
 firmware list
+firmware select IMAGE_ID
 firmware import FILE [--address ADDRESS]
+firmware read FIRMWARE_BIN [--address ADDRESS]
+firmware architecture IMAGE_ID [--select ARCH --entry ADDRESS]
 firmware candidates
 firmware dump REGION_INDEX
 firmware analyze IMAGE_ID
@@ -249,10 +252,31 @@ firmware correlate IMAGE_ID RESULT_FILE SVD_FILE [--include-indirect]
 firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]
 ```
 
-`firmware list` and `firmware import` work without a target connection. ELF
-imports use `PT_LOAD` metadata. BIN imports require `--address`; other formats
-are rejected explicitly until an importer is added. `--firmware-workspace DIR`
-selects the persistent local image directory.
+`firmware list`, `firmware import`, and `firmware read` work without a target
+connection. `firmware read` imports a local BIN into the same workspace as
+`firmware import`. A load address is required: specify `--address`, or omit it
+when the selected file is a complete segment in a validated Silicore target-dump
+manifest. The latter uses the address recorded for that segment and records its
+provenance; it does not prove that the binary executes at that address. An
+explicit address overrides the recorded address, for example when analyzing an
+alias. Arbitrary BIN bytes do not reliably determine a unique load address.
+ELF imports use `PT_LOAD` metadata. Other formats are rejected explicitly until
+an importer is added. `--firmware-workspace DIR` selects the persistent local
+image directory.
+
+`firmware list` assigns and displays a persistent numeric index alongside each
+UUID. Any dashboard command accepting `IMAGE_ID`, including project and audit
+commands, accepts either value. Indexes are local to the firmware workspace and
+are not reused when an image is removed. Preserve `firmware-index.sqlite3` when
+moving or backing up the workspace; without it, indexes must be assigned again
+and may differ. The UUID remains the identity stored in manifests and evidence.
+The list also shows creation time, lowest declared region address, and recorded
+source and target identity when available. `firmware select IMAGE_ID` selects an
+existing image for subsequent firmware analysis commands: their `IMAGE_ID` can
+then be omitted, while an explicit ID overrides the selection for that command.
+Selection lasts for the dashboard session and is cleared when switching project
+workspaces. For a `check-path` with multiple waypoint addresses and no explicit
+image, use a `0x`-prefixed start address to distinguish it from an image index.
 
 Target acquisition requires a stopped GDB target and is deliberately
 operator-authorized. `firmware candidates` reads the server-declared memory map,
@@ -284,20 +308,49 @@ to the model.
 Timeout or cancellation does not publish an incomplete image, although an
 in-flight target read may still complete.
 
-## Angr ELF analysis
+## Angr firmware analysis
 
 Angr and Capstone are included in the standard installation. Angr is the
 default analysis provider and uses Capstone to decode instructions. Angr
 includes native dependencies but does not require Java or Ghidra. Use
 `--enable-ghidra` to select Ghidra instead.
 
-Import an ELF with `firmware import FILE`, then run `firmware analyze IMAGE_ID`.
+If angr reports incompatible Protobuf generated-code and runtime versions,
+reinstall the toolkit and its dependencies in the dashboard's Python
+environment, then restart the dashboard. Use an isolated environment if other
+packages require an incompatible Protobuf version.
+
+Import an ELF or BIN, then run `firmware analyze IMAGE_ID`.
 The result is saved as `analysis/angr-v1.json`; it can be reviewed and linked
 to a project in the same way as other saved results. The agent's
 `firmware_analyze` tool uses the selected provider and requires approval.
-Only one ELF artifact is currently supported; BIN and target dumps are rejected.
-The exact ELF digest is verified before and after analysis. The provider stages
-a digest-verified copy and normalizes Thumb addresses by removing the mode bit.
+Angr supports a single ELF or one complete binary segment, including a
+single-segment target dump. Multiple or partial segments are not combined or
+filled. The exact image identity is verified before and after analysis. The
+provider stages a digest-verified copy and normalizes Thumb addresses by
+removing the mode bit.
+
+For BIN input, `firmware architecture IMAGE_ID` shows bounded Capstone
+disassembly candidates for little-endian Cortex-M, ARM, AArch64 and RISC-V 64.
+The default provider automatically selects Cortex-M only when the vector table
+is plausible, at least 75% of the sampled bytes decode as Thumb instructions,
+and the other candidates score at least 25 percentage points lower. These are
+heuristics, not proof; a different architecture, processor variant, byte order
+or load address may be correct. Other cases require an explicit choice:
+
+```text
+firmware architecture IMAGE_ID --select cortex-m --entry 0x08000009
+firmware cfg IMAGE_ID
+```
+
+Selections may also use `arm`, `aarch64`, or `riscv64`; the entry must be inside
+the image, and Cortex-M entries must retain the Thumb bit. The selection is
+stored in `analysis/raw-model-v1.json` and bound to the image digest and base.
+Results retain the chosen model and the unverified confidence as limitations.
+Xtensa and RISC-V 32 are not supported by this angr backend. Ghidra can use the
+same inferred or selected model, but its generic language may not match the
+actual processor variant; use `--ghidra-language` when the exact language is
+known. Ghidra requires a compatible installed language for any other processor.
 
 This first backend exports angr CFGFast functions, decoded instructions,
 resolved call sites and basic blocks. Discovery is incomplete: indirect jumps,
@@ -315,6 +368,44 @@ The versioned result carries explicit `limitations`, propagated to evidence
 views, audit records and agent summaries. Absence of a function, call, path or
 reference does not establish its absence from the firmware or live target.
 To test the provider, run `tox -e angr`.
+
+### CFG and bounded symbolic paths
+
+These commands use the configured angr provider and one ELF or supported raw
+segment. They do not require a target connection:
+
+```text
+firmware cfg IMAGE_ID
+firmware paths IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]
+firmware check-path IMAGE_ID START ADDRESS... [--register NAME=VALUE] [--max-steps N]
+firmware reachability IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]
+```
+
+`cfg` runs CFGFast and saves the same `analysis/angr-v1.json` inventory as
+`firmware analyze`. `paths` searches for up to four paths, while `reachability`
+stops at the first one. `check-path` checks the exact instruction-address
+sequence returned by a previous search; include `START` as its first address.
+Addresses use `0x` hexadecimal notation. ARM Thumb instruction addresses
+retain their mode bit. Repeat `--register` for concrete register assumptions,
+for example `--register r0=0 --register r1=0x1000`.
+
+The initial state is an angr blank state with architecture defaults and loaded
+firmware-backed memory; uninitialized registers and memory are symbolic. Each result records these
+assumptions, the image digest, instruction addresses, solver constraints and
+satisfiability, and any truncation. Search is limited to 16 active states and
+1–256 instruction steps per path (64 by default). `found` establishes only
+feasibility under this model; `initial_unsatisfiable` identifies contradictory
+initial register constraints; `unknown` is not proof of unreachability or
+infeasibility. Indirect control flow, simulated external calls, unsupported
+instructions, modeling choices and limits can leave paths unexplored. This
+does not establish that the analyzed image is running on the target.
+
+The LLM tools `firmware_cfg`, `firmware_paths`, `firmware_check_path`, and
+`firmware_reachability` expose the same operations with auditor approval
+before firmware-derived evidence is disclosed. A timed-out or cancelled
+analysis can continue in the background. Results are recorded in an active
+audit journal, but symbolic exploration results are not saved as reusable
+analysis files.
 
 ## Optional Ghidra analysis and reverse engineering
 

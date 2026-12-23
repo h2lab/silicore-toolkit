@@ -175,12 +175,14 @@ def test_product_attaches_only_verified_analysis(tmp_path: Path) -> None:
 
     async def run() -> None:
         await _select_product(app, db, create=True)
-        await app._execute_audit_command(f"audit product attach firmware {image.image_id} app")
-        command = f"audit product attach analysis {image.image_id} app ghidra"
+        await app._execute_firmware_command("firmware list")
+        await app._execute_audit_command("audit product attach firmware 1 app")
+        command = "audit product attach analysis 1 app ghidra"
         await app._execute_audit_command(command)
         await app._execute_audit_command(f'audit product report "{report}"')
         records = json.loads(report.read_text())["history"]
         artifacts = records[1]["action"]["artifacts"]
+        assert records[0]["action"]["artifacts"][0]["reference"] == image.image_id
         assert [a["sha256"] for a in artifacts] == [
             digest,
             hashlib.sha256(result.read_bytes()).hexdigest(),
@@ -228,7 +230,8 @@ def test_product_instruction_evidence_reopens_with_svd_and_finding(tmp_path: Pat
     async def run() -> None:
         execute = app._execute_audit_command
         await _select_product(app, db, create=True)
-        command = f"audit product attach instruction {image.image_id} app ghidra"
+        await app._execute_firmware_command("firmware list")
+        command = "audit product attach instruction 1 app ghidra"
         with pytest.raises(ValueError, match="instruction"):
             await execute(f"{command} 0x8001000 0x8001002")
         await execute(f'{command} 0x8001000 0x8001000 "{svd}"')
@@ -309,9 +312,8 @@ def test_product_correlates_instruction_with_dwarf_and_authorized_source(
 
     async def run() -> None:
         await _select_product(app, db, create=True)
-        command = (
-            f"audit product attach correlate {image.image_id} app ghidra {start:#x} {address:#x}"
-        )
+        await app._execute_firmware_command("firmware list")
+        command = f"audit product attach correlate 1 app ghidra {start:#x} {address:#x}"
         with pytest.raises(ValueError):
             await app._execute_audit_command(f"{command} --source ../example.c")
         with pytest.raises(ValueError):
@@ -474,9 +476,8 @@ def test_product_identity_attachment_from_real_session_journal(tmp_path: Path) -
 
     async def run() -> None:
         await _select_product(app, db, create=True)
-        await app._execute_audit_command(
-            f"audit product attach identity {image.image_id} app {sequence}"
-        )
+        await app._execute_firmware_command("firmware list")
+        await app._execute_audit_command(f"audit product attach identity 1 app {sequence}")
         await _select_product(app, db)
 
     try:
@@ -710,6 +711,27 @@ def test_ghidra_provider_requires_language_metadata_for_raw_bins(
 
     with pytest.raises(AnalysisError, match="requires a Ghidra language ID"):
         GhidraProvider(home).analyze(image)
+
+
+def test_ghidra_uses_capstone_cortex_m_hypothesis_with_limitations(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    source = tmp_path / "cortex.bin"
+    source.write_bytes(
+        struct.pack("<II", 0x20002000, 0x08001009) + bytes.fromhex("0120002800d002217047") * 16
+    )
+    image = FirmwareWorkspace(tmp_path / "workspace").import_image(source, 0x08001000)
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    provider._analyze_program = Mock(
+        return_value=_analysis_result(image, firmware_input_digest(image))
+    )
+
+    result = provider.analyze(image)
+
+    assert provider._analyze_program.call_args.args[4] == "ARM:LE:32:Cortex"
+    assert provider._analyze_program.call_args.args[7] == 0x08001008
+    assert any("Capstone/vector heuristic" in item for item in result["limitations"])
+    assert any("may not match the processor variant" in item for item in result["limitations"])
 
 
 @pytest.mark.parametrize(
@@ -1537,8 +1559,9 @@ def test_dashboard_routes_function_listing_and_decompilation(
     )
     app._append_output = Mock()
 
-    asyncio.run(app.execute_command(f"firmware functions {image.image_id} Reset"))
-    asyncio.run(app.execute_command(f"firmware decompile {image.image_id} 0x08001000"))
+    workspace.indexed_images()
+    asyncio.run(app.execute_command("firmware functions 1 Reset"))
+    asyncio.run(app.execute_command("firmware decompile 1 0x08001000"))
 
     output = [call.args[0] for call in app._append_output.call_args_list]
     assert "0x8001000  Reset_Handler" in output
@@ -1573,7 +1596,8 @@ def test_dashboard_resolves_indirect_references_without_agent(tmp_path: Path) ->
     )
     app._append_output = Mock()
 
-    asyncio.run(app.execute_command(f"firmware resolve-indirect {image.image_id}"))
+    workspace.indexed_images()
+    asyncio.run(app.execute_command("firmware resolve-indirect 1"))
 
     assert (image.directory / "analysis" / "ghidra-indirect-v1.json").is_file()
     assert any(
@@ -1688,9 +1712,8 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     )
     monkeypatch.setattr(app, "_agent_request", agent_request)
 
-    asyncio.run(
-        app.execute_command(f"firmware correlate {image.image_id} fixture-v1.json {svd_path}")
-    )
+    workspace.indexed_images()
+    asyncio.run(app.execute_command(f"firmware correlate 1 fixture-v1.json {svd_path}"))
 
     output = [call.args[0] for call in app._append_output.call_args_list]
     assert any("GPIOA.ODR" in line and "0x40000014" in line for line in output), output
@@ -1698,11 +1721,7 @@ def test_dashboard_correlates_saved_analysis_with_local_svd_without_ghidra(
     assert any("SVD fields: ODR0" in line for line in output)
     assert any("1 register mapping(s) across 1 function(s)" in line for line in output)
 
-    asyncio.run(
-        app.execute_command(
-            f"firmware suggest {image.image_id} fixture-v1.json {svd_path} 0x08001000"
-        )
-    )
+    asyncio.run(app.execute_command(f"firmware suggest 1 fixture-v1.json {svd_path} 0x08001000"))
     prompt = agent_request.await_args.args[0]
     assert "skill_list" in prompt
     assert "knowledge_search" in prompt
@@ -1933,7 +1952,8 @@ def test_firmware_analyze_command_runs_offline_and_persists_provider_result(
     )
     app._append_output = Mock()
 
-    asyncio.run(app.execute_command(f"firmware analyze {image.image_id}"))
+    asyncio.run(app.execute_command("firmware list"))
+    asyncio.run(app.execute_command("firmware analyze 1"))
 
     analysis_path = image.directory / "analysis" / "fixture-v1.json"
     assert json.loads(analysis_path.read_text(encoding="utf-8"))["provider"] == "fixture"

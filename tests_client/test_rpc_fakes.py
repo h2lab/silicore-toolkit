@@ -7,6 +7,7 @@ import asyncio
 from typing import Any
 
 import pytest
+from websockets.asyncio.server import ServerConnection, serve
 
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 from rpc_fakes import FakeRpcServer, RpcFailure
@@ -73,3 +74,26 @@ def test_fake_server_broadcasts_notifications() -> None:
     assert notification["method"] == "log.event"
     assert notification["params"] == {"source": "ocd", "message": "probe ready"}
     assert FakeRpcServer().methods == []
+
+
+def test_clean_disconnect_fails_pending_and_subsequent_requests() -> None:
+    async def exercise() -> None:
+        async def handler(websocket: ServerConnection) -> None:
+            await websocket.recv()
+            await websocket.close()
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            client = JsonRpcClient(f"ws://127.0.0.1:{port}")
+            await client.connect()
+            try:
+                with pytest.raises(ConnectionError, match="WebSocket disconnected"):
+                    await asyncio.wait_for(client.request("pending"), 2)
+                with pytest.raises(ConnectionError, match="WebSocket disconnected"):
+                    await client.request("after-disconnect")
+                with pytest.raises(ConnectionError, match="WebSocket disconnected"):
+                    await client.notify("after-disconnect")
+            finally:
+                await client.close()
+
+    asyncio.run(exercise())

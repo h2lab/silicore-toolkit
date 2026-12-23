@@ -73,6 +73,17 @@ class AnalysisIndirectProvider(Protocol):
         ...
 
 
+@runtime_checkable
+class AnalysisPathProvider(AnalysisProvider, Protocol):
+    """Optional bounded symbolic path exploration."""
+
+    def explore_paths(
+        self, image: FirmwareImage, operation: str, arguments: JsonObject
+    ) -> JsonObject:
+        """Explore local firmware paths with explicit initial assumptions."""
+        ...
+
+
 def verify_analysis_input(
     image: FirmwareImage, analysis: FirmwareAnalysis, provider_id: str | None = None
 ) -> None:

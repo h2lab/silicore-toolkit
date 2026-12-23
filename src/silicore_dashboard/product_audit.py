@@ -873,6 +873,17 @@ class ProductSession:
                 raise ValueError("use project --create or project --load to select a project")
         if self._active is None:
             raise ValueError("use project --create or project --load first")
+        if (
+            len(args) >= 3
+            and args[0] == "attach"
+            and args[1] in {"firmware", "analysis", "instruction", "correlate", "identity"}
+            and args[2].isascii()
+            and args[2].isdigit()
+        ):
+            image = await asyncio.to_thread(workspace.resolve_image, args[2])
+            if image is None:
+                raise ValueError("unknown firmware image")
+            args = [*args[:2], image.image_id, *args[3:]]
         path, project = self._active
         action: AuditAction
         match args:

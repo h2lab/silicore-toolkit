@@ -550,9 +550,10 @@ def link_project_firmware(
     )
     if executable is None or executable.sha256 is None:
         raise ValueError("select a declared executable with a transferred artifact digest")
-    image = _workspace(project).get_image(image_id)
+    image = _workspace(project).resolve_image(image_id)
     if image is None:
         raise ValueError("unknown firmware image")
+    image_id = image.image_id
     if _elf_digest(image) != executable.sha256:
         raise ValueError("firmware ELF digest does not match the project artifact")
     analysis_digest = None if provider is None else load_firmware_analysis(image, provider)[1]

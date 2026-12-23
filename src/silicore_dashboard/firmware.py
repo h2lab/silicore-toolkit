@@ -6,6 +6,7 @@
 import base64
 import binascii
 from collections.abc import Iterable, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -13,10 +14,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
 import stat
 from tempfile import TemporaryDirectory
 from typing import Any, BinaryIO, Protocol
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import lief
 
@@ -58,6 +60,16 @@ class FirmwareImage:
     def manifest_path(self) -> Path:
         """Return the manifest file for this image."""
         return self.directory / "manifest.json"
+
+
+@dataclass(frozen=True)
+class DumpSegmentOrigin:
+    """Verified address and content identity of a recorded target-dump segment."""
+
+    image_id: str
+    address: int
+    sha256: str
+    target: dict[str, Any]
 
 
 def default_firmware_workspace() -> Path:
@@ -441,6 +453,46 @@ def firmware_input_digest(image: FirmwareImage) -> str:
     return digest
 
 
+def recorded_dump_segment_origin(source: Path) -> DumpSegmentOrigin:
+    """Recover a segment address from its validated target-dump manifest.
+
+    Raises
+    ------
+    FirmwareError
+        If the selected file has no unique complete recorded dump segment.
+    OSError
+        If the selected file or manifest cannot be inspected.
+    """
+    source = source.expanduser().resolve(strict=True)
+    if not source.is_file():
+        raise FirmwareError(f"Firmware image is not a file: {source}")
+    image_directory = source.parent.parent
+    try:
+        image_id = str(UUID(image_directory.name))
+    except ValueError as error:
+        raise FirmwareError("BIN load address is unknown; provide --address ADDRESS") from error
+    if image_id != image_directory.name:
+        raise FirmwareError("BIN load address is unknown; provide --address ADDRESS")
+    image = FirmwareWorkspace(image_directory.parent).get_image(image_id)
+    origin = image.manifest.get("origin") if image is not None else None
+    if image is None or not isinstance(origin, dict) or origin.get("kind") != "target-dump":
+        raise FirmwareError("BIN load address is unknown; provide --address ADDRESS")
+    matches = [
+        segment
+        for region in image.manifest["regions"]
+        for segment in region["segments"]
+        if (image.directory / segment["path"]).resolve() == source
+        and segment.get("file_offset", 0) == 0
+        and segment["size"] == source.stat().st_size
+    ]
+    if len(matches) != 1:
+        raise FirmwareError("BIN load address is ambiguous; provide --address ADDRESS")
+    segment = matches[0]
+    return DumpSegmentOrigin(
+        image.image_id, segment["start"], segment["sha256"], dict(image.manifest["target"])
+    )
+
+
 def _workspace_directory(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     if not root.is_dir():
@@ -495,6 +547,86 @@ class FirmwareWorkspace:
             images.append(FirmwareImage(directory.name, directory, manifest))
         return tuple(images)
 
+    def indexed_images(self) -> tuple[tuple[int, FirmwareImage], ...]:
+        """Return images with persistent, workspace-local numeric indexes.
+
+        Indexes are never reused, including when an image is removed.
+
+        Raises
+        ------
+        FirmwareError
+            If an image or the index location is invalid.
+        OSError
+            If the workspace cannot be inspected.
+        sqlite3.Error
+            If the index database cannot be read or updated.
+        """
+        images = self.list_images()
+        if not images:
+            return ()
+        database = self.root / "firmware-index.sqlite3"
+        if database.is_symlink():
+            raise FirmwareError("firmware index database must not be a symbolic link")
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS image_indexes ("
+                "idx INTEGER PRIMARY KEY AUTOINCREMENT, image_id TEXT NOT NULL UNIQUE)"
+            )
+            existing = {
+                image_id: index
+                for index, image_id in db.execute("SELECT idx, image_id FROM image_indexes")
+            }
+            indexed: list[tuple[int, FirmwareImage]] = []
+            for image in images:
+                index = existing.get(image.image_id)
+                if index is None:
+                    cursor = db.execute(
+                        "INSERT INTO image_indexes (image_id) VALUES (?)", (image.image_id,)
+                    )
+                    index = cursor.lastrowid
+                    if index is None:
+                        raise FirmwareError("firmware index could not be assigned")
+                indexed.append((index, image))
+        return tuple(sorted(indexed, key=lambda item: item[0]))
+
+    def resolve_image(self, reference: str) -> FirmwareImage | None:
+        """Resolve a UUID or a previously listed numeric index to a validated image.
+
+        Parameters
+        ----------
+        reference : str
+            Image UUID or decimal index from ``firmware list``.
+
+        Returns
+        -------
+        FirmwareImage or None
+            The selected image, or None if the reference no longer exists.
+
+        Raises
+        ------
+        FirmwareError
+            If the index is unavailable or the selected image is invalid.
+        OSError
+            If the workspace or image cannot be inspected.
+        sqlite3.Error
+            If the index database cannot be read.
+        """
+        if re.fullmatch(r"[0-9]+", reference) is None:
+            return self.get_image(reference)
+        if len(reference) > 19 or not 1 <= int(reference) <= 2**63 - 1:
+            return None
+        database = self.root / "firmware-index.sqlite3"
+        if database.is_symlink():
+            raise FirmwareError("firmware index database must not be a symbolic link")
+        if not database.exists():
+            raise FirmwareError("firmware index unavailable; run `firmware list` first")
+        with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute(
+                "SELECT image_id FROM image_indexes WHERE idx = ?", (int(reference),)
+            ).fetchone()
+        return None if row is None else self.get_image(row[0])
+
     def inspect_images(self) -> tuple[tuple[FirmwareImage, ...], dict[str, str]]:
         """List valid images and report each unavailable image independently.
 
@@ -546,7 +678,13 @@ class FirmwareWorkspace:
             image_id, directory, _load_manifest(directory / "manifest.json", image_id)
         )
 
-    def import_image(self, source: Path, load_address: int | None = None) -> FirmwareImage:
+    def import_image(
+        self,
+        source: Path,
+        load_address: int | None = None,
+        *,
+        dump_origin: DumpSegmentOrigin | None = None,
+    ) -> FirmwareImage:
         """Import an ELF or raw BIN without requiring a connected target.
 
         Parameters
@@ -555,6 +693,8 @@ class FirmwareWorkspace:
             Local ELF or BIN file to preserve in the workspace.
         load_address
             Required address for a raw BIN; ignored for an ELF.
+        dump_origin : DumpSegmentOrigin or None
+            Previously verified dump segment from which the BIN address was recovered.
 
         Raises
         ------
@@ -577,6 +717,10 @@ class FirmwareWorkspace:
                 raise FirmwareError("raw BIN imports require --address")
         elif load_address is not None:
             raise FirmwareError("--address is only valid for raw BIN imports")
+        if dump_origin is not None and (
+            image_format != "bin" or load_address != dump_origin.address
+        ):
+            raise FirmwareError("recorded dump address does not match the BIN import")
 
         _workspace_directory(self.root)
         image_id = str(uuid4())
@@ -586,6 +730,8 @@ class FirmwareWorkspace:
             artifact = staging / artifact_path
             artifact.parent.mkdir(parents=True)
             size, digest = _copy_image(source, artifact)
+            if dump_origin is not None and digest != dump_origin.sha256:
+                raise FirmwareError("dump segment changed while it was being imported")
             if image_format == "elf":
                 architecture, entrypoint, regions = _loadable_segments(
                     artifact, artifact_path, size
@@ -606,7 +752,14 @@ class FirmwareWorkspace:
                         "source": "bin",
                         "qualification": {
                             "status": "not-applicable",
-                            "evidence": ["Explicit import address; not evidence of target memory"],
+                            "evidence": [
+                                (
+                                    f"Address from target-dump manifest {dump_origin.image_id}"
+                                    if dump_origin is not None
+                                    else "Explicit import address"
+                                )
+                                + "; not evidence of current target memory"
+                            ],
                         },
                         "status": "imported",
                         "segments": [
@@ -638,6 +791,13 @@ class FirmwareWorkspace:
                 ],
                 "regions": regions,
             }
+            if dump_origin is not None:
+                manifest["origin"]["address_provenance"] = {
+                    "kind": "target-dump",
+                    "image_id": dump_origin.image_id,
+                    "segment_sha256": dump_origin.sha256,
+                }
+                manifest["origin"]["source_target"] = dump_origin.target
             _manifest_file(staging / "manifest.json", manifest)
             destination = _save_staging_directory(staging, self.root, image_id)
         return FirmwareImage(image_id, destination, manifest)

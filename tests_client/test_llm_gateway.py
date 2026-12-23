@@ -442,6 +442,48 @@ class AnalysisRequester:
         return "void Reset_Handler(void) {}"
 
 
+def test_agent_path_tools_require_approval_and_dispatch(tmp_path: Path) -> None:
+    class PathProvider(AnalysisRequester):
+        def explore_paths(
+            self, image: FirmwareImage, operation: str, arguments: JsonObject
+        ) -> JsonObject:
+            self.calls.append((operation, image.image_id))
+            return {"operation": operation, "status": "found", "arguments": arguments}
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        provider = PathProvider()
+        approvals: list[str] = []
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            approvals.append(request.payload_json)
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=provider,
+        )
+        common = {"image_id": image.image_id, "start": "0x1000"}
+        for name, options, expected in (
+            ("firmware_cfg", {"image_id": image.image_id}, "analyze"),
+            ("firmware_paths", {**common, "target": "0x2000"}, "paths"),
+            ("firmware_reachability", {**common, "target": "0x2000"}, "reachability"),
+            ("firmware_check_path", {**common, "path": ["0x1000", "0x1000"]}, "check-path"),
+        ):
+            (response,) = await gateway.execute(_plan(ToolCall(name, name, options)), _context())
+            assert not response.is_error, response.content
+            assert provider.calls[-1] == (expected, image.image_id)
+        assert len(approvals) == 4
+
+    asyncio.run(exercise())
+
+
 def test_agent_can_analyze_and_browse_an_approved_local_image(tmp_path: Path) -> None:
     async def exercise() -> None:
         source = tmp_path / "firmware.bin"

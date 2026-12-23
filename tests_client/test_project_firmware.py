@@ -75,11 +75,20 @@ def test_project_firmware_associations_survive_reload_and_detect_stale_inputs(
         assert entry["component"] == "hello"
         assert set(entry["matching_images"]) == {image.image_id, duplicate.image_id}
         assert entry["local_status"] == "current"
+        indexes = {item.image_id: index for index, item in workspace.indexed_images()}
         link = json.loads(
             await app._manage_project(
-                ["--firmware-link", "application", "hello", elf, image.image_id, "ghidra"]
+                [
+                    "--firmware-link",
+                    "application",
+                    "hello",
+                    elf,
+                    str(indexes[image.image_id]),
+                    "ghidra",
+                ]
             )
         )
+        assert link["image_id"] == image.image_id
         assert link["artifact_sha256"] == firmware_input_digest(image)
         assert link["analysis_sha256"]
         assert link["local_status"] == "current"
