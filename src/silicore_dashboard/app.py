@@ -13,7 +13,7 @@ from pathlib import Path
 import shlex
 import sqlite3
 from typing import Any, NoReturn, cast
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from rich.text import Text
 from textual.app import App, ComposeResult
@@ -65,11 +65,13 @@ from .analysis.indirect import (
     reconstruction_json,
     save_indirect_result,
 )
+from .analysis.raw_architecture import inspect_raw_architecture, select_raw_architecture
 from .display import format_structure, parse_structured_text
 from .firmware import (
     FirmwareWorkspace,
     decode_dump_candidates,
     default_firmware_workspace,
+    recorded_dump_segment_origin,
 )
 from .llm.approval import ApprovalRequest, ApprovalResponse
 from .llm.approval_panel import ApprovalPanel
@@ -258,6 +260,29 @@ def _firmware_path_arguments(action: str, words: list[str]) -> JsonObject:
     return {
         key: value for key, value in vars(parser.parse_args(words)).items() if value is not None
     }
+
+
+def _firmware_positionals(words: list[str]) -> list[str]:
+    result: list[str] = []
+    skip_value = False
+    for word in words:
+        if skip_value:
+            skip_value = False
+        elif word in {"--register", "--max-steps"}:
+            skip_value = True
+        elif not word.startswith("--"):
+            result.append(word)
+    return result
+
+
+def _firmware_reference(word: str) -> bool:
+    if word.isdecimal():
+        return True
+    try:
+        UUID(word)
+    except ValueError:
+        return False
+    return True
 
 
 def _firmware_suggestion_prompt(
@@ -618,6 +643,7 @@ class SilicoreDashboardApp(App[None]):
         self._projects = Projects()
         self._saved_project: SavedProject | None = None
         self._selected_elf: str | None = None
+        self._selected_firmware: str | None = None
         self._agent_settings = agent
         self._audit_journal: ContextStore | None = None
         self._audit_transition = False
@@ -1309,6 +1335,7 @@ class SilicoreDashboardApp(App[None]):
                 "help",
                 "import",
                 "read",
+                "architecture",
                 "list",
                 "analyze",
                 "cfg",
@@ -1827,6 +1854,7 @@ class SilicoreDashboardApp(App[None]):
             self._saved_project = saved
             self._firmware_workspace.root = saved.firmware
             self._firmware_candidates.clear()
+            self._selected_firmware = None
             if args[0] in {"--load", "--reload"}:
                 self._audit.clear_project()
                 self._selected_elf = None
@@ -1925,8 +1953,10 @@ class SilicoreDashboardApp(App[None]):
         if not arguments or arguments[0].lower() == "help":
             for line in (
                 "firmware list",
+                "firmware select IMAGE_ID",
                 "firmware import FILE [--address ADDRESS]",
-                "firmware read FIRMWARE_BIN --address ADDRESS",
+                "firmware read FIRMWARE_BIN [--address ADDRESS]",
+                "firmware architecture IMAGE_ID [--select ARCH --entry ADDRESS]",
                 "firmware candidates",
                 "firmware dump REGION_INDEX",
                 "firmware analyze IMAGE_ID",
@@ -1946,14 +1976,77 @@ class SilicoreDashboardApp(App[None]):
                 self._append_output(line)
             self._append_output(
                 f"Local workspace: {self._firmware_workspace.root} "
-                "(ELF imports need no target; raw BIN imports need --address)"
+                "(ELF imports need no target; raw BIN imports need a known load address)"
             )
             self._append_output(
                 "IMAGE_ID accepts a UUID or its persistent index from firmware list."
             )
+            self._append_output(
+                "After firmware select, IMAGE_ID may be omitted from firmware analysis commands."
+            )
             return {"command": "firmware.help"}
 
         action = arguments[0].lower()
+        if action == "select":
+            if len(arguments) != 2:
+                raise ValueError("Usage: firmware select IMAGE_ID")
+            image = await asyncio.to_thread(self._firmware_workspace.resolve_image, arguments[1])
+            if image is None:
+                raise ValueError(f"firmware image not found: {arguments[1]}")
+            self._selected_firmware = image.image_id
+            self._append_output(f"Selected firmware {image.image_id}")
+            return {"image_id": image.image_id}
+
+        if self._selected_firmware is not None:
+            words = arguments[1:]
+            positionals = _firmware_positionals(words)
+            use_selected = (
+                (action in {"cfg", "analyze", "resolve-indirect"} and not words)
+                or (action == "architecture" and (not words or words[0].startswith("--")))
+                or (action in {"paths", "reachability"} and len(positionals) == 2)
+                or (
+                    action == "check-path"
+                    and len(positionals) >= 2
+                    and (len(positionals) == 2 or positionals[0].lower().startswith("0x"))
+                )
+                or (
+                    action == "functions"
+                    and (not words or (len(words) == 1 and not _firmware_reference(words[0])))
+                )
+                or (action == "decompile" and len(words) == 1)
+                or (
+                    action in {"correlate", "suggest"}
+                    and len([word for word in words if word != "--include-indirect"])
+                    == (2 if action == "correlate" else 3)
+                )
+            )
+            if use_selected:
+                arguments = [arguments[0], self._selected_firmware, *words]
+        if action == "architecture":
+            parser = _ElfArgumentParser(prog="firmware architecture", add_help=False)
+            parser.add_argument("image_id")
+            parser.add_argument("--select", choices=("cortex-m", "arm", "aarch64", "riscv64"))
+            parser.add_argument("--entry")
+            options = parser.parse_args(arguments[1:])
+            if (options.select is None) != (options.entry is None):
+                raise ValueError("use --select ARCH and --entry ADDRESS together")
+            image = await asyncio.to_thread(
+                self._firmware_workspace.resolve_image, options.image_id
+            )
+            if image is None:
+                raise ValueError(f"firmware image not found: {options.image_id}")
+            if options.select is None:
+                architecture = await asyncio.to_thread(inspect_raw_architecture, image)
+            else:
+                try:
+                    entry = int(options.entry, 0)
+                except ValueError as error:
+                    raise ValueError("entry must be a decimal or 0x-prefixed address") from error
+                architecture = await asyncio.to_thread(
+                    select_raw_architecture, image, options.select, entry
+                )
+            self._append_output(format_structure(architecture))
+            return architecture
         if action in {"cfg", "paths", "check-path", "reachability"}:
             names = {
                 "cfg": "firmware_cfg",
@@ -2008,22 +2101,60 @@ class SilicoreDashboardApp(App[None]):
             summaries: list[JsonValue] = []
             for index, image in images:
                 artifacts = image.manifest["artifacts"]
+                regions = image.manifest["regions"]
+                starts = [region["start"] for region in regions]
+                base_address = min(starts) if starts else None
+                origin = image.manifest.get("origin")
+                if not isinstance(origin, dict):
+                    origin = {}
+                target = image.manifest["target"]
+                source_target = origin.get("source_target")
+                if isinstance(source_target, dict):
+                    target = source_target
+                fingerprint = target.get("fingerprint")
+                if not isinstance(fingerprint, dict):
+                    fingerprint = {}
+                source_parts = [str(origin.get("kind") or "unknown")]
+                if origin.get("source"):
+                    source_parts.append(str(origin["source"]))
+                provenance = origin.get("address_provenance")
+                if not isinstance(provenance, dict):
+                    provenance = {}
+                if provenance.get("image_id"):
+                    source_parts.append(f"dump {provenance['image_id']}")
+                for key in ("board", "vendor", "soc"):
+                    value = target.get(key) or fingerprint.get(key)
+                    if value:
+                        source_parts.append(f"{key}={value}")
+                if fingerprint.get("confidence"):
+                    source_parts.append(f"confidence={fingerprint['confidence']}")
+                source = ", ".join(source_parts)
+                is_selected = image.image_id == self._selected_firmware
                 summary: JsonObject = {
                     "index": index,
                     "image_id": image.image_id,
-                    "created_at": image.manifest["created_at"],
+                    "created_at": image.manifest.get("created_at"),
+                    "base_address": base_address,
+                    "source": source,
+                    "selected": is_selected,
                     "artifact_count": len(artifacts),
                     "directory": str(image.directory),
                 }
                 summaries.append(summary)
                 self._append_output(
-                    f"{index} · {image.image_id} · {len(artifacts)} artifact(s) · {image.directory}"
+                    f"{index} · {image.image_id} · {'selected · ' if is_selected else ''}"
+                    f"created {image.manifest.get('created_at') or 'unknown'} · "
+                    f"base {f'{base_address:#x}' if base_address is not None else 'unknown'} · "
+                    f"source {source} · {len(artifacts)} artifact(s) · {image.directory}"
                 )
             return {"images": summaries}
 
         if action in {"import", "read"}:
-            if action == "read" and (len(arguments) != 4 or arguments[2] != "--address"):
-                raise ValueError("Usage: firmware read FIRMWARE_BIN --address ADDRESS")
+            if action == "read" and (
+                len(arguments) not in (2, 4)
+                or (len(arguments) == 4 and arguments[2] != "--address")
+            ):
+                raise ValueError("Usage: firmware read FIRMWARE_BIN [--address ADDRESS]")
             if len(arguments) not in (2, 4) or (
                 len(arguments) == 4 and arguments[2] != "--address"
             ):
@@ -2031,10 +2162,17 @@ class SilicoreDashboardApp(App[None]):
             if action == "read" and Path(arguments[1]).suffix.lower() != ".bin":
                 raise ValueError("firmware read requires a .bin file")
             address = int(arguments[3], 0) if len(arguments) == 4 else None
+            dump_origin = None
+            if action == "read" and address is None:
+                dump_origin = await asyncio.to_thread(
+                    recorded_dump_segment_origin, Path(arguments[1])
+                )
+                address = dump_origin.address
             image = await asyncio.to_thread(
                 self._firmware_workspace.import_image,
                 Path(arguments[1]),
                 address,
+                dump_origin=dump_origin,
             )
             artifact = image.manifest["artifacts"][0]
             self._append_output(
@@ -2042,12 +2180,23 @@ class SilicoreDashboardApp(App[None]):
                 f"({artifact['size']} bytes, SHA-256 {artifact['sha256']})"
             )
             self._append_output(f"Manifest: {image.manifest_path}")
+            if dump_origin is not None:
+                self._append_output(
+                    f"Load address {dump_origin.address:#x} recorded in target dump "
+                    f"{dump_origin.image_id}"
+                )
             return {
                 "image_id": image.image_id,
                 "manifest": str(image.manifest_path),
                 "format": artifact["format"],
                 "size": artifact["size"],
                 "sha256": artifact["sha256"],
+                "load_address": address,
+                "address_source": (
+                    "target-dump"
+                    if dump_origin is not None
+                    else "operator" if address is not None else None
+                ),
             }
 
         if action == "candidates":
@@ -2885,10 +3034,19 @@ def _help_text(
             ),
             "firmware": (
                 "  firmware list",
+                "  firmware select IMAGE_ID",
                 "  firmware import FILE [--address ADDRESS]",
-                "  firmware read FIRMWARE_BIN --address ADDRESS",
+                "  firmware read FIRMWARE_BIN [--address ADDRESS]",
+                "  firmware architecture IMAGE_ID [--select ARCH --entry ADDRESS]",
                 "  firmware candidates",
                 "  firmware dump INDEX",
+                "  firmware analyze IMAGE_ID",
+                "  firmware resolve-indirect IMAGE_ID",
+                "  firmware functions IMAGE_ID [FILTER]",
+                "  firmware decompile IMAGE_ID ADDRESS",
+                "  firmware correlate IMAGE_ID RESULT_FILE SVD_FILE [--include-indirect]",
+                "  firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS "
+                "[--include-indirect]",
                 "  firmware cfg IMAGE_ID",
                 "  firmware paths IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]",
                 "  firmware check-path IMAGE_ID START ADDRESS... [--register NAME=VALUE] "
@@ -2897,6 +3055,7 @@ def _help_text(
                 "[--max-steps N]",
                 "  Import ELF or address-based BIN images and inspect or dump declared Flash regions.",
                 "  IMAGE_ID accepts a UUID or its persistent index from firmware list.",
+                "  After selection, IMAGE_ID may be omitted from firmware analysis commands.",
                 "  Use firmware help for all available operations.",
             ),
             "elf": (

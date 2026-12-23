@@ -194,8 +194,20 @@ firmware decompile IMAGE_ID 0x08001000
 ```
 
 Use the address of an actual listed function in place of `0x08001000`.
-For a raw binary, provide its actual load address and a Ghidra language
-appropriate to the binary:
+For a raw binary, the default angr provider can infer a Cortex-M candidate or
+request an explicit architecture selection:
+
+```text
+firmware read ./firmware.bin --address 0x08000000
+firmware list
+firmware select 1
+firmware architecture
+firmware cfg
+```
+
+The inferred architecture and entry point are hypotheses, not proof. For
+Ghidra's interactive capabilities, provide a language appropriate to the
+binary:
 
 ```console
 silicore-dashboard --enable-ghidra --ghidra-home /opt/ghidra \
@@ -212,9 +224,10 @@ firmware correlate IMAGE_ID ghidra-v1.json ./stm32u5.svd --include-indirect
 
 The address and language above are examples, not defaults to assume. The
 numeric index displayed by `firmware list` can replace `IMAGE_ID` in these
-commands; UUIDs remain valid. The optional indirect scan reconstructs
-addresses from static data and snapshot
-values; it is bounded and may miss accesses. ELF, BIN and dump identities
+commands; UUIDs remain valid. The selected firmware is used by subsequent
+firmware analysis commands when `IMAGE_ID` is omitted; explicit IDs remain
+available. The optional indirect scan reconstructs addresses from static data
+and snapshot values; it is bounded and may miss accesses. ELF, BIN and dump identities
 are checked against saved analysis before review. Existing saved results can
 be reviewed without enabling Ghidra. Importing and inspecting an image does
 not establish that a connected target runs that image.

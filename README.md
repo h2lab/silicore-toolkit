@@ -37,9 +37,8 @@ Silicore brings these perspectives together in one investigation environment.
 
 ### Firmware reverse engineering
 
-Silicore uses angr and Capstone by default to analyse ELF firmware images and
-expose structured information for further investigation. Ghidra is available
-as an optional analysis backend for ELF and raw binary images.
+Silicore uses angr and Capstone by default to analyse ELF images and supported
+raw firmware segments. Ghidra is available as an optional analysis backend.
 
 - Import ELF and raw binary firmware images.
 - Acquire firmware images from a connected target.

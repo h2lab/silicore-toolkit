@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 H2Lab Development Team
 # SPDX-License-Identifier: Apache-2.0
 
-"""Angr-backed ELF inventory for the dashboard."""
+"""Angr-backed firmware inventory for the dashboard."""
 
 import hashlib
 import importlib
@@ -15,6 +15,7 @@ from typing import Any
 from ..firmware import FirmwareError, FirmwareImage, FirmwareWorkspace, firmware_input_identity
 from ..llm.contracts import JsonObject, JsonValue
 from .provider import AnalysisError
+from .raw_architecture import RawModel, resolve_raw_model, staged_raw_binary
 
 _MAX_FUNCTIONS = 5000
 _MAX_INSTRUCTIONS = 200000
@@ -29,8 +30,8 @@ _LIMITATIONS = (
 
 
 @contextmanager
-def verified_angr_project(image: FirmwareImage) -> Iterator[tuple[Any, Any, str]]:
-    """Stage an ELF, verify its digest and yield a lazily loaded angr project."""
+def verified_angr_project(image: FirmwareImage) -> Iterator[tuple[Any, Any, str, RawModel | None]]:
+    """Stage verified firmware and yield a lazily loaded angr project."""
     try:
         protobuf_version_error = importlib.import_module(
             "google.protobuf.runtime_version"
@@ -60,18 +61,33 @@ def verified_angr_project(image: FirmwareImage) -> Iterator[tuple[Any, Any, str]
             raise AnalysisError("firmware image is missing or is not in its workspace")
         digest, load_address = firmware_input_identity(selected)
         artifacts = selected.manifest["artifacts"]
-        if load_address is not None or len(artifacts) != 1 or artifacts[0]["format"] != "elf":
-            raise AnalysisError("angr analysis currently supports one ELF artifact only")
-        source = selected.directory / artifacts[0]["path"]
-        with TemporaryDirectory(prefix="silicore-angr-") as directory:
-            staged = Path(directory) / "firmware.elf"
-            shutil.copyfile(source, staged)
-            with staged.open("rb") as stream:
-                staged_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            if staged_digest != digest:
-                raise AnalysisError("firmware artifact changed while staging for angr")
-            project = angr.Project(str(staged), auto_load_libs=False)
-            yield angr, project, digest
+        if load_address is not None:
+            with staged_raw_binary(selected) as (staged, base, size, raw_digest):
+                model = resolve_raw_model(selected, staged, base, size, raw_digest)
+                project = angr.Project(
+                    str(staged),
+                    auto_load_libs=False,
+                    main_opts={
+                        "backend": "blob",
+                        "arch": model.angr_architecture,
+                        "base_addr": base,
+                        "entry_point": model.entry,
+                    },
+                )
+                yield angr, project, raw_digest, model
+        else:
+            if len(artifacts) != 1 or artifacts[0]["format"] != "elf":
+                raise AnalysisError("angr analysis requires one unambiguous ELF artifact")
+            source = selected.directory / artifacts[0]["path"]
+            with TemporaryDirectory(prefix="silicore-angr-") as directory:
+                staged = Path(directory) / "firmware.elf"
+                shutil.copyfile(source, staged)
+                with staged.open("rb") as stream:
+                    staged_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if staged_digest != digest:
+                    raise AnalysisError("firmware artifact changed while staging for angr")
+                project = angr.Project(str(staged), auto_load_libs=False)
+                yield angr, project, digest, None
         current_digest, _ = firmware_input_identity(selected)
         if current_digest != digest:
             raise AnalysisError("firmware image changed during angr analysis")
@@ -84,7 +100,7 @@ def verified_angr_project(image: FirmwareImage) -> Iterator[tuple[Any, Any, str]
 
 
 class AngrProvider:
-    """Produce a bounded static ELF inventory without Ghidra or Java."""
+    """Produce a bounded static firmware inventory without Ghidra or Java."""
 
     provider_id = "angr"
 
@@ -97,7 +113,7 @@ class AngrProvider:
         return explore_paths(image, operation, arguments)
 
     def analyze(self, image: FirmwareImage) -> JsonObject:
-        """Analyze a verified ELF and return a bounded, explicitly partial inventory.
+        """Analyze verified firmware and return a bounded, explicitly partial inventory.
 
         Parameters
         ----------
@@ -107,22 +123,29 @@ class AngrProvider:
         Returns
         -------
         JsonObject
-            Version-1 inventory bound to the ELF digest and including limitations.
+            Version-1 inventory bound to the input digest and including limitations.
 
         Raises
         ------
         AnalysisError
             If the image is invalid, unsupported, or analysis cannot be completed.
         """
-        with verified_angr_project(image) as (angr, project, digest):
+        with verified_angr_project(image) as (angr, project, digest, raw_model):
             cfg = project.analyses.CFGFast(
                 normalize=True, force_complete_scan=False, resolve_indirect_jumps=False
             )
-            result = self._export(project, cfg, image.image_id, digest, angr.__version__)
+            result = self._export(project, cfg, image.image_id, digest, angr.__version__, raw_model)
         return result
 
     @staticmethod
-    def _export(project: Any, cfg: Any, image_id: str, digest: str, version: str) -> JsonObject:
+    def _export(
+        project: Any,
+        cfg: Any,
+        image_id: str,
+        digest: str,
+        version: str,
+        raw_model: RawModel | None = None,
+    ) -> JsonObject:
         thumb = project.arch.name.startswith("ARM") and project.arch.bits == 32
         if project.arch.memory_endness not in {"Iend_LE", "Iend_BE"}:
             raise AnalysisError("angr reported an unsupported memory byte order")
@@ -215,6 +238,8 @@ class AngrProvider:
         if not functions:
             raise AnalysisError("angr did not recover any firmware functions")
         limitations: list[JsonValue] = list(_LIMITATIONS)
+        if raw_model is not None:
+            limitations.append(raw_model.limitation())
         limitations.append(f"Inventory generated with angr {version} using CFGFast.")
         limitations.append(
             f"angr reported {empty_blocks} empty block(s), {incomplete_blocks} incompletely "
@@ -227,8 +252,8 @@ class AngrProvider:
             "provider": "angr",
             "input": {"image_id": image_id, "sha256": digest},
             "program": {
-                "name": "firmware.elf",
-                "format": "ELF",
+                "name": "firmware.bin" if raw_model is not None else "firmware.elf",
+                "format": "BIN" if raw_model is not None else "ELF",
                 "language_id": project.arch.name,
                 "compiler_spec_id": "unknown",
                 "endianness": "little" if project.arch.memory_endness == "Iend_LE" else "big",

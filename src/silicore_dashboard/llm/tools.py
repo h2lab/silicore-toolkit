@@ -842,7 +842,8 @@ _FIRMWARE_ANALYSIS_TOOLS = (
     *(
         _Tool(
             name,
-            "Bounded angr symbolic execution of a local ELF, without target access. "
+            "Bounded angr symbolic execution of a local ELF or supported raw binary, "
+            "without target access. "
             "A missing path is inconclusive; returned constraints depend on the modeled state. "
             "A timed-out exploration may continue running.",
             f"local.firmware.{operation}",

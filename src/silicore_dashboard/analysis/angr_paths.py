@@ -45,7 +45,7 @@ def explore_paths(image: FirmwareImage, operation: str, arguments: JsonObject) -
     if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= _MAX_STEPS:
         raise AnalysisError("max_steps must be between 1 and 256")
 
-    with verified_angr_project(image) as (angr, project, digest):
+    with verified_angr_project(image) as (angr, project, digest, raw_model):
 
         def mapped(address: int) -> bool:
             is_arm = project.arch.name.startswith("ARM") and project.arch.bits == 32
@@ -54,7 +54,7 @@ def explore_paths(image: FirmwareImage, operation: str, arguments: JsonObject) -
             )
 
         if not mapped(start) or (target is not None and not mapped(target)):
-            raise AnalysisError("start and target must be mapped inside the ELF main object")
+            raise AnalysisError("start and target must be mapped inside the firmware main object")
         state = project.factory.blank_state(
             addr=start,
             add_options={
@@ -141,8 +141,9 @@ def explore_paths(image: FirmwareImage, operation: str, arguments: JsonObject) -
             "assumptions": {
                 "start": f"0x{start:x}",
                 "registers": registers,
-                "initial_state": "angr blank state with architecture defaults and ELF-backed "
+                "initial_state": "angr blank state with architecture defaults and firmware-backed "
                 "memory; uninitialized registers and memory are symbolic",
+                "raw_model": raw_model.limitation() if raw_model is not None else None,
             },
             "limitations": [
                 "Local symbolic model only; not evidence of live target execution or firmware identity.",

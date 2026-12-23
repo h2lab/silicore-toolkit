@@ -29,6 +29,7 @@ from ..firmware import (
 from ..llm.contracts import JsonObject, JsonValue
 from .ghidra_dataflow import GhidraDataflow, SnapshotReader
 from .provider import AnalysisError, AnalysisInteractionProvider
+from .raw_architecture import RawModel, staged_raw_binary, try_raw_model
 
 _MINIMUM_GHIDRA_VERSION = (12, 0)
 _MINIMUM_PYGHIDRA_VERSION = (3, 2)
@@ -181,11 +182,12 @@ class GhidraProvider(AnalysisInteractionProvider):
                 load_address = None
                 staged_segments: tuple[_StagedSegment, ...] = ()
                 reset_entry = None
+                raw_model = None
             else:
                 segments = self._load_segments(image, artifacts)
                 if not segments:
                     raise AnalysisError("firmware image contains no readable binary segments")
-                language_id = self._language_for_image(image)
+                language_id, raw_model = self._language_choice(image)
                 staged: list[_StagedSegment] = []
                 for index, segment in enumerate(segments):
                     staged_path = temporary / f"segment-{index:04d}.bin"
@@ -205,6 +207,8 @@ class GhidraProvider(AnalysisInteractionProvider):
                 reset_entry = self._cortex_m_reset_entry(
                     image, language_id, (primary, *staged_segments)
                 )
+                if raw_model is not None and raw_model.architecture == "cortex-m":
+                    reset_entry = raw_model.entry & ~1
 
             project_path = self._project_path(image, input_digest)
             try:
@@ -228,6 +232,14 @@ class GhidraProvider(AnalysisInteractionProvider):
                     raise
                 except self._external_errors as error:
                     raise AnalysisError(f"PyGhidra analysis failed: {error}") from error
+            if raw_model is not None:
+                limitations = result.setdefault("limitations", [])
+                if not isinstance(limitations, list):
+                    raise AnalysisError("Ghidra returned invalid analysis limitations")
+                limitations.append(
+                    raw_model.limitation()
+                    + f" Generic Ghidra language {language_id} may not match the processor variant."
+                )
             return self._validate_result(result, image.image_id, input_digest)
 
     def _start_runtime(self) -> None:
@@ -999,8 +1011,11 @@ class GhidraProvider(AnalysisInteractionProvider):
         return segments
 
     def _language_for_image(self, image: FirmwareImage) -> str:
+        return self._language_choice(image)[0]
+
+    def _language_choice(self, image: FirmwareImage) -> tuple[str, RawModel | None]:
         if self.language_id is not None:
-            return self.language_id
+            return self.language_id, None
         target = image.manifest.get("target")
         metadata_language = target.get("ghidra_language_id") if isinstance(target, dict) else None
         if metadata_language is not None:
@@ -1008,7 +1023,7 @@ class GhidraProvider(AnalysisInteractionProvider):
                 metadata_language
             ):
                 raise AnalysisError("invalid target.ghidra_language_id in firmware manifest")
-            return metadata_language
+            return metadata_language, None
         architecture = target.get("architecture") if isinstance(target, dict) else None
         variant_fact = target.get("architecture_variant") if isinstance(target, dict) else None
         if variant_fact is not None and not isinstance(variant_fact, dict):
@@ -1028,15 +1043,39 @@ class GhidraProvider(AnalysisInteractionProvider):
                 )
             cortex_variant = probe_variant or gdb_variant
             if cortex_variant is not None:
-                return f"ARM:LE:32:{_CORTEX_M_PROBE_VARIANTS[cortex_variant]}"
+                return f"ARM:LE:32:{_CORTEX_M_PROBE_VARIANTS[cortex_variant]}", None
             if name in _GDB_LITTLE_ENDIAN_LANGUAGES:
-                return _GDB_LITTLE_ENDIAN_LANGUAGES[name]
+                return _GDB_LITTLE_ENDIAN_LANGUAGES[name], None
+        if architecture is None and variant is None and byte_order is None:
+            regions = image.manifest.get("regions")
+            artifacts = image.manifest.get("artifacts")
+            if (
+                isinstance(regions, list)
+                and len(regions) == 1
+                and isinstance(regions[0], dict)
+                and isinstance(regions[0].get("segments"), list)
+                and len(regions[0]["segments"]) == 1
+                and isinstance(artifacts, list)
+                and len(artifacts) == 1
+                and isinstance(artifacts[0], dict)
+                and artifacts[0].get("format") == "bin"
+            ):
+                with staged_raw_binary(image) as (path, base, size, digest):
+                    model = try_raw_model(image, path, base, size, digest)
+                if model is not None:
+                    languages = {
+                        "cortex-m": "ARM:LE:32:Cortex",
+                        "arm": "ARM:LE:32:v7",
+                        "aarch64": "AARCH64:LE:64:v8A",
+                        "riscv64": "RISCV:LE:64:default",
+                    }
+                    return languages[model.architecture], model
         detail = f" (target architecture: {architecture}, GDB byte order: {byte_order})"
         raise AnalysisError(
             "raw binary analysis requires a Ghidra language ID that specifies processor "
             "and byte order; the recorded GDB architecture and byte order are insufficient "
-            f"for automatic selection{detail}. Use --ghidra-language or provide "
-            "target.ghidra_language_id"
+            f"for automatic selection{detail}. Use firmware architecture to select a model, "
+            "use --ghidra-language, or provide target.ghidra_language_id"
         )
 
     @staticmethod

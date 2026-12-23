@@ -713,6 +713,27 @@ def test_ghidra_provider_requires_language_metadata_for_raw_bins(
         GhidraProvider(home).analyze(image)
 
 
+def test_ghidra_uses_capstone_cortex_m_hypothesis_with_limitations(
+    tmp_path: Path, pyghidra_api: SimpleNamespace
+) -> None:
+    source = tmp_path / "cortex.bin"
+    source.write_bytes(
+        struct.pack("<II", 0x20002000, 0x08001009) + bytes.fromhex("0120002800d002217047") * 16
+    )
+    image = FirmwareWorkspace(tmp_path / "workspace").import_image(source, 0x08001000)
+    provider = GhidraProvider(_ghidra_home(tmp_path / "ghidra"))
+    provider._analyze_program = Mock(
+        return_value=_analysis_result(image, firmware_input_digest(image))
+    )
+
+    result = provider.analyze(image)
+
+    assert provider._analyze_program.call_args.args[4] == "ARM:LE:32:Cortex"
+    assert provider._analyze_program.call_args.args[7] == 0x08001008
+    assert any("Capstone/vector heuristic" in item for item in result["limitations"])
+    assert any("may not match the processor variant" in item for item in result["limitations"])
+
+
 @pytest.mark.parametrize(
     "architecture,variant,expected",
     [

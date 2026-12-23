@@ -9,6 +9,7 @@ import json
 import platform
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -24,7 +25,7 @@ import silicore_dashboard.analysis.angr as angr_module
 from silicore_dashboard.analysis.angr import AngrProvider
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.cli import _parser, analysis_provider
-from silicore_dashboard.firmware import FirmwareWorkspace
+from silicore_dashboard.firmware import FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.firmware_evidence import firmware_evidence_page, load_firmware_analysis
 from silicore_dashboard.llm.registry import default_registry
 from test_llm_elf import TEXT_ADDRESS, _elf_bytes
@@ -201,7 +202,7 @@ def test_angr_dashboard_elf_analysis_and_limitations(tmp_path: Path) -> None:
         load_firmware_analysis(image, "angr")
 
 
-def test_angr_rejects_raw_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_angr_rejects_ambiguous_raw_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     class EngineError(Exception):
         pass
 
@@ -221,8 +222,137 @@ def test_angr_rejects_raw_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     raw = tmp_path / "image.bin"
     raw.write_bytes(b"\x00\xbf")
     image = FirmwareWorkspace(tmp_path / "images").import_image(raw, 0x08000000)
-    with pytest.raises(AnalysisError, match="ELF artifact only"):
+    with pytest.raises(AnalysisError, match="architecture is ambiguous or unsupported"):
         AngrProvider().analyze(image)
+
+
+def test_dashboard_cfg_detects_and_analyzes_raw_cortex_m(tmp_path: Path) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(
+        struct.pack("<II", 0x20002000, 0x08000009) + bytes.fromhex("0120002800d002217047") * 16
+    )
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234",
+        firmware_workspace=tmp_path / "images",
+        analysis_provider=AngrProvider(),
+    )
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command(f'firmware read "{source}" --address 0x08000000'))
+    listing = asyncio.run(app._execute_firmware_command("firmware list"))
+    assert listing is not None
+    detection = asyncio.run(app._execute_firmware_command("firmware architecture 1"))
+    assert detection is not None and detection["automatic_architecture"] == "cortex-m"
+    asyncio.run(app._execute_firmware_command("firmware select 1"))
+    result = asyncio.run(app._execute_firmware_command("firmware cfg"))
+    image = app._firmware_workspace.get_image(listing["images"][0]["image_id"])
+    assert image is not None and result is not None
+    assert result["functions"] > 0
+    analysis, _ = load_firmware_analysis(image, "angr")
+    assert analysis.program.format == "BIN"
+    assert analysis.program.image_base == 0x08000000
+    assert analysis.sha256 == firmware_input_digest(image)
+    assert any("Capstone/vector heuristic" in item for item in analysis.limitations)
+    paths = asyncio.run(
+        app._execute_firmware_command("firmware reachability 0x08000009 0x0800000b")
+    )
+    assert paths is not None and paths["status"] == "found"
+    assert "cortex-m" in paths["assumptions"]["raw_model"]
+
+
+def test_selected_firmware_path_commands_and_explicit_override(tmp_path: Path) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(b"\x00\xbf" * 16)
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    first = workspace.import_image(source, 0x1000)
+    second = workspace.import_image(source, 0x2000)
+    provider = Mock(spec=AngrProvider)
+    provider.explore_paths.return_value = {"status": "found"}
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app._append_output = Mock()
+
+    async def run() -> None:
+        await app._execute_firmware_command("firmware list")
+        await app._execute_firmware_command("firmware select 1")
+        await app._execute_firmware_command(
+            "firmware paths --register r0=0 0x1000 0x1002 --max-steps 4"
+        )
+        await app._execute_firmware_command("firmware check-path 0x1000 0x1002 0x1004")
+        await app._execute_firmware_command("firmware reachability 2 0x2000 0x2002")
+        calls = provider.explore_paths.call_args_list
+        assert [call.args[0].image_id for call in calls] == [
+            first.image_id,
+            first.image_id,
+            second.image_id,
+        ]
+        assert [call.args[1] for call in calls] == ["paths", "check-path", "reachability"]
+        assert calls[0].args[2]["image_id"] == first.image_id
+        assert calls[2].args[2]["image_id"] == second.image_id
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("architecture", "instruction"),
+    [("aarch64", "c0035fd6"), ("riscv64", "67800000")],
+)
+def test_raw_cfg_requires_explicit_selection_when_detection_is_ambiguous(
+    tmp_path: Path, architecture: str, instruction: str
+) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(bytes.fromhex(instruction) * 32)
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(source, 0x10000)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=AngrProvider()
+    )
+    app._append_output = Mock()
+    asyncio.run(app._execute_firmware_command("firmware list"))
+    detection = asyncio.run(app._execute_firmware_command("firmware architecture 1"))
+    assert detection is not None and detection["automatic_architecture"] is None
+    with pytest.raises(AnalysisError, match="ambiguous or unsupported"):
+        asyncio.run(app._execute_firmware_command("firmware cfg 1"))
+    asyncio.run(
+        app._execute_firmware_command(
+            f"firmware architecture 1 --select {architecture} --entry 0x10000"
+        )
+    )
+    selected = asyncio.run(app._execute_firmware_command("firmware architecture 1"))
+    assert selected is not None and selected["selected"]["architecture"] == architecture
+    result = asyncio.run(app._execute_firmware_command("firmware cfg 1"))
+    assert result is not None and result["image_id"] == image.image_id
+    assert any("operator-selected" in item for item in result["limitations"])
+
+
+def test_raw_architecture_selection_rejects_outside_entry_and_stale_settings(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(bytes.fromhex("c0035fd6") * 32)
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(source, 0x10000)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=AngrProvider()
+    )
+    app._append_output = Mock()
+    asyncio.run(app._execute_firmware_command("firmware list"))
+    with pytest.raises(AnalysisError, match="inside"):
+        asyncio.run(
+            app._execute_firmware_command(
+                "firmware architecture 1 --select aarch64 --entry 0x20000"
+            )
+        )
+    asyncio.run(
+        app._execute_firmware_command("firmware architecture 1 --select aarch64 --entry 0x10000")
+    )
+    settings = image.directory / "analysis" / "raw-model-v1.json"
+    document = json.loads(settings.read_text())
+    document["sha256"] = "0" * 64
+    settings.write_text(json.dumps(document))
+    with pytest.raises(AnalysisError, match="does not match"):
+        asyncio.run(app._execute_firmware_command("firmware cfg 1"))
 
 
 def test_angr_bounded_paths_constraints_and_reachability(tmp_path: Path) -> None:
