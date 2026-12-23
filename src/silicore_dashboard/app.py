@@ -853,8 +853,12 @@ class SilicoreDashboardApp(App[None]):
         self._history_position = None
         self._history_draft = ""
         normalized = " ".join(command.lower().split())
-        if normalized == "help":
-            self.run_worker(self.show_help(), group="commands")
+        if normalized == "help" or normalized.startswith("help "):
+            help_command = normalized.removeprefix("help").strip()
+            self.run_worker(
+                self.show_help(help_command or None),
+                group="commands",
+            )
         elif normalized == "history":
             self.show_command_history()
         elif normalized == "quit":
@@ -1145,16 +1149,18 @@ class SilicoreDashboardApp(App[None]):
         for index, command in enumerate(self._command_history, start=1):
             self._append_output(f"{index:>2}  {command}")
 
-    async def show_help(self) -> None:
+    async def show_help(self, command: str | None = None) -> None:
         """Display client, toolkit, GDB, and selected OCD command guidance."""
         toolkit_commands: list[dict[str, Any]] | None = None
         if self._connected:
             try:
-                response = await self.client.request("toolkit.help")
+                method = "toolkit.help" if command else "toolkit.commands"
+                params = {"command": command} if command else {}
+                response = await self.client.request(method, params)
                 toolkit_commands = list(response.get("commands", []))
             except (RpcError, ConnectionError, TimeoutError) as error:
                 self._append_output(f"Toolkit help unavailable: {error}", error=True)
-        for paragraph in _help_text(self._ocd_executable, toolkit_commands):
+        for paragraph in _help_text(self._ocd_executable, toolkit_commands, command):
             self.query_one("#command-output", RichLog).write(paragraph)
 
     async def quit_client(self, *, stop_server: bool = False) -> None:
@@ -2558,7 +2564,9 @@ def _read_upload_file(path: Path) -> bytes:
 
 
 def _help_text(
-    ocd_executable: str, toolkit_commands: list[dict[str, Any]] | None = None
+    ocd_executable: str,
+    toolkit_commands: list[dict[str, Any]] | None = None,
+    command: str | None = None,
 ) -> list[Text]:
     """Build dashboard help from the server-provided toolkit command help."""
     executable = ocd_executable.lower()
@@ -2572,93 +2580,153 @@ def _help_text(
         ocd_name = ocd_executable
         ocd_manual = f"{ocd_executable} --help / its installed manual"
 
+    normalized_command = command.lower().strip() if command else None
+    if normalized_command:
+        toolkit_names = {
+            str(entry.get("name", "")).lower()
+            for entry in (toolkit_commands or [])
+            if entry.get("name")
+        }
+        if normalized_command in toolkit_names:
+            selected = [
+                entry
+                for entry in (toolkit_commands or [])
+                if str(entry.get("name", "")).lower() == normalized_command
+            ]
+            return [Text(f"{normalized_command} COMMAND", style="bold cyan")] + (
+                _toolkit_help_text(selected, detailed=True)
+            )
+
+        if normalized_command in {"gdb", "monitor"}:
+            if normalized_command == "gdb":
+                details = (
+                    "  gdb XXX",
+                    "  Run XXX as a GDB CLI command.",
+                    "  Example: gdb info registers",
+                )
+            else:
+                details = (
+                    "  monitor XXX",
+                    f"  Forward XXX to the selected {ocd_name}.",
+                    "  Example: monitor help",
+                )
+            return [
+                Text(f"{normalized_command} COMMAND", style="bold cyan"),
+                *(Text(detail) for detail in details),
+            ]
+
+        client_details: dict[str, tuple[str, ...]] = {
+            "help": (
+                "  help",
+                "  List client and server commands without argument details.",
+                "  help <COMMAND_NAME>",
+                "  Display the complete reference for one command.",
+            ),
+            "history": (
+                "  history",
+                "  List the last 40 commands; use Up/Down to browse them.",
+            ),
+            "firmware": (
+                "  firmware list",
+                "  firmware import FILE [--address ADDRESS]",
+                "  firmware candidates",
+                "  firmware dump INDEX",
+                "  Import ELF or address-based BIN images and inspect or dump declared Flash regions.",
+            ),
+            "upload": (
+                "  upload FILE",
+                "  Copy a local file into the server workspace.",
+                "  Uploads replace existing files and are limited to 5 MiB.",
+            ),
+            "download": (
+                "  download FILE [DIR]",
+                "  Copy a server workspace file to a local directory (default: .).",
+                "  Server-side names are plain file names, at most 128 characters.",
+            ),
+            "ls": (
+                "  ls",
+                "  List only the server workspace without calling GDB.",
+                "  ls takes no arguments.",
+            ),
+            "erase": (
+                "  erase FILE",
+                "  Delete one server workspace file.",
+                "  Directories, paths, and symbolic-link targets are not followed.",
+            ),
+            "project": (
+                f"  project <path> <type> [--workspace <path>] (types: {', '.join(supported_project_types())})",
+                "  project --create NAME VERSION",
+                "  project --list | --show | --load NAME",
+                "  project --show-threats-model",
+                "  project --select-threat-model ID",
+                "  project --reload NAME",
+                "  project --firmware",
+                "  project --firmware-import KIND COMPONENT ARTIFACT",
+                "  project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]",
+                "  project --firmware-functions LINK_ID [OFFSET]",
+                "  project --firmware-exchange LINK_ID LAYOUT_TASK",
+                "  project --import-llm FILE",
+                "  Reopened RTOS context is historical; reloading does not verify the target.",
+            ),
+            "audit": (
+                "  audit [FILE]",
+                "  audit start TITLE | status | resume ID | stop",
+                "  audit product help",
+                "  audit --export FILE [--id ID] [--raw]",
+                "  Refresh project, software, digests, RTOS, execution state, cores, SVD and status.",
+            ),
+            "quit": (
+                "  quit",
+                "  Exit the dashboard and keep pyGdbServer, GDB, and the OCD running.",
+                "  quit --all",
+                "  Shut down pyGdbServer, GDB, and the OCD, then exit.",
+                "  Ctrl+Q",
+                "  Same as quit.",
+            ),
+            "ctrl+q": (
+                "  Ctrl+Q",
+                "  Exit the dashboard and keep pyGdbServer, GDB, and the OCD running.",
+            ),
+        }
+        if normalized_command in client_details:
+            return [
+                Text(f"{normalized_command} COMMAND", style="bold cyan"),
+                *(Text(detail) for detail in client_details[normalized_command]),
+            ]
+        agent_names = {syntax.partition(" ")[0].lower() for syntax, _ in _AGENT_HELP}
+        if normalized_command in agent_names:
+            description = next(
+                (
+                    description
+                    for syntax, description in _AGENT_HELP
+                    if syntax.lower() == normalized_command
+                ),
+                "",
+            )
+            return [
+                Text(f"{normalized_command} AGENT COMMAND", style="bold cyan"),
+                Text(f"  {normalized_command}  {description}"),
+            ]
+        return [Text(f"Unknown command: {command}", style="bold red")]
+
     return [
         Text("CLIENT COMMANDS", style="bold cyan"),
-        Text("  help          Show this command reference."),
-        Text("  history       List the last 40 commands; use Up/Down to browse them."),
-        Text("  firmware list  List local images; import and listing do not require a target."),
-        Text("  firmware import FILE [--address ADDRESS]  Import an ELF or address-based BIN."),
-        Text("  firmware candidates  Verify endpoints of server-declared Flash regions."),
-        Text("  firmware dump INDEX  Read only the explicitly selected qualified Flash region."),
-        Text("    Unreadable blocks are recorded in the manifest and omitted, never zero-filled."),
-        Text("  upload FILE   Copy a local file into the server workspace."),
-        Text("    Uploads replace existing files, accept quoted paths, and are limited to 5 MiB."),
-        Text(
-            "  download FILE [DIR]  Copy a server workspace file to a local directory (default: .)."
-        ),
-        Text("    Downloads replace existing files and use bounded chunks for large files."),
-        Text("    Server-side names are plain file names (no directory), at most 128 characters."),
-        Text(
-            "  ls            List only the server workspace, without calling GDB. Takes no arguments."
-        ),
-        Text("  erase FILE    Delete one server workspace file (no directories or paths)."),
-        Text("    Agent use requires auditor approval; symbolic links are removed, not followed."),
-        Text(
-            f"  project <path> <type> [--workspace <path>]  Load a local RTOS project (types: "
-            f"{', '.join(supported_project_types())}) into the remote GDB session."
-        ),
-        Text(
-            "    Stages the manifest-declared build artifacts on the server, then selects and"
-            " loads the RTOS project."
-        ),
-        Text(
-            "    Example: project /path/to/sample-project camelot (quote paths containing spaces)."
-        ),
-        Text(
-            "    Records the local source root and artifact digests for the agent;"
-            " use /new in the agent input if a session is already open."
-        ),
-        Text(
-            "    Zephyr: --workspace explicitly authorizes only build-declared source trees "
-            "inside that client workspace; source disclosure still requires provider consent."
-        ),
-        Text(
-            "  project --create NAME VERSION  Create a named project from the loaded RTOS project."
-        ),
-        Text("  project --list | --show | --load NAME  List, inspect and reopen projects offline."),
-        Text("  project --show-threats-model  Show the selected threat model's latest revision."),
-        Text("  project --select-threat-model ID  Select a model for this project."),
-        Text(
-            "  project --reload NAME  Reload the RTOS project and revalidate saved source access."
-        ),
-        Text("  project --firmware  List project ELF candidates and saved firmware links."),
-        Text(
-            "  project --firmware-import KIND COMPONENT ARTIFACT  "
-            "Import one declared ELF without analyzing or linking it."
-        ),
-        Text(
-            "  project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]  "
-            "Link a matching ELF and optional analysis."
-        ),
-        Text("  project --firmware-functions LINK_ID [OFFSET]  List linked analysis functions."),
-        Text("  project --firmware-exchange LINK_ID LAYOUT_TASK  Compare Camelot exchange bounds."),
-        Text("  project --import-llm FILE  Import an old conversation journal explicitly."),
-        Text("    Reopened RTOS context is historical; reloading it does not verify the target."),
-        Text("  audit [FILE]  Show the audit context; optionally save it as JSON to a local FILE."),
-        Text("    audit start TITLE | status | resume ID | stop  Manage a persistent dossier."),
-        Text("    audit product help  Manage local product evidence and human reviews."),
-        Text("    audit --export FILE [--id ID] [--raw]  Export a validated JSON dossier."),
-        Text(
-            "    Refreshes project, software identity and digests, RTOS, execution state, cores,"
-            " SVD metadata and server status; unavailable parts include a reason."
-        ),
-        Text("    Example: audit audit.json (replaces FILE; the local export is not masked)."),
-        Text(
-            "    The agent receives a fresh context when its session opens;"
-            " audit does not update an existing agent session."
-        ),
-        Text("  quit          Exit the dashboard; keep pyGdbServer, GDB, and the OCD running."),
-        Text("  quit --all    Shut down pyGdbServer, GDB, and the OCD, then exit the dashboard."),
-        Text("  Ctrl+Q        Same as quit."),
-        Text(
-            "  Local firmware workspace: configure with --firmware-workspace "
-            f"(default: {default_firmware_workspace()})."
-        ),
+        Text("  help"),
+        Text("  history"),
+        Text("  firmware"),
+        Text("  upload"),
+        Text("  download"),
+        Text("  ls"),
+        Text("  erase"),
+        Text("  project"),
+        Text("  audit"),
+        Text("  quit"),
+        Text("  Ctrl+Q"),
         Text("PYGDBTOOLKIT COMMANDS", style="bold cyan"),
-        *_toolkit_help_text(toolkit_commands),
+        *_toolkit_help_text(toolkit_commands, detailed=False),
         Text("GDB AND OCD COMMANDS", style="bold cyan"),
-        Text("  gdb XXX     Run XXX as a GDB CLI command (for example: gdb info registers)."),
-        Text(f"  monitor XXX Forward XXX to the selected {ocd_name} (for example: monitor help)."),
+        Text("  gdb"),
+        Text("  monitor"),
         Text(
             "  GDB manual: https://sourceware.org/gdb/current/onlinedocs/gdb.html/",
             style="link https://sourceware.org/gdb/current/onlinedocs/gdb.html/",
@@ -2667,13 +2735,14 @@ def _help_text(
             f"  {ocd_name} manual: {ocd_manual}",
             style=f"link {ocd_manual}" if ocd_manual.startswith("https://") else "",
         ),
-        Text("Other commands without a prefix are sent to GDB and resolve pyGdbToolkit commands."),
         Text("AGENT CLI (second input, enabled with --llm <provider>)", style="bold cyan"),
-        *(Text(f"  {syntax:<10} {description}") for syntax, description in _AGENT_HELP),
+        *(Text(f"  {syntax.partition(' ')[0]}") for syntax, _ in _AGENT_HELP),
     ]
 
 
-def _toolkit_help_text(toolkit_commands: list[dict[str, Any]] | None) -> list[Text]:
+def _toolkit_help_text(
+    toolkit_commands: list[dict[str, Any]] | None, *, detailed: bool = False
+) -> list[Text]:
     """Render the help that each pyGdbToolkit command registered in the server session."""
     if toolkit_commands is None:
         return [Text("  Command help unavailable: not connected to pyGdbServer.", style="dim")]
@@ -2681,12 +2750,14 @@ def _toolkit_help_text(toolkit_commands: list[dict[str, Any]] | None) -> list[Te
         return [Text("  No pyGdbToolkit command is loaded in GDB.", style="dim")]
     lines: list[Text] = []
     for command in toolkit_commands:
-        lines.append(
-            Text.assemble(
-                (f"  {command.get('name', '?')}", "bold yellow"),
-                f"  {command.get('summary', '')}",
-            )
-        )
+        name = str(command.get("name", "?"))
+        summary = str(command.get("summary", ""))
+        if detailed:
+            lines.append(Text.assemble((f"{name}", "bold yellow"), f"  {summary}"))
+        else:
+            lines.append(Text.assemble((f"  {name}", "bold yellow"), f"  {summary}"))
+        if not detailed:
+            continue
         usage = command.get("usage", [])
         width = max((len(str(entry.get("syntax", ""))) for entry in usage), default=0)
         for entry in usage:
