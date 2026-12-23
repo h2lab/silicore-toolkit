@@ -418,7 +418,10 @@ def test_openai_skill_call_uses_the_shared_gateway() -> None:
             client = JsonRpcClient(target.url)
             await client.connect()
             controller = AgentController(
-                AgentSettings(backend, skills_directory=Path(__file__).resolve().parents[1] / "skills"),
+                AgentSettings(
+                    backend,
+                    skills_directory=Path(__file__).resolve().parents[1] / "dashboard/skills",
+                ),
                 client,
                 approver=approve,
                 sink=lambda event: None,
@@ -926,7 +929,7 @@ def test_missing_httpx_dependency_is_explicit_guidance(
         provider = OpenAiProvider(OpenAiConfig("http://server.lan/v1", "m"))
         status = await provider.status()
         assert status.available is False
-        assert "pyGdbToolkit[openai]" in status.message
+        assert "silicore-toolkit[dashboard]" in status.message
         await provider.close()
 
     asyncio.run(exercise())

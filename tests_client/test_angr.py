@@ -192,7 +192,7 @@ def test_angr_dashboard_elf_analysis_and_limitations(tmp_path: Path) -> None:
     schema = json.loads(
         (
             Path(__file__).parents[1]
-            / "src/silicore_dashboard/schemas/firmware-analysis-v1.schema.json"
+            / "dashboard/src/silicore_dashboard/schemas/firmware-analysis-v1.schema.json"
         ).read_text()
     )
     Draft202012Validator(schema).validate(document)

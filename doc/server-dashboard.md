@@ -780,7 +780,7 @@ input/check/operation path and identity assumptions explicitly: a list of
 references alone does not prove reachability or build correspondence.
 
 Product reports and journals are private **unmasked** local files. Use new
-filenames for reports; install `silicore-toolkit[audit-pdf]` for `.pdf`.
+filenames for reports; PDF export is included with the dashboard.
 `audit product share on` adds only status counts to new agent sessions, in
 addition to normal session context. `share off`, changing the selection or
 recording a new action disables this for future sessions. Already disclosed

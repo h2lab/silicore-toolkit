@@ -60,12 +60,14 @@ def _parse(
 
 
 def test_installed_dashboard_entry_point_and_schema() -> None:
-    package = distribution("silicore-toolkit")
+    package = distribution("silicore-dashboard")
     scripts = {
-        entry.name: entry.value for entry in package.entry_points if entry.group == "console_scripts"
+        entry.name: entry.value
+        for entry in package.entry_points
+        if entry.group == "console_scripts"
     }
     assert scripts["silicore-dashboard"] == "silicore_dashboard.cli:main"
-    assert scripts["pyGdbServer"] == "pyGdbServer.cli:main"
+    assert "pyGdbServer" not in scripts
     assert "pyGdbClient" not in scripts
     assert files("silicore_dashboard").joinpath("schemas/audit-report-v1.schema.json").is_file()
 
@@ -94,7 +96,8 @@ def test_installed_skill_is_available_with_explicit_opt_in(tmp_path: Path) -> No
     assert any(item["name"] == "arm-cortex-m" for item in listing["skills"])
     assert any(item["name"] == "arm-cortex-m-memory-analysis" for item in listing["skills"])
     source_references = (
-        Path(__file__).resolve().parents[1] / "skills/arm-cortex-m-memory-analysis/references"
+        Path(__file__).resolve().parents[1]
+        / "dashboard/skills/arm-cortex-m-memory-analysis/references"
     )
     installed_references = settings.skills_directory / "arm-cortex-m-memory-analysis/references"
     reference_names = {path.name for path in source_references.glob("*.md")}

@@ -35,7 +35,7 @@ class SkillError(ValueError):
 def bundled_skills_directory() -> Path:
     """Return the installation's shared skill directory."""
     try:
-        package = distribution("silicore-toolkit")
+        package = distribution("silicore-dashboard")
     except PackageNotFoundError as error:
         raise SkillError(
             "installed skill data is unavailable; specify a skills directory"

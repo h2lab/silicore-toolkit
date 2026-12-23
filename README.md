@@ -187,7 +187,7 @@ Use the dashboard to combine project information, firmware analysis and live tar
 
 ### Requirements
 
-- Python 3.12 or newer.
+- Python 3.13 or newer.
 - GDB with compatible embedded Python support for live target workflows.
 - A supported debug probe and GDB server, or QEMU for emulated targets.
 - A compatible local Ghidra installation and Java environment for optional Ghidra analysis.
@@ -202,22 +202,62 @@ python3 -m venv .venv
 python -m pip install silicore-toolkit
 ```
 
-The standard installation includes angr and Capstone. Firmware ELF analysis
-uses angr and Capstone by default; Ghidra is selected explicitly.
+The project is packaged as two PyPI distributions:
 
-Install optional integrations as needed:
+- `silicore-toolkit` provides the GDB toolkit and the server-side
+  `pyGdbServer`, including its JSON-RPC interface.
+- `silicore-dashboard` provides the dashboard, audit and analysis modules. It
+  connects to the server through that JSON-RPC interface, which defines their
+  functional compatibility, including when they run on different machines.
+
+The dashboard also depends on the toolkit's host-safe Python contracts, so
+installing it installs a compatible `silicore-toolkit` locally; this does not
+start a local server. The current packages restrict that dependency to the
+1.5 release series.
+
+The base installation contains only the toolkit and server. Install the
+dashboard and its analysis, audit and LLM dependencies separately:
 
 ```console
-# Ghidra integration
-python -m pip install "silicore-toolkit[ghidra]"
+python -m pip install "silicore-toolkit[dashboard]"
+```
 
-# LLM providers
-python -m pip install "silicore-toolkit[openai]"
-python -m pip install "silicore-toolkit[copilot]"
-python -m pip install "silicore-toolkit[opencode]"
+This installs the separate `silicore-dashboard` distribution, including angr,
+Capstone, Triton, the Copilot SDK, the HTTP clients for OpenAI-compatible and
+OpenCode providers, and PDF export. OpenCode itself is a separate server and
+must be provisioned on its host.
+
+Ghidra is the only optional dashboard integration:
+
+```console
+# Includes the dashboard and PyGhidra
+python -m pip install "silicore-toolkit[ghidra]"
 ```
 
 The Ghidra integration additionally requires a compatible Ghidra installation and Java environment. See the documentation for configuration details.
+
+For development from a checkout, install both local distributions together:
+
+```console
+python -m pip install -e . -e ./dashboard
+```
+
+Releases publish two distributions at the same repository version. Build from
+the desired Git tag, using empty output directories, then publish both to the
+same package index:
+
+```console
+python -m pip install build twine
+python -m build --outdir dist/toolkit .
+python -m build --outdir dist/dashboard dashboard
+python -m twine check dist/toolkit/* dist/dashboard/*
+python -m twine upload dist/dashboard/*
+python -m twine upload dist/toolkit/*
+```
+
+The dependency bounds in both `pyproject.toml` files must be updated together
+when leaving the current 1.5 release series. Test the archives with
+`tox -e packaging`.
 
 ### Start a supervised debug session
 

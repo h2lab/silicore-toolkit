@@ -41,7 +41,7 @@ from .provider import (
 )
 
 _KEY_GUIDANCE = "Supply an API key with --openai-key-env, or allow anonymous access on the server."
-_INSTALL_GUIDANCE = "Install pyGdbToolkit[openai] to enable the OpenAI-compatible provider."
+_INSTALL_GUIDANCE = "Install silicore-toolkit[dashboard] to enable the OpenAI-compatible provider."
 _LABEL = "OpenAI-compatible"
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _MAX_ERROR_BODY_BYTES = 4096

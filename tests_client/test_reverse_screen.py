@@ -105,7 +105,7 @@ def review(tmp_path: Path) -> tuple[FirmwareWorkspace, FirmwareImage, Path, Path
         </registers></peripheral></peripherals></device>""",
         encoding="utf-8",
     )
-    skills = Path(__file__).resolve().parents[1] / "skills"
+    skills = Path(__file__).resolve().parents[1] / "dashboard/skills"
     return workspace, image, svd, skills
 
 

@@ -126,7 +126,7 @@ class CopilotProviderFactory:
     """GitHub Copilot through a pre-provisioned runtime and CLI login or an env token."""
 
     provider_id = CopilotProvider.provider_id
-    description = "GitHub Copilot (requires the pyGdbToolkit[copilot] extra)"
+    description = "GitHub Copilot"
 
     def add_arguments(self, parser: argparse.ArgumentParser) -> None:
         """Declare the runtime path, model and credential source options."""
@@ -188,7 +188,7 @@ class OpenAiProviderFactory:
     """OpenAI-compatible endpoint, such as an Ollama or llama.cpp server on the LAN."""
 
     provider_id = OpenAiProvider.provider_id
-    description = "OpenAI-compatible endpoint (requires the pyGdbToolkit[openai] extra)"
+    description = "OpenAI-compatible endpoint"
 
     def add_arguments(self, parser: argparse.ArgumentParser) -> None:
         """Declare the endpoint, model, credential source and timeout options."""
@@ -268,7 +268,7 @@ class OpenCodeProviderFactory:
     """OpenCode V2 server acting as a proxy to its configured model."""
 
     provider_id = OpenCodeProvider.provider_id
-    description = "OpenCode V2 server (requires the pyGdbToolkit[opencode] extra)"
+    description = "OpenCode V2 server"
 
     def add_arguments(self, parser: argparse.ArgumentParser) -> None:
         """Declare endpoint, optional agent, model, password and timeout options."""

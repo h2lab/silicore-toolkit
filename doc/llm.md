@@ -1234,7 +1234,8 @@ order and can broadcast notifications. Provider behaviour is scripted with
 ## GitHub Copilot provider
 
 `silicore_dashboard.llm.copilot.CopilotProvider` implements `LlmProvider` using the
-optional `github-copilot-sdk` package (imported as `copilot`). Importing the
+`github-copilot-sdk` package (imported as `copilot`), installed with the
+dashboard. Importing the
 adapter or running the dashboard does not import the SDK or start a runtime.
 The base installation remains usable without Copilot.
 
@@ -1247,10 +1248,10 @@ minimum is 3.11, compatible with the project's 3.12 minimum. The SDK is still
 classified alpha. Upgrading either component requires revalidating the
 integration, not just loosening a dependency bound.
 
-Install the extra, then provision the runtime explicitly:
+Install the dashboard, then provision the runtime explicitly:
 
 ```console
-python -m pip install '.[copilot]'
+python -m pip install 'silicore-toolkit[dashboard]'
 python -m copilot download-runtime
 ```
 
@@ -1453,10 +1454,10 @@ can override its default certificate locations.
 
 ### Installation and configuration
 
-Install the extra, then select the provider with its endpoint and model:
+Install the dashboard, then select the provider with its endpoint and model:
 
 ```console
-python -m pip install '.[openai]'
+python -m pip install 'silicore-toolkit[dashboard]'
 silicore-dashboard ws://192.0.2.15:1234 --llm openai \
     --openai-url http://ollama.lan:11434/v1 --openai-model llama3.2:latest
 ```
@@ -1562,10 +1563,10 @@ OpenCode V1 server API is not supported.
 
 ### Setup
 
-Install the optional HTTP client in the silicore-dashboard environment:
+Install the dashboard and its HTTP client:
 
 ```console
-python -m pip install '.[opencode]'
+python -m pip install 'silicore-toolkit[dashboard]'
 ```
 
 Separately, configure OpenCode V2 on its host. For example, an

@@ -48,9 +48,15 @@ Install from PyPI into a virtual environment, or install a checkout:
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install silicore-toolkit
+# For the dashboard and its analysis and LLM dependencies:
+python -m pip install "silicore-toolkit[dashboard]"
 ```
 
-You need Python 3.12 or newer and a GDB with embedded Python support,
+The base package contains the toolkit and server only. The dashboard is a
+separate distribution; Ghidra support is available through
+`silicore-toolkit[ghidra]`, which also installs the dashboard.
+
+You need Python 3.13 or newer and a GDB with embedded Python support,
 typically `gdb-multiarch` for Arm targets. For direct hardware sessions you
 also need a supported debug probe with pyOCD or OpenOCD configured for your
 board. GDB's embedded Python must be able to import the installed package; see

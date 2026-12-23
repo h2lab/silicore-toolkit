@@ -20,16 +20,16 @@ SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
 path = [
-    "src/silicore_dashboard/schemas/audit-report-v1.schema.json",
-    "src/silicore_dashboard/schemas/firmware-analysis-v1.schema.json",
-    "src/silicore_dashboard/schemas/firmware-indirect-v1.schema.json",
+    "dashboard/src/silicore_dashboard/schemas/audit-report-v1.schema.json",
+    "dashboard/src/silicore_dashboard/schemas/firmware-analysis-v1.schema.json",
+    "dashboard/src/silicore_dashboard/schemas/firmware-indirect-v1.schema.json",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 H2Lab Development Team"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
-path = "skills/**"
+path = "dashboard/skills/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 H2Lab Development Team"
 SPDX-License-Identifier = "Apache-2.0"

@@ -371,8 +371,8 @@ To test the provider, run `tox -e angr`.
 
 ### Triton dynamic trace
 
-Install the optional dynamic-analysis engine with
-`pip install 'silicore-toolkit[triton]'`. The `triton-library` package is the
+The dashboard installs the dynamic-analysis engine by default with
+`pip install 'silicore-toolkit[dashboard]'`. The `triton-library` package is the
 Triton binary-analysis library, not the unrelated GPU compiler package named
 `triton`. The current release is a prerelease; platform and Python wheels are
 limited, so an unavailable distribution must be installed from the Triton
