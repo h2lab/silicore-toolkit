@@ -21,6 +21,7 @@ dependencies = [
     "angr>=10,<11",
     "capstone>=5,<6",
     "jsonschema>=4.23",
+    "lief>=0.17.6,<0.18",
     "requests>=2.32",
     "rich>=13.6",
     "textual>=1.0",

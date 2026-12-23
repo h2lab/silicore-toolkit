@@ -96,7 +96,7 @@ manifest is created.
 ```
 
 For imports, `artifacts` records the original file and its digest. The initial
-importer supports ELF and raw BIN. ELF `PT_LOAD` entries describe file-backed
+importer supports ELF and raw BIN. ELF metadata is read using LIEF; `PT_LOAD` entries describe file-backed
 bytes at `p_vaddr`; zero-fill bytes (`p_memsz - p_filesz`) are not synthesized.
 The ELF entry point, architecture, virtual and physical segment addresses are
 retained as metadata. These fields do not claim the same contents are present
