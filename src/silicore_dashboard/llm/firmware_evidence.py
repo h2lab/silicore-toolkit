@@ -49,6 +49,23 @@ def load_firmware_analysis(image: FirmwareImage, provider: str) -> tuple[Firmwar
     return _load_firmware_result(image, provider, f"{provider}-v1.json")
 
 
+def load_archived_firmware_analysis(
+    image: FirmwareImage, provider: str, expected_digest: str
+) -> tuple[FirmwareAnalysis, str]:
+    """Load a content-addressed historical provider result."""
+    if (
+        re.fullmatch(r"[a-z][a-z0-9-]*", provider) is None
+        or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None
+    ):
+        raise ValueError("invalid archived firmware analysis identity")
+    analysis, digest = _load_firmware_result(
+        image, provider, f"{provider}-snapshot-{expected_digest}.json"
+    )
+    if digest != expected_digest:
+        raise ValueError("archived firmware analysis digest mismatch")
+    return analysis, digest
+
+
 def load_cfg_results(
     image: FirmwareImage, provider: str
 ) -> tuple[tuple[FirmwareAnalysis, str], ...]:

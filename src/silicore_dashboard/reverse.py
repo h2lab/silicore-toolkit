@@ -15,6 +15,7 @@ from silicore_analysis import (
     FirmwareAnalysis,
     FirmwareHardwareProfile,
     FunctionHardwareAssessment,
+    HardwareRuleSet,
     IndirectReference,
     MemoryReference,
     correlate_mmio,
@@ -26,7 +27,11 @@ from silicore_analysis.model import FunctionAnalysis
 from .analysis.indirect import indirect_references, load_indirect_result
 from .firmware import FirmwareImage
 from .llm.contracts import JsonObject, JsonValue
-from .llm.firmware_evidence import load_cfg_results, load_firmware_analysis
+from .llm.firmware_evidence import (
+    load_archived_firmware_analysis,
+    load_cfg_results,
+    load_firmware_analysis,
+)
 from .llm.skills import SkillBrowser
 
 
@@ -48,6 +53,8 @@ class ReverseSnapshot:
     reference_sha256: str | None = None
     reference_limitations: tuple[str, ...] = ()
     cfg_results: tuple[tuple[FirmwareAnalysis, str], ...] = ()
+    archived_analysis_sha256: str | None = None
+    archived_indirect_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -68,9 +75,16 @@ def load_reverse_snapshot(
     target_svd: TargetSvd | None = None,
     extra_references: tuple[tuple[int, MemoryReference], ...] = (),
     reference_limitations: tuple[str, ...] = (),
+    hardware_rules: tuple[HardwareRuleSet, ...] | None = None,
+    archived_analysis_sha256: str | None = None,
+    archived_indirect_sha256: str | None = None,
 ) -> ReverseSnapshot:
     """Load verified analysis and, if requested, correlate a local SVD and rules."""
-    analysis, result_digest = load_firmware_analysis(image, provider)
+    analysis, result_digest = (
+        load_firmware_analysis(image, provider)
+        if archived_analysis_sha256 is None
+        else load_archived_firmware_analysis(image, provider, archived_analysis_sha256)
+    )
     cfg_provider = "angr" if provider == "ghidra" else provider
     cfg_results = load_cfg_results(image, cfg_provider)
     validate_cfg_results(analysis, cfg_results)
@@ -91,6 +105,8 @@ def load_reverse_snapshot(
             None,
             reference_limitations=reference_limitations,
             cfg_results=cfg_results,
+            archived_analysis_sha256=archived_analysis_sha256,
+            archived_indirect_sha256=archived_indirect_sha256,
         )
     path: Path | None = None
     if target_svd is not None:
@@ -110,7 +126,9 @@ def load_reverse_snapshot(
     indirect: tuple[IndirectReference, ...] = ()
     indirect_digest: str | None = None
     if include_indirect:
-        document, indirect_digest = load_indirect_result(image, analysis, result_digest)
+        document, indirect_digest = load_indirect_result(
+            image, analysis, result_digest, snapshot_sha256=archived_indirect_sha256
+        )
         indirect = indirect_references(document)
     analysis_for_correlation = analysis
     reference_digest: str | None = None
@@ -143,11 +161,12 @@ def load_reverse_snapshot(
         )
     profile = correlate_mmio(analysis_for_correlation, device, indirect)
     assessments: tuple[FunctionHardwareAssessment, ...] = ()
-    if skills_directory is not None:
-        browser = SkillBrowser(skills_directory)
+    if hardware_rules is None and skills_directory is not None:
+        hardware_rules = SkillBrowser(skills_directory).available_hardware_rules()
+    if hardware_rules is not None:
         assessments = tuple(
             assessment
-            for rules in browser.available_hardware_rules()
+            for rules in hardware_rules
             for assessment in profile_hardware_functions(analysis, profile, rules)
         )
     return ReverseSnapshot(
@@ -165,6 +184,8 @@ def load_reverse_snapshot(
         reference_digest,
         reference_limitations,
         cfg_results,
+        archived_analysis_sha256,
+        archived_indirect_sha256,
     )
 
 
@@ -299,7 +320,13 @@ def read_annotations(snapshot: ReverseSnapshot) -> JsonObject:
 
 def verify_reverse_sources(snapshot: ReverseSnapshot) -> None:
     """Reject changed local analysis, CFG, SVD or indirect evidence."""
-    current, digest = load_firmware_analysis(snapshot.image, snapshot.analysis.provider)
+    current, digest = (
+        load_firmware_analysis(snapshot.image, snapshot.analysis.provider)
+        if snapshot.archived_analysis_sha256 is None
+        else load_archived_firmware_analysis(
+            snapshot.image, snapshot.analysis.provider, snapshot.archived_analysis_sha256
+        )
+    )
     if current != snapshot.analysis or digest != snapshot.result_sha256:
         raise ValueError("analysis changed; reload the review")
     if snapshot.cfg_results:
@@ -313,7 +340,12 @@ def verify_reverse_sources(snapshot: ReverseSnapshot) -> None:
     ):
         raise ValueError("SVD changed; reload the review")
     if snapshot.include_indirect:
-        _, digest = load_indirect_result(snapshot.image, snapshot.analysis, snapshot.result_sha256)
+        _, digest = load_indirect_result(
+            snapshot.image,
+            snapshot.analysis,
+            snapshot.result_sha256,
+            snapshot_sha256=snapshot.archived_indirect_sha256,
+        )
         if digest != snapshot.indirect_sha256:
             raise ValueError("indirect analysis changed; reload the review")
 

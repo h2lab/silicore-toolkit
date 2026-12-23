@@ -165,28 +165,7 @@ class SkillBrowser:
             document = json.loads(data)
         except (UnicodeError, json.JSONDecodeError) as error:
             raise SkillError("hardware rules must be valid UTF-8 JSON") from error
-        if not isinstance(document, dict) or set(document) != {
-            "schema_version",
-            "skill_id",
-            "device_patterns",
-            "rules",
-        }:
-            raise SkillError("hardware rules have an invalid top-level schema")
-        if (
-            isinstance(document["schema_version"], bool)
-            or not isinstance(document["schema_version"], int)
-            or document["schema_version"] != 1
-            or document["skill_id"] != skill
-        ):
-            raise SkillError("hardware rule version or skill identifier is invalid")
-        device_patterns = _rule_patterns(document["device_patterns"], "device_patterns")
-        rules_value = document["rules"]
-        if not isinstance(rules_value, list) or not rules_value:
-            raise SkillError("hardware rules must contain at least one rule")
-        rules = tuple(_hardware_rule(value, index) for index, value in enumerate(rules_value))
-        if len({rule.rule_id for rule in rules}) != len(rules):
-            raise SkillError("hardware rule identifiers must be unique")
-        return HardwareRuleSet(skill, device_patterns, rules)
+        return parse_hardware_rules(document, skill)
 
     def available_hardware_rules(self) -> tuple[HardwareRuleSet, ...]:
         """Discover rule sets only from validated skills in the selected directory."""
@@ -260,6 +239,37 @@ class SkillBrowser:
             )
         except SourceError as error:
             raise SkillError(f"skill access failed: {error}") from error
+
+
+def parse_hardware_rules(document: object, skill: str) -> HardwareRuleSet:
+    """Validate a saved declarative hardware rule set."""
+    if (
+        _NAME.fullmatch(skill) is None
+        or not isinstance(document, dict)
+        or set(document)
+        != {
+            "schema_version",
+            "skill_id",
+            "device_patterns",
+            "rules",
+        }
+    ):
+        raise SkillError("hardware rules have an invalid top-level schema")
+    if (
+        isinstance(document["schema_version"], bool)
+        or not isinstance(document["schema_version"], int)
+        or document["schema_version"] != 1
+        or document["skill_id"] != skill
+    ):
+        raise SkillError("hardware rule version or skill identifier is invalid")
+    device_patterns = _rule_patterns(document["device_patterns"], "device_patterns")
+    rules_value = document["rules"]
+    if not isinstance(rules_value, list) or not rules_value:
+        raise SkillError("hardware rules must contain at least one rule")
+    rules = tuple(_hardware_rule(value, index) for index, value in enumerate(rules_value))
+    if len({rule.rule_id for rule in rules}) != len(rules):
+        raise SkillError("hardware rule identifiers must be unique")
+    return HardwareRuleSet(skill, device_patterns, rules)
 
 
 def _rule_patterns(value: object, path: str) -> tuple[str, ...]:

@@ -188,7 +188,7 @@ This view works without an SVD; it neither proves the OS identity nor checks
 In particular, intermediate and final application ELFs may have different
 addresses; select and associate the desired artifact explicitly.
 For a named Camelot project with an application link and saved analysis,
-`project --firmware-exchange LINK_ID LAYOUT_TASK` and the agent's approved
+`project firmware-exchange LINK_ID LAYOUT_TASK` and the agent's approved
 `project_camelot_exchange` tool additionally compare the ELF bounds with the
 selected layout RAM region and the transferred kernel configuration. The task
 name is selected explicitly and is not proven to identify the linked component.

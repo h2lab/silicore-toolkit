@@ -6,7 +6,7 @@
 import asyncio
 import argparse
 import base64
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 from pathlib import Path
@@ -120,10 +120,29 @@ from .project_firmware import (
     project_firmware_inventory,
 )
 from .projects import Projects, SavedProject, current_threat_model, select_threat_model
+from .project_state import (
+    export_project_history,
+    load_local_svd,
+    load_review,
+    load_selected_firmware,
+    load_target_svd,
+    project_operation_history,
+    record_project_operation,
+    save_local_svd,
+    save_review,
+    save_selected_firmware,
+    save_target_svd,
+)
 from .project_screen import ProjectPanel
 from .rpc import JsonRpcClient, RpcError
 from .reverse_screen import ReversePanel
-from .reverse import TargetSvd, load_reverse_snapshot, validate_cfg_results
+from .reverse import (
+    ReverseSnapshot,
+    TargetSvd,
+    load_reverse_snapshot,
+    validate_cfg_results,
+    verify_reverse_sources,
+)
 from .workspace import download_workspace_file, validate_workspace_filename
 
 _COMMAND_HISTORY_LIMIT = 40
@@ -131,6 +150,28 @@ _CREDITS_REFRESH_SECONDS = 60.0
 _REVERSE_PROGRESS_SECONDS = 15.0
 _AUDIT_SUBCOMMANDS = {"start", "status", "resume", "stop", "--export"}
 _AUDIT_LOCAL = {"status", "--export", "product"}
+_PROJECT_ACTIONS = {
+    "list",
+    "show",
+    "create",
+    "select",
+    "close",
+    "history",
+    "export-history",
+    "load",
+    "reload",
+    "show-threats-model",
+    "select-threat-model",
+    "firmware",
+    "firmware-import",
+    "firmware-link",
+    "firmware-functions",
+    "firmware-exchange",
+    "firmware-review",
+    "history",
+    "export-history",
+    "import-llm",
+}
 _AGENT_COMMANDS = {
     "/status",
     "/new",
@@ -641,6 +682,10 @@ class SilicoreDashboardApp(App[None]):
         self._firmware_workspace = FirmwareWorkspace(
             firmware_workspace or default_firmware_workspace()
         )
+        self._standalone_workspace = self._firmware_workspace.root
+        self._standalone_firmware: str | None = None
+        self._standalone_svd: tuple[Path, str] | None = None
+        self._standalone_review: tuple[ReverseSnapshot, int | None, str] | None = None
         self._analysis_provider = analysis_provider
         self._firmware_candidates: dict[int, tuple[str, dict[str, object], dict[str, Any]]] = {}
         self._transcript = AgentTranscript()
@@ -652,6 +697,8 @@ class SilicoreDashboardApp(App[None]):
         self._selected_elf: str | None = None
         self._selected_firmware: str | None = None
         self._local_svd: tuple[Path, str] | None = None
+        self._project_target_svd: TargetSvd | None = None
+        self._project_operations: dict[str, tuple[SavedProject, str]] = {}
         self._agent_settings = agent
         self._audit_journal: ContextStore | None = None
         self._audit_transition = False
@@ -1188,11 +1235,15 @@ class SilicoreDashboardApp(App[None]):
                         envelope = json.loads(result.content)
                         response = envelope.get("result") if isinstance(envelope, dict) else None
                         image_id = response.get("image_id") if isinstance(response, dict) else None
+                        provider_id = (
+                            response.get("provider") if isinstance(response, dict) else None
+                        )
                     except json.JSONDecodeError as error:
                         self._append_output(
                             f"Cannot decode firmware operation result: {error}", error=True
                         )
                         image_id = None
+                        provider_id = None
                     operation = self._firmware_agent_calls[result.call_id]
                     if operation == "firmware_record_conclusion":
                         if isinstance(image_id, str):
@@ -1201,9 +1252,10 @@ class SilicoreDashboardApp(App[None]):
                             self._append_output("Conclusion result has no image ID", error=True)
                     else:
                         self.run_worker(
-                            self.query_one(ReversePanel).refresh_images(
+                            self._refresh_agent_firmware(
                                 image_id if isinstance(image_id, str) else None,
-                                analysis_ready=operation in {"firmware_analyze", "firmware_cfg"},
+                                operation,
+                                provider_id if isinstance(provider_id, str) else None,
                             ),
                             group="reverse-refresh",
                             exclusive=True,
@@ -1218,6 +1270,24 @@ class SilicoreDashboardApp(App[None]):
             self._planned_tool_activity = None
         if isinstance(event, AgentGeneration):
             self._update_llm_usage()
+
+    async def _refresh_agent_firmware(
+        self, image_id: str | None, operation: str, provider_id: str | None
+    ) -> None:
+        panel = self.query_one(ReversePanel)
+        await panel.refresh_images(
+            image_id, analysis_ready=operation in {"firmware_analyze", "firmware_cfg"}
+        )
+        if operation != "firmware_cfg" or image_id is None or provider_id is None:
+            return
+        try:
+            image = await asyncio.to_thread(self._firmware_workspace.get_image, image_id)
+            if image is None:
+                raise ValueError(f"firmware image not found: {image_id}")
+            results = await asyncio.to_thread(load_cfg_results, image, provider_id)
+            await panel.merge_cfg(image_id, results)
+        except (AnalysisError, OSError, ValueError) as error:
+            self._append_output(f"Cannot merge agent CFG: {error}", error=True)
 
     @staticmethod
     def _tool_activity(event: AgentPlan) -> str:
@@ -1378,7 +1448,11 @@ class SilicoreDashboardApp(App[None]):
             len(words) > 1 and words[0].lower() == "svd" and words[1].lower() in {"read", "load"}
         )
         local = local or (
-            len(words) > 1 and words[0].lower() == "project" and words[1].startswith("--")
+            len(words) > 1
+            and words[0].lower() == "project"
+            and (
+                words[1].startswith("--") or words[1].lower().removeprefix("--") in _PROJECT_ACTIONS
+            )
         )
         if not self._connected and not local:
             self._append_output("Not connected to pyGdbServer", error=True)
@@ -1418,31 +1492,50 @@ class SilicoreDashboardApp(App[None]):
             except (StoreError, sqlite3.Error, ValueError) as error:
                 self._append_output(f"Audit event not recorded: {error}", error=True)
 
-    def _begin_manual(self, command: str) -> str:
+    def _begin_manual(self, command: str, *, record_project: bool = True) -> str:
         operation = uuid4().hex
         self._record_audit("manual_start", {"operation_id": operation, "command": command})
+        words = command.split(maxsplit=1)
+        firmware_command = bool(words) and (
+            words[0].lower() in {"firmware", "svd"}
+            or (
+                words[0].lower() == "project"
+                and len(words) > 1
+                and words[1].removeprefix("--").startswith("firmware")
+            )
+        )
+        if self._saved_project is not None and record_project and firmware_command:
+            self._project_operations[operation] = (self._saved_project, command)
         return operation
 
     def _finish_manual(self, operation: str, outcome: str, data: JsonObject) -> None:
+        project_operation = self._project_operations.pop(operation, None)
+        if project_operation is not None:
+            saved, command = project_operation
+            record_project_operation(saved, command, outcome, data)
         self._record_audit(
             "manual_result", {"operation_id": operation, "outcome": outcome, "data": data}
         )
 
     async def _execute_manual_command(self, command: str) -> None:
         self._manual_running += 1
-        operation = self._begin_manual(command)
+        command_words = command.split(maxsplit=1)
+        operation = self._begin_manual(
+            command, record_project=not command_words or command_words[0].lower() != "project"
+        )
         try:
             if await self._execute_project_command(command):
                 project = self._audit.project
                 self._finish_manual(operation, "ok", {} if project is None else project.to_json())
                 arguments = shlex.split(command)
-                if tuple(arguments[1:2]) not in {
-                    ("--firmware",),
-                    ("--firmware-import",),
-                    ("--firmware-link",),
-                    ("--firmware-functions",),
-                    ("--firmware-exchange",),
-                    ("--firmware-review",),
+                action = arguments[1].removeprefix("--") if len(arguments) > 1 else ""
+                if action not in {
+                    "firmware",
+                    "firmware-import",
+                    "firmware-link",
+                    "firmware-functions",
+                    "firmware-exchange",
+                    "firmware-review",
                 }:
                     await self._audit_checkpoint()
                 return
@@ -1468,7 +1561,12 @@ class SilicoreDashboardApp(App[None]):
                 )
                 if before != after:
                     raise ValueError("SVD changed while loading; retry")
+                if self._saved_project is not None:
+                    path = await asyncio.to_thread(
+                        save_local_svd, self._saved_project, path, before
+                    )
                 self._local_svd = (path, before)
+                self._project_target_svd = None
                 if self.is_running:
                     self._render_local_svd(device)
                 self._append_output(f"Loaded local SVD {path} (SHA-256 {before})")
@@ -1507,6 +1605,28 @@ class SilicoreDashboardApp(App[None]):
         if command.strip().lower().startswith(("svd load", "svd read")):
             if not failed:
                 self._local_svd = None
+                self._project_target_svd = None
+                if self._saved_project is not None:
+                    try:
+                        context = await fetch_target_context(self.client)
+                        response = await self.client.request(
+                            "svd.correlation_snapshot", {}, timeout=60
+                        )
+                        if await fetch_target_context(self.client) != context:
+                            raise ValueError("target context changed during SVD capture")
+                        device, digest = validate_svd_snapshot(response)
+                        target = TargetSvd(device, digest, context.context_id)
+                        await asyncio.to_thread(save_target_svd, self._saved_project, target)
+                        self._project_target_svd = target
+                    except (
+                        RpcError,
+                        ConnectionError,
+                        TimeoutError,
+                        OSError,
+                        ValueError,
+                        sqlite3.Error,
+                    ) as error:
+                        self._append_output(f"Project SVD was not saved: {error}", error=True)
             await self.refresh_svd_tree()
         normalized = command.strip().lower()
         if normalized.startswith(("dap core", "gdb dap core", "gdb thread", "gdb inferior")):
@@ -1589,7 +1709,10 @@ class SilicoreDashboardApp(App[None]):
         if name != "project":
             return False
         arguments = shlex.split(command)[1:]
-        if arguments and arguments[0].startswith("--"):
+        if arguments and (
+            arguments[0].startswith("--")
+            or arguments[0].lower().removeprefix("--") in _PROJECT_ACTIONS
+        ):
             output = await self._manage_project(arguments, own_command=True)
             self._append_output(output)
             return True
@@ -1661,6 +1784,9 @@ class SilicoreDashboardApp(App[None]):
             raise
 
     async def _manage_project(self, args: list[str], *, own_command: bool = False) -> str:
+        if args and args[0].lower().removeprefix("--") in _PROJECT_ACTIONS:
+            action = args[0].lower().removeprefix("--")
+            args = ["--load" if action == "select" else f"--{action}", *args[1:]]
         if args == ["--list"]:
             return json.dumps(await asyncio.to_thread(self._projects.list))
         if args == ["--show"]:
@@ -1676,11 +1802,37 @@ class SilicoreDashboardApp(App[None]):
                 },
                 indent=2,
             )
+        if args[:1] in (["--history"], ["--export-history"]):
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("select a named project first")
+            if args[0] == "--history":
+                if len(args) not in (1, 2):
+                    raise ValueError("Usage: project history [OFFSET]")
+                offset = int(args[1]) if len(args) == 2 else 0
+                return json.dumps(await asyncio.to_thread(project_operation_history, saved, offset))
+            if len(args) != 2:
+                raise ValueError("Usage: project export-history FILE")
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or (self.is_running and self.query_one(ReversePanel).busy)
+            ):
+                raise StoreError("wait for the current operation before exporting project history")
+            self._audit_transition = True
+            try:
+                destination = Path(args[1]).expanduser()
+                count = await asyncio.to_thread(export_project_history, saved, destination)
+                return f"Exported {count} project operation(s) to {destination}"
+            finally:
+                self._audit_transition = False
         if args[:1] in (["--show-threats-model"], ["--select-threat-model"]):
             selecting = args[0] == "--select-threat-model"
             if len(args) != (2 if selecting else 1):
                 raise ValueError(
-                    "Usage: project --show-threats-model | project --select-threat-model ID"
+                    "Usage: project show-threats-model | project select-threat-model ID"
                 )
             saved = self._saved_project
             if saved is None:
@@ -1709,7 +1861,7 @@ class SilicoreDashboardApp(App[None]):
                 }
                 if model is None:
                     result["unavailable_reason"] = (
-                        "no threat model selected; use project --select-threat-model ID"
+                        "no threat model selected; use project select-threat-model ID"
                     )
                 if operation is not None:
                     self._finish_manual(operation, "ok", {"threat_model_selection": result})
@@ -1722,7 +1874,7 @@ class SilicoreDashboardApp(App[None]):
                 self._audit_transition = False
         if args[:1] == ["--firmware-review"]:
             if len(args) not in (2, 3):
-                raise ValueError("Usage: project --firmware-review LINK_ID [FUNCTION_ADDRESS]")
+                raise ValueError("Usage: project firmware-review LINK_ID [FUNCTION_ADDRESS]")
             saved = self._saved_project
             if saved is None:
                 raise ValueError("load a named project first")
@@ -1761,17 +1913,17 @@ class SilicoreDashboardApp(App[None]):
             ["--firmware-exchange"],
         ):
             if args[0] == "--firmware" and len(args) != 1:
-                raise ValueError("Usage: project --firmware")
+                raise ValueError("Usage: project firmware")
             if args[0] == "--firmware-import" and len(args) != 4:
-                raise ValueError("Usage: project --firmware-import KIND COMPONENT ARTIFACT")
+                raise ValueError("Usage: project firmware-import KIND COMPONENT ARTIFACT")
             if args[0] == "--firmware-link" and len(args) not in (5, 6):
                 raise ValueError(
-                    "Usage: project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]"
+                    "Usage: project firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]"
                 )
             if args[0] == "--firmware-functions" and len(args) not in (2, 3):
-                raise ValueError("Usage: project --firmware-functions LINK_ID [OFFSET]")
+                raise ValueError("Usage: project firmware-functions LINK_ID [OFFSET]")
             if args[0] == "--firmware-exchange" and len(args) != 3:
-                raise ValueError("Usage: project --firmware-exchange LINK_ID LAYOUT_TASK")
+                raise ValueError("Usage: project firmware-exchange LINK_ID LAYOUT_TASK")
             saved = self._saved_project
             if saved is None:
                 raise ValueError("load a named project first")
@@ -1786,7 +1938,13 @@ class SilicoreDashboardApp(App[None]):
             self._audit_transition = True
             try:
                 if args[0] == "--firmware":
-                    result = await asyncio.to_thread(project_firmware_inventory, saved)
+                    operation = self._begin_manual("project firmware")
+                    try:
+                        result = await asyncio.to_thread(project_firmware_inventory, saved)
+                    except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                        self._finish_manual(operation, "error", {"message": str(error)})
+                        raise
+                    self._finish_manual(operation, "ok", {"project_firmware_inventory": result})
                 elif args[0] == "--firmware-import":
                     operation = self._begin_manual(shlex.join(["project", *args]))
                     try:
@@ -1863,23 +2021,76 @@ class SilicoreDashboardApp(App[None]):
                 return f"Imported {source} into project {saved.name}"
             finally:
                 self._audit_transition = False
+        if args == ["--close"]:
+            if self._saved_project is None:
+                raise ValueError("no named project is selected")
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or (self.is_running and self.query_one(ReversePanel).busy)
+            ):
+                raise StoreError("wait for the current operation before switching projects")
+            if self._audit_journal is not None and self._audit_journal.active_audit is not None:
+                raise StoreError("stop the audit dossier before switching projects")
+            if self._agent is not None:
+                self._agent.check_project_switch()
+            self._audit_transition = True
+            try:
+                if self._agent is not None:
+                    self._agent.deselect_project_store()
+                self._saved_project = None
+                self._product = ProductSession()
+                self._audit.product_coverage = None
+                self._audit.product_tools = None
+                self._audit.clear_project()
+                self._audit_journal = None
+                self._selected_elf = None
+                self._firmware_workspace.root = self._standalone_workspace
+                self._firmware_candidates.clear()
+                self._selected_firmware = self._standalone_firmware
+                self._local_svd = self._standalone_svd
+                self._project_target_svd = None
+                if self.is_running:
+                    panel = self.query_one(ReversePanel)
+                    await panel.project_changed()
+                    tree = self.query_one("#svd-tree", Tree)
+                    tree.clear()
+                    tree.root.set_label("SVD unavailable")
+                    try:
+                        if self._local_svd is not None:
+                            path, digest = self._local_svd
+                            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                                raise ValueError("standalone SVD changed")
+                            self._render_local_svd(await asyncio.to_thread(load_svd_device, path))
+                        if self._standalone_review is not None:
+                            snapshot, entry, description = self._standalone_review
+                            await asyncio.to_thread(verify_reverse_sources, snapshot)
+                            panel.show_reverse(snapshot, entry, description, project_restore=True)
+                    except (AnalysisError, OSError, ValueError) as error:
+                        self._append_output(
+                            f"Standalone state could not be restored: {error}", error=True
+                        )
+                    await self.query_one(ProjectPanel).refresh_project()
+                return "Project closed; standalone firmware workspace selected."
+            finally:
+                self._audit_transition = False
         if len(args) not in (2, 3) or args[0] not in {"--create", "--load", "--reload"}:
             raise ValueError(
-                "Usage: project --list | --show | --load NAME | --reload NAME | "
-                "--show-threats-model | --select-threat-model ID | "
-                "--create NAME VERSION | "
-                "--import-llm FILE | --firmware | "
-                "--firmware-import KIND COMPONENT ARTIFACT | "
-                "--firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
-                "--firmware-functions LINK_ID [OFFSET] | "
-                "--firmware-exchange LINK_ID LAYOUT_TASK | "
-                "--firmware-review LINK_ID [FUNCTION_ADDRESS]"
+                "Usage: project list | show | select NAME | close | reload NAME | "
+                "history [OFFSET] | export-history FILE | "
+                "show-threats-model | select-threat-model ID | create NAME VERSION | "
+                "import-llm FILE | firmware | firmware-import KIND COMPONENT ARTIFACT | "
+                "firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
+                "firmware-functions LINK_ID [OFFSET] | firmware-exchange LINK_ID LAYOUT_TASK | "
+                "firmware-review LINK_ID [FUNCTION_ADDRESS]"
             )
         if (args[0] in {"--load", "--reload"} and len(args) != 2) or (
             args[0] == "--create" and len(args) != 3
         ):
             raise ValueError(
-                "Usage: project --list | --load NAME | --reload NAME | --create NAME VERSION"
+                "Usage: project list | select NAME | close | reload NAME | create NAME VERSION"
             )
         if args[0] == "--reload" and not self._connected:
             raise ValueError("reloading a project requires a server connection")
@@ -1921,10 +2132,40 @@ class SilicoreDashboardApp(App[None]):
             # Validate the conversation schema before changing the current product.
             with ContextStore(saved.database, require_existing=True):
                 pass
+            restoration_errors: list[str] = []
+            try:
+                restored_firmware = await asyncio.to_thread(load_selected_firmware, saved)
+            except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                restored_firmware = None
+                restoration_errors.append(f"firmware selection: {error}")
+            try:
+                restored_svd = await asyncio.to_thread(load_local_svd, saved)
+                restored_target_svd = await asyncio.to_thread(load_target_svd, saved)
+                restored_device = (
+                    await asyncio.to_thread(load_svd_device, restored_svd[0])
+                    if restored_svd is not None
+                    else dict(restored_target_svd.device) if restored_target_svd else None
+                )
+            except (OSError, ValueError, sqlite3.Error) as error:
+                restored_svd = None
+                restored_target_svd = None
+                restored_device = None
+                restoration_errors.append(f"SVD: {error}")
+            try:
+                restored_review = await asyncio.to_thread(load_review, saved)
+            except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                restored_review = None
+                restoration_errors.append(f"reverse: {error}")
             replacement = ProductSession()
             await replacement.select_project(saved)
             if self._agent is not None:
                 self._agent.select_project_store(saved.database)
+            if self._saved_project is None:
+                self._standalone_firmware = self._selected_firmware
+                self._standalone_svd = self._local_svd
+                self._standalone_review = (
+                    self.query_one(ReversePanel).current_review() if self.is_running else None
+                )
             self._product = replacement
             self._audit.product_coverage = None
             self._audit.product_tools = None
@@ -1932,13 +2173,33 @@ class SilicoreDashboardApp(App[None]):
             self._saved_project = saved
             self._firmware_workspace.root = saved.firmware
             self._firmware_candidates.clear()
-            self._selected_firmware = None
+            self._selected_firmware = restored_firmware
+            self._local_svd = restored_svd
+            self._project_target_svd = restored_target_svd
             if args[0] in {"--load", "--reload"}:
                 self._audit.clear_project()
                 self._selected_elf = None
             if self.is_running:
                 panel = self.query_one(ReversePanel)
                 await panel.project_changed()
+                tree = self.query_one("#svd-tree", Tree)
+                tree.clear()
+                tree.root.set_label("SVD unavailable")
+                if restored_device is not None:
+                    self._render_local_svd(restored_device)
+                if restored_review is not None and (
+                    restored_firmware is None
+                    or restored_firmware == restored_review.snapshot.image.image_id
+                ):
+                    panel.show_reverse(
+                        restored_review.snapshot,
+                        restored_review.entry,
+                        restored_review.description,
+                        project_restore=True,
+                    )
+                await self.query_one(ProjectPanel).refresh_project()
+            for warning in restoration_errors:
+                self._append_output(f"Project state could not be restored ({warning})", error=True)
             if transfer is not None:
                 try:
                     await self._transfer_project(transfer)
@@ -2072,7 +2333,20 @@ class SilicoreDashboardApp(App[None]):
             image = await asyncio.to_thread(self._firmware_workspace.resolve_image, arguments[1])
             if image is None:
                 raise ValueError(f"firmware image not found: {arguments[1]}")
+            if self.is_running:
+                self.query_one(ReversePanel).select_firmware(image)
+            if self._saved_project is not None:
+                await asyncio.to_thread(save_selected_firmware, self._saved_project, image.image_id)
             self._selected_firmware = image.image_id
+            if self.is_running and self._saved_project is not None:
+                try:
+                    review = await asyncio.to_thread(load_review, self._saved_project)
+                    if review is not None and review.snapshot.image.image_id == image.image_id:
+                        self.query_one(ReversePanel).show_reverse(
+                            review.snapshot, review.entry, review.description
+                        )
+                except (AnalysisError, OSError, ValueError, sqlite3.Error) as error:
+                    self._append_output(f"Saved reverse could not be restored: {error}", error=True)
             self._append_output(f"Selected firmware {image.image_id}")
             return {"image_id": image.image_id}
 
@@ -2127,6 +2401,12 @@ class SilicoreDashboardApp(App[None]):
                 )
                 if current_svd != expected_svd:
                     raise AnalysisError("local SVD changed; run `svd read FILE` again")
+            elif self._project_target_svd is not None:
+                target_svd = self._project_target_svd
+                self._append_output(
+                    "Reverse: using the project's historical target SVD; "
+                    "the current target has not been verified."
+                )
             elif self._connected:
                 self._append_output("Reverse: retrieving the server SVD snapshot.")
                 try:
@@ -2234,6 +2514,11 @@ class SilicoreDashboardApp(App[None]):
                     )
             if svd_unavailable is None:
                 self._append_output("Reverse: correlating memory references with the SVD.")
+            hardware_rules = (
+                await asyncio.to_thread(SkillBrowser(skills).available_hardware_rules)
+                if skills is not None and svd_unavailable is None
+                else ()
+            )
             snapshot = await asyncio.to_thread(
                 load_reverse_snapshot,
                 image,
@@ -2244,6 +2529,7 @@ class SilicoreDashboardApp(App[None]):
                 target_svd,
                 extra_references,
                 reference_limitations,
+                hardware_rules,
             )
             if self._local_svd is not None and snapshot.svd_sha256 != self._local_svd[1]:
                 raise AnalysisError("local SVD changed during reverse; run `svd read FILE` again")
@@ -2274,6 +2560,23 @@ class SilicoreDashboardApp(App[None]):
                     )
             if entry is not None and reverse_analysis.program.language_id.upper().startswith("ARM"):
                 entry &= ~1
+            if self._saved_project is not None:
+                await asyncio.to_thread(
+                    save_review,
+                    self._saved_project,
+                    snapshot,
+                    entry,
+                    description,
+                    extra_references,
+                    target_svd,
+                    hardware_rules,
+                )
+                self._selected_firmware = image.image_id
+                snapshot = replace(
+                    snapshot,
+                    archived_analysis_sha256=snapshot.result_sha256,
+                    archived_indirect_sha256=snapshot.indirect_sha256,
+                )
             if self.is_running:
                 self.query_one(ReversePanel).show_reverse(snapshot, entry, description)
             self._append_output(f"Reverse finished: firmware {image.image_id}.")
@@ -2840,6 +3143,8 @@ class SilicoreDashboardApp(App[None]):
                     "functions_with_access": function_count,
                     "register_mappings": mapping_count,
                     "unmatched_references": len(profile.unmatched_references),
+                    "profile": asdict(profile),
+                    "indirect_scan": indirect_summary,
                 }
 
             provider = self._analysis_provider
@@ -2852,6 +3157,9 @@ class SilicoreDashboardApp(App[None]):
                     raise AnalysisError("analysis provider returned a result without functions")
                 result_path = await asyncio.to_thread(
                     save_analysis_result, selected_image, provider.provider_id, result
+                )
+                analysis_sha256 = await asyncio.to_thread(
+                    lambda: hashlib.sha256(result_path.read_bytes()).hexdigest()
                 )
                 self._append_output(
                     f"Analyzed {selected_image.image_id} with {provider.provider_id}: "
@@ -2866,6 +3174,8 @@ class SilicoreDashboardApp(App[None]):
                     "image_id": selected_image.image_id,
                     "provider": provider.provider_id,
                     "analysis": str(result_path),
+                    "analysis_sha256": analysis_sha256,
+                    "snapshot": f"{provider.provider_id}-snapshot-{analysis_sha256}.json",
                     "functions": len(analysis_functions),
                     "limitations": limitations,
                 }
@@ -2883,6 +3193,9 @@ class SilicoreDashboardApp(App[None]):
                 await asyncio.to_thread(
                     save_indirect_result, selected_image, analysis, digest, scan
                 )
+                _, indirect_sha256 = await asyncio.to_thread(
+                    load_indirect_result, selected_image, analysis, digest
+                )
                 references = scan["references"]
                 failures = scan["failures"]
                 if not isinstance(references, list) or not isinstance(failures, list):
@@ -2890,6 +3203,8 @@ class SilicoreDashboardApp(App[None]):
                 scan_summary: JsonObject = {
                     "image_id": selected_image.image_id,
                     "provider": provider.provider_id,
+                    "indirect_sha256": indirect_sha256,
+                    "snapshot": f"{provider.provider_id}-indirect-snapshot-{indirect_sha256}.json",
                     "references": len(references),
                     "functions_total": scan["functions_total"],
                     "functions_scanned": scan["functions_scanned"],
@@ -3408,17 +3723,19 @@ def _help_text(
             ),
             "project": (
                 f"  project <path> <type> [--workspace <path>] (types: {', '.join(supported_project_types())})",
-                "  project --create NAME VERSION",
-                "  project --list | --show | --load NAME",
-                "  project --show-threats-model",
-                "  project --select-threat-model ID",
-                "  project --reload NAME",
-                "  project --firmware",
-                "  project --firmware-import KIND COMPONENT ARTIFACT",
-                "  project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]",
-                "  project --firmware-functions LINK_ID [OFFSET]",
-                "  project --firmware-exchange LINK_ID LAYOUT_TASK",
-                "  project --import-llm FILE",
+                "  project create NAME VERSION",
+                "  project list | show | select NAME | close",
+                "  project history [OFFSET] | export-history FILE",
+                "  project show-threats-model",
+                "  project select-threat-model ID",
+                "  project reload NAME",
+                "  project firmware",
+                "  project firmware-import KIND COMPONENT ARTIFACT",
+                "  project firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]",
+                "  project firmware-functions LINK_ID [OFFSET]",
+                "  project firmware-exchange LINK_ID LAYOUT_TASK",
+                "  project firmware-review LINK_ID [FUNCTION_ADDRESS]",
+                "  project import-llm FILE",
                 "  Reopened RTOS context is historical; reloading does not verify the target.",
             ),
             "audit": (

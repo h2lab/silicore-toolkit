@@ -378,41 +378,57 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | Command | Purpose |
 | ------- | ------- |
 | `project <path> <type> [--workspace <path>]` | Load a local Camelot project (`camelot`) or Zephyr build directory (`zephyr`). Transfer the manifest-declared artifacts and load the RTOS project in GDB. Record software identity and SHA-256 digests. The optional Zephyr workspace authorizes only build-declared source roots inside that client boundary. |
-| `project --create NAME VERSION` | Create and select a named project from the currently loaded RTOS project. |
-| `project --list` | List named projects, including when offline. |
-| `project --show` | Display the selected project's historical RTOS metadata. |
-| `project --show-threats-model` | Display the selected threat model and its latest revision, or report that none is selected. |
-| `project --select-threat-model ID` | Select an existing model for the named project's RTOS; later revisions become current automatically. |
-| `project --load NAME` | Reopen a named project and its local state without contacting the server. |
-| `project --reload NAME` | Select a named project and reload its RTOS project, revalidating any saved source workspace; requires a server connection. |
-| `project --firmware` | List declared project ELFs, matching firmware images and saved link statuses. |
-| `project --firmware-import KIND COMPONENT ARTIFACT` | Import one declared ELF into the selected project's firmware workspace; does not analyze or link it. |
-| `project --firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]` | Record an explicit ELF/image association and optionally bind a saved analysis snapshot. |
-| `project --firmware-functions LINK_ID [OFFSET]` | List a page of functions from the association's unchanged analysis. |
-| `project --firmware-exchange LINK_ID LAYOUT_TASK` | Compare a linked Camelot application ELF with a selected task's layout and transferred kernel configuration. |
-| `project --firmware-review LINK_ID [FUNCTION_ADDRESS]` | Open the exact linked analysis in the interactive reverse view. |
-| `project --import-llm FILE` | Explicitly import a legacy conversation journal into the selected project's empty conversation journal. |
+| `project create NAME VERSION` | Create and select a named project from the currently loaded RTOS project. |
+| `project list` | List named projects, including when offline. |
+| `project show` | Display the selected project's historical RTOS metadata. |
+| `project show-threats-model` | Display the selected threat model and its latest revision, or report that none is selected. |
+| `project select-threat-model ID` | Select an existing model for the named project's RTOS; later revisions become current automatically. |
+| `project select NAME` | Select a named project and restore its local state without contacting the server. |
+| `project close` | Leave the selected project and return to the standalone firmware workspace. |
+| `project history [OFFSET]` | Browse recorded manual and agent firmware/SVD operations, 100 at a time. |
+| `project export-history FILE` | Export that history as JSON without overwriting an existing file. |
+| `project reload NAME` | Select a named project and reload its RTOS project, revalidating any saved source workspace; requires a server connection. |
+| `project firmware` | List declared project ELFs, matching firmware images and saved link statuses. |
+| `project firmware-import KIND COMPONENT ARTIFACT` | Import one declared ELF into the selected project's firmware workspace; does not analyze or link it. |
+| `project firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER]` | Record an explicit ELF/image association and optionally bind a saved analysis snapshot. |
+| `project firmware-functions LINK_ID [OFFSET]` | List a page of functions from the association's unchanged analysis. |
+| `project firmware-exchange LINK_ID LAYOUT_TASK` | Compare a linked Camelot application ELF with a selected task's layout and transferred kernel configuration. |
+| `project firmware-review LINK_ID [FUNCTION_ADDRESS]` | Open the exact linked analysis in the interactive reverse view. |
+| `project import-llm FILE` | Explicitly import a legacy conversation journal into the selected project's empty conversation journal. |
 
 For example:
 
 ```text
 project "/absolute/path/to/sample-project" camelot
-project --create sample 1.0
-project --list
-project --load sample
+project create sample 1.0
+project list
+project select sample
 ```
 
 Names contain only ASCII letters, digits, `-` and `_`, start with a letter or
 digit, and have at most 64 characters. Each project has a private directory
 `~/.silicore-toolkit/projects/NAME/`, containing `project.sqlite` for the
-product journal, threat models, conversations and dossiers, and `firmware/`
-for its images. The **Project** tab selects and actively reloads projects; it
+product journal, threat models, conversations, dossiers and manual firmware/SVD
+operations; `firmware/` holds its images and analysis, and `svd/` its local SVD
+copies. The **Project** tab selects and actively reloads projects; it
 can also create a project with an initial threat model. A new project never
 overwrites an existing directory.
 
-Loading restores the saved local product and conversation state, firmware
-workspace and historical RTOS metadata; it does **not** load GDB, verify the
-connected target or reauthorize source access. Use `project --reload NAME` or
+Selecting restores the selected firmware, last reverse, reconstructed MMIO
+references, hardware naming rules, CFG contributions, SVD, product and
+conversation state, and historical RTOS metadata. Analysis inputs and local
+SVD copies are verified before display; missing or changed data are reported.
+A target-derived SVD is historical and does not establish the current target's
+identity. Manual firmware and SVD command results are recorded in the project
+SQLite database, including when no audit or LLM is active; agent tool results
+remain in the project conversation journal. `project close` returns to the
+standalone workspace without copying data between projects. Provider analyses,
+indirect scans and CFG contributions also retain content-addressed snapshots;
+these consume additional disk space but preserve earlier results when a later
+analysis replaces the active one.
+
+Selecting does **not** load GDB, verify the
+connected target or reauthorize source access. Use `project reload NAME` or
 the **Project** tab to transfer the saved RTOS project and revalidate the
 previously authorized source workspace. Alternatively execute `project <path>
 <type> [--workspace <path>]` again. Source disclosure to a model still requires
@@ -422,16 +438,17 @@ remains historical and the error is reported.
 End the agent session with `/end` and stop an active audit dossier before
 switching projects. A nonempty in-memory conversation journal cannot be
 discarded by switching projects; create or load a project before using it.
+The former `project --...` spellings remain accepted for compatibility.
 
 To connect a declared project ELF, import it into the selected project's firmware
-workspace with `project --firmware-import`, optionally run
+workspace with `project firmware-import`, optionally run
 `firmware analyze IMAGE_ID`, then inspect and select the intended candidate:
 
 ```text
-project --firmware
-project --firmware-import application hello output/build/camelot_private/hello.elf
+project firmware
+project firmware-import application hello output/build/camelot_private/hello.elf
 firmware analyze IMAGE_ID
-project --firmware-link application hello output/build/camelot_private/hello.elf IMAGE_ID ghidra
+project firmware-link application hello output/build/camelot_private/hello.elf IMAGE_ID ghidra
 ```
 
 Replace the component, artifact path, image ID and optional provider with values
@@ -473,8 +490,8 @@ source authorization, source build provenance or complete analysis.
 To navigate from an association to functions and attach a specific instruction:
 
 ```text
-project --firmware-functions LINK_ID
-project --firmware-review LINK_ID [FUNCTION_ADDRESS]
+project firmware-functions LINK_ID
+project firmware-review LINK_ID [FUNCTION_ADDRESS]
 audit product attach project-correlate LINK_ID FUNCTION_ADDRESS INSTRUCTION_ADDRESS
 ```
 
@@ -490,7 +507,7 @@ The agent can request `project_firmware_functions` for paginated function names
 after auditor approval, including after offline project reload; it uses the
 recorded analysis rather than a replacement.
 
-For Camelot application links, `project --firmware-exchange LINK_ID LAYOUT_TASK`
+For Camelot application links, `project firmware-exchange LINK_ID LAYOUT_TASK`
 compares the ELF exchange bounds with the explicitly named layout RAM region and
 the kernel's configured exchange size. The agent can request the equivalent
 `project_camelot_exchange` tool with auditor approval. Layout and configuration
@@ -508,7 +525,7 @@ before saving a local name. Loading an image manually opens a
 separate review without project-link provenance.
 
 Older conversation journals are not imported automatically. After selecting a
-new project, use `project --import-llm FILE`. The destination conversation
+new project, use `project import-llm FILE`. The destination conversation
 journal must be empty; the import can be
 performed only once and the source is read-only. Conversation imports preserve
 historical contexts, dossiers and annotations,
@@ -594,14 +611,14 @@ applications. Creation stores and selects an `initial` threat model in the
 project's journal. Use the prompt to inspect or modify existing models. Each
 edit creates a new revision. If model creation or selection fails after project
 creation, the error is reported; create or select the model through the prompt.
-Projects created with `project --create` and older projects have no selection
+Projects created with `project create` and older projects have no selection
 until an auditor selects one.
 
 A project's journal can retain multiple versioned threat models. Create a
 model directly from a local RTOS declaration without connecting to a target:
 
 ```text
-project --load sample
+project select sample
 audit product threat create apps "Compromised applications" camelot "/path/to/project" --compromised-applications
 audit product threat show apps 1
 audit product threat bind-task apps 1 hello-task hello
@@ -609,8 +626,8 @@ audit product threat show apps 2
 audit product threat set apps 2 application hello trusted unknown
 audit product threat duplicate apps 2 alternative "Alternative assumptions"
 audit product threat list
-project --select-threat-model apps
-project --show-threats-model
+project select-threat-model apps
+project show-threats-model
 ```
 
 Quote names and paths containing spaces. The optional
@@ -642,7 +659,7 @@ Product operations do not require `--llm-store`, Ghidra, an agent or a
 connected target:
 
 ```text
-project --load sample
+project select sample
 audit product attach manifest camelot /path/to/project
 audit product attach document controller "update policy.pdf"
 audit product requirements
@@ -770,7 +787,7 @@ With `--llm PROVIDER`, load the named project and start recording **before**
 starting the review:
 
 ```text
-project --load sample
+project select sample
 audit start "Release review"
 audit product share tools
 /new

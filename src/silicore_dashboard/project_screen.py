@@ -121,7 +121,7 @@ class ProjectPanel(Vertical):
                 if not field.value and value:
                     field.value = value
         try:
-            data: object = json.loads(await self._manage(["--list"]))
+            data: object = json.loads(await self._manage(["list"]))
             if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
                 raise ValueError("invalid project list")
             with self.prevent(Select.Changed):
@@ -156,7 +156,7 @@ class ProjectPanel(Vertical):
                 selected = self.query_one("#project-saved", Select).value
                 if not isinstance(selected, str):
                     raise ValueError("select a saved project")
-                await self._manage(["--reload", selected])
+                await self._manage(["reload", selected])
                 if await self.refresh_project():
                     self._status("Project reloaded; target firmware identity remains unverified.")
             else:
@@ -184,7 +184,7 @@ class ProjectPanel(Vertical):
         policy = self.query_one("#project-initial-policy", Select).value
         if policy not in ("default", "compromised"):
             raise ValueError("select an initial policy")
-        await self._manage(["--create", name, version])
+        await self._manage(["create", name, version])
         saved, product = self._saved_project(), self._product_path()
         if saved is None or saved.name != name or product is None or self._project() is not project:
             raise ValueError("project changed after creation; create the initial policy via prompt")
@@ -211,7 +211,7 @@ class ProjectPanel(Vertical):
                 "select the model via the prompt"
             )
         try:
-            await self._manage(["--select-threat-model", "initial"])
+            await self._manage(["select-threat-model", "initial"])
         except (OSError, ValueError, StoreError, sqlite3.Error, RpcError) as error:
             raise ValueError(
                 f"project {name} and model initial were created, but selection failed: {error}; "

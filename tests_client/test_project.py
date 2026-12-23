@@ -455,7 +455,7 @@ def test_project_creation_reports_initial_selection_failure(
             manage = panel._manage
 
             async def fail_selection(args: list[str]) -> str:
-                if args[0] == "--select-threat-model":
+                if args[0] == "select-threat-model":
                     raise ValueError("selection failed")
                 return await manage(args)
 

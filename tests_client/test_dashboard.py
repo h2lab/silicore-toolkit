@@ -404,8 +404,9 @@ def test_help_command_name_shows_full_details() -> None:
 
     assert "memmap discover --verify" in memmap_help
     assert "Candidates are not physical capacities." in memmap_help
-    assert "project --firmware-import KIND COMPONENT ARTIFACT" in project_help
-    assert "project --reload NAME" in project_help
+    assert "project firmware-import KIND COMPONENT ARTIFACT" in project_help
+    assert "project reload NAME" in project_help
+    assert "project list | show | select NAME | close" in project_help
     assert "elf select PROJECT_RELATIVE_ELF_PATH" in elf_help
     assert "subsequent elf_* agent tools" in elf_help
 

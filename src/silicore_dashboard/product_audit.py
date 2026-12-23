@@ -870,9 +870,9 @@ class ProductSession:
             case [] | ["help"]:
                 return HELP
             case ["create" | "open" | "close", *_]:
-                raise ValueError("use project --create or project --load to select a project")
+                raise ValueError("use project create or project select to select a project")
         if self._active is None:
-            raise ValueError("use project --create or project --load first")
+            raise ValueError("use project create or project select first")
         if (
             len(args) >= 3
             and args[0] == "attach"

@@ -6,6 +6,7 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -27,11 +28,12 @@ from textual.widgets import (
     Tree,
 )
 
-from silicore_analysis import FirmwareAnalysis, load_svd_device
+from silicore_analysis import FirmwareAnalysis, MemoryReference, load_svd_device
 from silicore_dashboard.analysis import AnalysisError, save_analysis_result
 from silicore_dashboard.analysis.provider import StaticReferenceScan
 from silicore_dashboard.analysis.provider import save_cfg_result
 from silicore_dashboard.app import SilicoreDashboardApp
+from silicore_dashboard.audit import ProjectContext
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, ToolCall, ToolResult
 from silicore_dashboard.llm.orchestrator import AgentPlan, AgentToolResults
@@ -48,10 +50,15 @@ from silicore_dashboard.reverse import (
     validate_cfg_results,
 )
 from silicore_dashboard.reverse_screen import ReversePanel
+from silicore_dashboard.project import load_project
+from silicore_dashboard.project_state import load_target_svd
+from silicore_dashboard.projects import Projects
+from silicore_dashboard.reverse import TargetSvd, verify_reverse_snapshot
 from silicore_dashboard.rpc import RpcError
 from test_analysis import _analysis_result, _raw_image
 from test_llm_gateway import _snapshot
 from test_llm_store import _context
+from test_project import FakeProjectRpc, _make_project
 
 
 @pytest.fixture
@@ -120,6 +127,266 @@ def test_offline_review_approves_exports_and_removes_annotation(
     with pytest.raises(FileExistsError):
         export_annotations(snapshot, destination)
     assert remove_annotation(snapshot, 0x08001000)["annotations"] == []
+
+
+def test_project_restores_offline_reverse_svd_cfg_and_selection(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, fixture_image, svd, skills = review
+    monkeypatch.setattr("silicore_dashboard.app.bundled_skills_directory", lambda: skills)
+    source_result = json.loads((fixture_image.directory / "analysis/fixture-v1.json").read_bytes())
+    source_root = tmp_path / "source"
+    _make_project(source_root)
+    projects = Projects(tmp_path / "projects")
+
+    class Provider:
+        provider_id = "fixture"
+
+        def analyze(self, image: FirmwareImage) -> dict[str, Any]:
+            result = _analysis_result(image, firmware_input_digest(image))
+            result["provider"] = self.provider_id
+            result["functions"] = json.loads(json.dumps(source_result["functions"]))
+            result["functions"][0]["calls"].append(
+                {"source": 0x08001000, "target": 0x08003000, "target_name": "cfg_helper"}
+            )
+            return result
+
+        def resolve_memory_references(
+            self, image: FirmwareImage, analysis: FirmwareAnalysis
+        ) -> StaticReferenceScan:
+            return StaticReferenceScan(
+                ((0x08001000, MemoryReference(0x08001002, 0x48000000, "WRITE")),),
+                ("partial scan",),
+            )
+
+        def explore_paths(
+            self, image: FirmwareImage, operation: str, arguments: dict[str, Any]
+        ) -> dict[str, Any]:
+            return {"operation": operation}
+
+    async def exercise() -> None:
+        loaded = await load_project(FakeProjectRpc(), source_root, "camelot")
+        context = ProjectContext.from_loaded(loaded, "now")
+        alpha = projects.create("alpha", "1", context)
+        projects.create("beta", "1", context)
+        provider = Provider()
+        workspace = FirmwareWorkspace(alpha.firmware)
+        image = _raw_image(workspace, tmp_path)
+        result = _analysis_result(image, firmware_input_digest(image))
+        result["provider"] = "fixture"
+        result["functions"] = source_result["functions"]
+        save_analysis_result(image, "fixture", result)
+
+        app = SilicoreDashboardApp(
+            "ws://127.0.0.1:1",
+            firmware_workspace=tmp_path / "standalone",
+            analysis_provider=provider,
+        )
+        app._projects = projects
+        app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+        app.client.request = AsyncMock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command("project select alpha")
+            await app.execute_command(f"svd read {svd}")
+            await app.execute_command("firmware list")
+            await app.execute_command("firmware select 1")
+            await app.execute_command("firmware reverse 1")
+            await app.execute_command("firmware cfg 1")
+            panel = app.query_one(ReversePanel)
+            assert panel._snapshot is not None, "\n".join(
+                line.text for line in app.query_one("#command-output", RichLog).lines
+            )
+            assert panel._snapshot.reference_sha256
+            assert panel._snapshot.cfg_results
+            assert panel._snapshot.assessments, "\n".join(
+                line.text for line in app.query_one("#command-output", RichLog).lines
+            )
+            assert panel._snapshot.assessments[0].proposals[0].suggested_name == "configure_gpioa"
+            original_reference = panel._snapshot.reference_sha256
+            other = _raw_image(workspace, tmp_path)
+            await app.execute_command("firmware list")
+            await app.execute_command(f"firmware select {other.image_id}")
+            assert panel._snapshot is None
+            await app.execute_command("firmware select 1")
+            assert panel._snapshot is not None
+            assert panel._snapshot.reference_sha256 == original_reference
+            changed_result = provider.analyze(image)
+            changed_result["functions"][0]["name"] = "new_analysis"
+            save_analysis_result(image, "fixture", changed_result)
+            await app.execute_command("project select beta")
+            assert panel._snapshot is None
+            assert app._local_svd is None
+            svd.unlink()
+            await app.execute_command("project select alpha")
+            assert app._selected_firmware == image.image_id
+            assert app._local_svd is not None and app._local_svd[0].is_file()
+            assert panel._snapshot is not None
+            assert panel._snapshot.reference_sha256 == original_reference
+            assert panel._snapshot.analysis.functions[0].name == "FUN_08001000"
+            assert panel._snapshot.reference_limitations == ("partial scan",)
+            assert panel._snapshot.assessments[0].proposals[0].suggested_name == "configure_gpioa"
+            assert 0x08003000 in {
+                call.target for call in merged_call_graph(panel._snapshot)[0x08001000].calls
+            }
+            assert "Historical" in str(app.query_one("#project-context", Static).render())
+            with sqlite3.connect(alpha.database) as db:
+                commands = [
+                    row[0]
+                    for row in db.execute(
+                        "SELECT command FROM dashboard_analysis_events_v1 ORDER BY id"
+                    )
+                ]
+            assert commands == [
+                "svd read " + str(svd),
+                "firmware list",
+                "firmware select 1",
+                "firmware reverse 1",
+                "firmware cfg 1",
+                "firmware list",
+                f"firmware select {other.image_id}",
+                "firmware select 1",
+            ]
+            with ContextStore(alpha.database) as journal:
+                journal.create_session("session", "provider", _context())
+                journal.append(
+                    "session",
+                    EntryKind.TOOL_CALL,
+                    {
+                        "call_id": "call",
+                        "name": "firmware_cfg",
+                        "arguments": {"image_id": image.image_id},
+                    },
+                )
+                journal.append(
+                    "session",
+                    EntryKind.TOOL_RESULT,
+                    {"call_id": "call", "content": "result", "is_error": False},
+                )
+            history = json.loads(await app._manage_project(["history"]))
+            assert len(history["items"]) == 9
+            tool = next(item for item in history["items"] if item["source"] == "tool")
+            assert tool["result"]["content"] == "result"
+            destination = tmp_path / "history.json"
+            await app._manage_project(["export-history", str(destination)])
+            assert len(json.loads(destination.read_text())) == 9
+            assert destination.stat().st_mode & 0o777 == 0o600
+            with pytest.raises(FileExistsError):
+                await app._manage_project(["export-history", str(destination)])
+            await app.execute_command("project close")
+            assert app._saved_project is None
+            assert app._firmware_workspace.root == tmp_path / "standalone"
+            app.client.request.assert_not_awaited()  # type: ignore[attr-defined]
+        reopened = SilicoreDashboardApp(
+            "ws://127.0.0.1:1",
+            firmware_workspace=tmp_path / "standalone",
+            analysis_provider=provider,
+        )
+        reopened._projects = projects
+        reopened.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+        reopened.client.request = AsyncMock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+        async with reopened.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await reopened.execute_command("project select alpha")
+            panel = reopened.query_one(ReversePanel)
+            assert panel._snapshot is not None
+            assert panel._snapshot.reference_sha256 == original_reference
+            assert panel._snapshot.cfg_results
+            assert reopened._local_svd is not None
+            archived = image.directory / "analysis" / (
+                f"fixture-snapshot-{panel._snapshot.result_sha256}.json"
+            )
+            archived_content = archived.read_bytes()
+            archived.write_bytes(archived_content + b" ")
+            await reopened.execute_command("project select beta")
+            await reopened.execute_command("project select alpha")
+            assert panel._snapshot is None
+            archived.write_bytes(archived_content)
+            assert reopened._local_svd is not None
+            reopened._local_svd[0].write_text("changed")
+            await reopened.execute_command("project select beta")
+            await reopened.execute_command("project select alpha")
+            assert panel._snapshot is None
+            output = "\n".join(
+                line.text for line in reopened.query_one("#command-output", RichLog).lines
+            )
+            assert "Project state could not be restored" in output
+            reopened.client.request.assert_not_awaited()  # type: ignore[attr-defined]
+
+    asyncio.run(exercise())
+
+
+def test_project_target_svd_restores_as_historical(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path], tmp_path: Path
+) -> None:
+    _, fixture_image, svd, _ = review
+    source_result = json.loads((fixture_image.directory / "analysis/fixture-v1.json").read_bytes())
+    source_root = tmp_path / "source"
+    _make_project(source_root)
+    projects = Projects(tmp_path / "projects")
+
+    async def exercise() -> None:
+        loaded = await load_project(FakeProjectRpc(), source_root, "camelot")
+        saved = projects.create("alpha", "1", ProjectContext.from_loaded(loaded, "now"))
+        device = load_svd_device(svd)
+        digest = hashlib.sha256(
+            json.dumps(device, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+                "ascii"
+            )
+        ).hexdigest()
+        context_id = _snapshot()["context_id"]
+        capture = SilicoreDashboardApp("ws://127.0.0.1:1")
+        capture._saved_project = saved
+        capture._connected = True
+        capture._append_output = Mock()
+        capture._append_rendered_output = Mock()
+        capture.refresh_svd_tree = AsyncMock()  # type: ignore[method-assign]
+
+        async def request(method: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            if method == "command.execute":
+                return {"class": "done", "output": []}
+            if method == "target.context":
+                return _snapshot()
+            if method == "svd.correlation_snapshot":
+                return {"schema_version": 1, "device": device, "sha256": digest}
+            raise AssertionError(f"unexpected RPC: {method}")
+
+        capture.client.request = request  # type: ignore[method-assign]
+        await capture.execute_command("svd load")
+        assert load_target_svd(saved) == TargetSvd(device, digest, context_id)
+        assert capture._project_target_svd == TargetSvd(device, digest, context_id)
+        image = _raw_image(FirmwareWorkspace(saved.firmware), tmp_path)
+        result = _analysis_result(image, firmware_input_digest(image))
+        result["provider"] = "fixture"
+        result["functions"] = source_result["functions"]
+        save_analysis_result(image, "fixture", result)
+        provider = Mock(spec_set=["provider_id", "analyze"])
+        provider.provider_id = "fixture"
+        app = SilicoreDashboardApp("ws://127.0.0.1:1", analysis_provider=provider)
+        app._projects = projects
+        app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+        app.client.request = AsyncMock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command("project select alpha")
+            await app.execute_command(f"firmware reverse {image.image_id}")
+            snapshot = app.query_one(ReversePanel)._snapshot
+            assert snapshot is not None and snapshot.target_context_id == context_id
+            assert snapshot.profile is not None
+            with pytest.raises(ValueError, match="target context or SVD changed"):
+                verify_reverse_snapshot(snapshot)
+            await app.execute_command("project close")
+            await app.execute_command("project select alpha")
+            restored = app.query_one(ReversePanel)._snapshot
+            assert restored is not None and restored.target_context_id == context_id
+            assert restored.profile == snapshot.profile
+            with pytest.raises(ValueError, match="target context or SVD changed"):
+                verify_reverse_snapshot(restored)
+            app.client.request.assert_not_awaited()  # type: ignore[attr-defined]
+
+    asyncio.run(exercise())
 
 
 def test_review_without_skill_or_svd_and_rejects_stale_svd(
