@@ -1308,6 +1308,7 @@ class SilicoreDashboardApp(App[None]):
             in {
                 "help",
                 "import",
+                "read",
                 "list",
                 "analyze",
                 "cfg",
@@ -1925,6 +1926,7 @@ class SilicoreDashboardApp(App[None]):
             for line in (
                 "firmware list",
                 "firmware import FILE [--address ADDRESS]",
+                "firmware read FIRMWARE_BIN --address ADDRESS",
                 "firmware candidates",
                 "firmware dump REGION_INDEX",
                 "firmware analyze IMAGE_ID",
@@ -1946,6 +1948,9 @@ class SilicoreDashboardApp(App[None]):
                 f"Local workspace: {self._firmware_workspace.root} "
                 "(ELF imports need no target; raw BIN imports need --address)"
             )
+            self._append_output(
+                "IMAGE_ID accepts a UUID or its persistent index from firmware list."
+            )
             return {"command": "firmware.help"}
 
         action = arguments[0].lower()
@@ -1964,9 +1969,10 @@ class SilicoreDashboardApp(App[None]):
             image_id = normalized["image_id"]
             if not isinstance(image_id, str):
                 raise ValueError("firmware image ID must be a string")
-            image = await asyncio.to_thread(self._firmware_workspace.get_image, image_id)
+            image = await asyncio.to_thread(self._firmware_workspace.resolve_image, image_id)
             if image is None:
                 raise AnalysisError(f"firmware image not found: {image_id}")
+            normalized["image_id"] = image.image_id
             path_provider = self._analysis_provider
             if not isinstance(path_provider, AnalysisPathProvider):
                 raise AnalysisError(
@@ -1981,7 +1987,7 @@ class SilicoreDashboardApp(App[None]):
                 if not isinstance(cfg_functions, list):
                     raise AnalysisError("analysis provider returned a result without functions")
                 path_result: JsonObject = {
-                    "image_id": image_id,
+                    "image_id": image.image_id,
                     "provider": path_provider.provider_id,
                     "analysis": str(cfg_file),
                     "functions": len(cfg_functions),
@@ -1996,13 +2002,14 @@ class SilicoreDashboardApp(App[None]):
         if action == "list":
             if len(arguments) != 1:
                 raise ValueError("Usage: firmware list")
-            images = await asyncio.to_thread(self._firmware_workspace.list_images)
+            images = await asyncio.to_thread(self._firmware_workspace.indexed_images)
             if not images:
                 self._append_output(f"No firmware images in {self._firmware_workspace.root}")
             summaries: list[JsonValue] = []
-            for image in images:
+            for index, image in images:
                 artifacts = image.manifest["artifacts"]
                 summary: JsonObject = {
+                    "index": index,
                     "image_id": image.image_id,
                     "created_at": image.manifest["created_at"],
                     "artifact_count": len(artifacts),
@@ -2010,15 +2017,19 @@ class SilicoreDashboardApp(App[None]):
                 }
                 summaries.append(summary)
                 self._append_output(
-                    f"{image.image_id} · {len(artifacts)} artifact(s) · {image.directory}"
+                    f"{index} · {image.image_id} · {len(artifacts)} artifact(s) · {image.directory}"
                 )
             return {"images": summaries}
 
-        if action == "import":
+        if action in {"import", "read"}:
+            if action == "read" and (len(arguments) != 4 or arguments[2] != "--address"):
+                raise ValueError("Usage: firmware read FIRMWARE_BIN --address ADDRESS")
             if len(arguments) not in (2, 4) or (
                 len(arguments) == 4 and arguments[2] != "--address"
             ):
                 raise ValueError("Usage: firmware import FILE [--address ADDRESS]")
+            if action == "read" and Path(arguments[1]).suffix.lower() != ".bin":
+                raise ValueError("firmware read requires a .bin file")
             address = int(arguments[3], 0) if len(arguments) == 4 else None
             image = await asyncio.to_thread(
                 self._firmware_workspace.import_image,
@@ -2154,9 +2165,8 @@ class SilicoreDashboardApp(App[None]):
                     raise ValueError(
                         "FUNCTION_ADDRESS must be a decimal or 0x-prefixed address"
                     ) from error
-            images = await asyncio.to_thread(self._firmware_workspace.list_images)
-            selected_image = next(
-                (candidate for candidate in images if candidate.image_id == arguments[1]), None
+            selected_image = await asyncio.to_thread(
+                self._firmware_workspace.resolve_image, arguments[1]
             )
             if selected_image is None:
                 raise ValueError(f"firmware image not found: {arguments[1]}")
@@ -2876,6 +2886,7 @@ def _help_text(
             "firmware": (
                 "  firmware list",
                 "  firmware import FILE [--address ADDRESS]",
+                "  firmware read FIRMWARE_BIN --address ADDRESS",
                 "  firmware candidates",
                 "  firmware dump INDEX",
                 "  firmware cfg IMAGE_ID",
@@ -2885,6 +2896,7 @@ def _help_text(
                 "  firmware reachability IMAGE_ID START TARGET [--register NAME=VALUE] "
                 "[--max-steps N]",
                 "  Import ELF or address-based BIN images and inspect or dump declared Flash regions.",
+                "  IMAGE_ID accepts a UUID or its persistent index from firmware list.",
                 "  Use firmware help for all available operations.",
             ),
             "elf": (

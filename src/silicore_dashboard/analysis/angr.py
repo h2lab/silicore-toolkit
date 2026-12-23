@@ -32,14 +32,23 @@ _LIMITATIONS = (
 def verified_angr_project(image: FirmwareImage) -> Iterator[tuple[Any, Any, str]]:
     """Stage an ELF, verify its digest and yield a lazily loaded angr project."""
     try:
-        angr = importlib.import_module("angr")
-        engine_errors = (
-            angr.errors.AngrError,
-            importlib.import_module("cle.errors").CLEError,
-            importlib.import_module("pyvex.errors").PyVEXError,
-            importlib.import_module("archinfo.archerror").ArchError,
-            importlib.import_module("capstone").CsError,
-        )
+        protobuf_version_error = importlib.import_module(
+            "google.protobuf.runtime_version"
+        ).VersionError
+        try:
+            angr = importlib.import_module("angr")
+            engine_errors = (
+                angr.errors.AngrError,
+                importlib.import_module("cle.errors").CLEError,
+                importlib.import_module("pyvex.errors").PyVEXError,
+                importlib.import_module("archinfo.archerror").ArchError,
+                importlib.import_module("capstone").CsError,
+            )
+        except protobuf_version_error as error:
+            raise AnalysisError(
+                "angr has an incompatible Protobuf runtime; reinstall the toolkit "
+                f"and its dependencies in the dashboard environment: {error}"
+            ) from error
     except (ImportError, OSError) as error:
         raise AnalysisError(
             "angr or a required dependency cannot be imported; "

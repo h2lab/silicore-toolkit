@@ -5,6 +5,7 @@
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from collections.abc import Mapping
@@ -166,6 +167,67 @@ def test_raw_bin_requires_explicit_address_and_imports_offline(tmp_path: Path) -
     assert region["qualification"]["status"] == "not-applicable"
 
 
+def test_firmware_indexes_persist_and_are_not_reused(tmp_path: Path) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(b"firmware")
+    root = tmp_path / "workspace"
+    workspace = FirmwareWorkspace(root)
+    first = workspace.import_image(source, 0x1000)
+    second = workspace.import_image(source, 0x2000)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        listings = list(executor.map(lambda _: workspace.indexed_images(), range(2)))
+    indexes = {image.image_id: index for index, image in listings[0]}
+    assert indexes == {image.image_id: index for index, image in listings[1]}
+    assert set(indexes.values()) == {1, 2}
+
+    first.directory.rename(tmp_path / "removed-image")
+    third = workspace.import_image(source, 0x3000)
+    reopened = FirmwareWorkspace(root)
+    updated = {image.image_id: index for index, image in reopened.indexed_images()}
+    assert updated[second.image_id] == indexes[second.image_id]
+    assert updated[third.image_id] == 3
+    assert reopened.resolve_image(str(indexes[first.image_id])) is None
+    assert reopened.resolve_image(str(updated[third.image_id])) == third
+    assert reopened.resolve_image(second.image_id) == second
+    assert reopened.resolve_image("0") is None
+    assert reopened.resolve_image(str(2**63)) is None
+    assert reopened.resolve_image("999") is None
+
+
+def test_firmware_index_requires_list_and_rejects_symlink(tmp_path: Path) -> None:
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(b"firmware")
+    workspace.import_image(source, 0x1000)
+    with pytest.raises(FirmwareError, match="firmware list"):
+        workspace.resolve_image("1")
+    (workspace.root / "firmware-index.sqlite3").symlink_to(tmp_path / "external.sqlite3")
+    with pytest.raises(FirmwareError, match="symbolic link"):
+        workspace.indexed_images()
+    with pytest.raises(FirmwareError, match="symbolic link"):
+        workspace.resolve_image("1")
+
+
+def test_dashboard_firmware_list_shows_stable_indexes(tmp_path: Path) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(b"firmware")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = workspace.import_image(source, 0x1000)
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234", firmware_workspace=workspace.root)
+    app._append_output = Mock()
+
+    result = asyncio.run(app._execute_firmware_command("firmware list"))
+
+    assert result is not None
+    assert result["images"][0]["index"] == 1
+    assert result["images"][0]["image_id"] == image.image_id
+    assert any(
+        call.args[0].startswith(f"1 · {image.image_id}")
+        for call in app._append_output.call_args_list
+    )
+
+
 def test_manifest_rejects_artifact_paths_outside_the_image_directory(tmp_path: Path) -> None:
     source = tmp_path / "firmware.bin"
     source.write_bytes(b"firmware")
@@ -311,6 +373,50 @@ def test_dashboard_import_command_is_available_without_server_connection(
     images = app._firmware_workspace.list_images()
     assert len(images) == 1
     assert images[0].manifest["regions"][0]["start"] == 0x08000000
+
+
+def test_dashboard_reads_local_bin_without_server_connection(tmp_path: Path) -> None:
+    source = tmp_path / "firmware image.bin"
+    content = b"offline firmware"
+    source.write_bytes(content)
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234", firmware_workspace=tmp_path / "workspace")
+    app.client.request = Mock()
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command(f'firmware read "{source}" --address 0x8000000'))
+
+    images = app._firmware_workspace.list_images()
+    assert len(images) == 1
+    image = images[0]
+    assert image.manifest["regions"][0]["start"] == 0x08000000
+    artifact = image.manifest["artifacts"][0]
+    assert (image.directory / artifact["path"]).read_bytes() == content
+    assert artifact["sha256"] == hashlib.sha256(content).hexdigest()
+    app.client.request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("command", "error"),
+    [
+        ("firmware read firmware.bin", "Usage: firmware read FIRMWARE_BIN --address ADDRESS"),
+        ("firmware read firmware.elf --address 0x1000", "firmware read requires a .bin file"),
+        ("firmware read missing.bin --address 0x1000", "Firmware image is not a file"),
+        ("firmware read missing.bin --address invalid", "invalid literal for int()"),
+    ],
+)
+def test_dashboard_read_rejects_invalid_input_offline(
+    tmp_path: Path, command: str, error: str
+) -> None:
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234", firmware_workspace=tmp_path / "workspace")
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command(command))
+
+    assert any(
+        error in str(call.args[0]) and call.kwargs.get("error") is True
+        for call in app._append_output.call_args_list
+    )
+    assert app._firmware_workspace.list_images() == ()
 
 
 def test_dashboard_requires_candidate_selection_before_target_dump(

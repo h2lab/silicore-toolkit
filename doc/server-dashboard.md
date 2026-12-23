@@ -203,7 +203,7 @@ silicore-dashboard --enable-ghidra --ghidra-home /opt/ghidra \
 ```
 
 ```text
-firmware import ./firmware.bin --address 0x08000000
+firmware read ./firmware.bin --address 0x08000000
 firmware list
 firmware analyze IMAGE_ID
 firmware resolve-indirect IMAGE_ID
@@ -211,7 +211,9 @@ firmware correlate IMAGE_ID ghidra-v1.json ./stm32u5.svd --include-indirect
 ```
 
 The address and language above are examples, not defaults to assume. The
-optional indirect scan reconstructs addresses from static data and snapshot
+numeric index displayed by `firmware list` can replace `IMAGE_ID` in these
+commands; UUIDs remain valid. The optional indirect scan reconstructs
+addresses from static data and snapshot
 values; it is bounded and may miss accesses. ELF, BIN and dump identities
 are checked against saved analysis before review. Existing saved results can
 be reviewed without enabling Ghidra. Importing and inspecting an image does

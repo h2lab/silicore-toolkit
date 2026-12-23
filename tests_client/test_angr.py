@@ -4,6 +4,7 @@
 """Tests for the angr firmware analysis provider."""
 
 import asyncio
+import importlib
 import json
 import platform
 from pathlib import Path
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from jsonschema import Draft202012Validator
+from google.protobuf.runtime_version import VersionError
 import pytest
 
 from silicore_analysis import AnalysisImportError, import_provider_result
@@ -55,6 +57,45 @@ def test_default_angr_loads_on_analysis_and_reports_missing_dependency(
     with pytest.raises(SystemExit):
         parser.parse_args(["--enable-angr"])
     assert "unrecognized arguments: --enable-angr" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "firmware cfg {image_id}",
+        "firmware analyze {image_id}",
+        "firmware paths {image_id} 0x1000 0x1002",
+    ],
+)
+def test_dashboard_reports_incompatible_protobuf_without_crashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    source = tmp_path / "firmware.elf"
+    source.write_bytes(_elf_bytes())
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(source)
+    original_import = importlib.import_module
+
+    def failing_import(name: str) -> object:
+        if name == "angr":
+            raise VersionError("gencode 7.35.1 runtime 6.33.6")
+        return original_import(name)
+
+    monkeypatch.setattr(angr_module, "importlib", SimpleNamespace(import_module=failing_import))
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=AngrProvider()
+    )
+    app._append_output = Mock()
+
+    asyncio.run(app.execute_command(command.format(image_id=image.image_id)))
+    assert any(
+        "gencode 7.35.1 runtime 6.33.6" in call.args[0]
+        and "Protobuf" in call.args[0]
+        and call.kwargs.get("error") is True
+        for call in app._append_output.call_args_list
+    )
+    asyncio.run(app.execute_command("firmware list"))
+    assert any(image.image_id in call.args[0] for call in app._append_output.call_args_list)
 
 
 def test_angr_normalizes_thumb_addresses_and_reports_incomplete_blocks(
@@ -170,6 +211,7 @@ def test_angr_rejects_raw_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         PyVEXError=EngineError,
         ArchError=EngineError,
         CsError=EngineError,
+        VersionError=VersionError,
     )
     monkeypatch.setattr(
         angr_module,
@@ -249,26 +291,24 @@ def test_angr_bounded_paths_constraints_and_reachability(tmp_path: Path) -> None
         analysis_provider=provider,
     )
     app._append_output = Mock()
-    cfg = asyncio.run(app._execute_firmware_command(f"firmware cfg {image.image_id}"))
-    assert cfg is not None and cfg["provider"] == "angr"
+    asyncio.run(app._execute_firmware_command("firmware list"))
+    cfg = asyncio.run(app._execute_firmware_command("firmware cfg 1"))
+    assert cfg is not None and cfg["provider"] == "angr" and cfg["image_id"] == image.image_id
     assert (image.directory / "analysis" / "angr-v1.json").is_file()
     cli_paths = asyncio.run(
         app._execute_firmware_command(
-            f"firmware paths {image.image_id} {start} {yes} --register edi=0 --max-steps 8"
+            f"firmware paths 1 {start} {yes} --register edi=0 --max-steps 8"
         )
     )
     assert cli_paths is not None and cli_paths["status"] == "found"
+    assert cli_paths["image_id"] == image.image_id
     addresses = " ".join(paths[0]["path"])
     cli_check = asyncio.run(
-        app._execute_firmware_command(
-            f"firmware check-path {image.image_id} {start} {addresses} --register edi=0"
-        )
+        app._execute_firmware_command(f"firmware check-path 1 {start} {addresses} --register edi=0")
     )
     assert cli_check is not None and cli_check["status"] == "found"
     cli_reach = asyncio.run(
-        app._execute_firmware_command(
-            f"firmware reachability {image.image_id} {start} {yes} --register edi=1"
-        )
+        app._execute_firmware_command(f"firmware reachability 1 {start} {yes} --register edi=1")
     )
     assert cli_reach is not None and cli_reach["status"] == "unknown"
 

@@ -6,6 +6,7 @@
 import base64
 import binascii
 from collections.abc import Iterable, Mapping
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -13,6 +14,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
 import stat
 from tempfile import TemporaryDirectory
 from typing import Any, BinaryIO, Protocol
@@ -494,6 +496,86 @@ class FirmwareWorkspace:
             manifest = _load_manifest(directory / "manifest.json", directory.name)
             images.append(FirmwareImage(directory.name, directory, manifest))
         return tuple(images)
+
+    def indexed_images(self) -> tuple[tuple[int, FirmwareImage], ...]:
+        """Return images with persistent, workspace-local numeric indexes.
+
+        Indexes are never reused, including when an image is removed.
+
+        Raises
+        ------
+        FirmwareError
+            If an image or the index location is invalid.
+        OSError
+            If the workspace cannot be inspected.
+        sqlite3.Error
+            If the index database cannot be read or updated.
+        """
+        images = self.list_images()
+        if not images:
+            return ()
+        database = self.root / "firmware-index.sqlite3"
+        if database.is_symlink():
+            raise FirmwareError("firmware index database must not be a symbolic link")
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS image_indexes ("
+                "idx INTEGER PRIMARY KEY AUTOINCREMENT, image_id TEXT NOT NULL UNIQUE)"
+            )
+            existing = {
+                image_id: index
+                for index, image_id in db.execute("SELECT idx, image_id FROM image_indexes")
+            }
+            indexed: list[tuple[int, FirmwareImage]] = []
+            for image in images:
+                index = existing.get(image.image_id)
+                if index is None:
+                    cursor = db.execute(
+                        "INSERT INTO image_indexes (image_id) VALUES (?)", (image.image_id,)
+                    )
+                    index = cursor.lastrowid
+                    if index is None:
+                        raise FirmwareError("firmware index could not be assigned")
+                indexed.append((index, image))
+        return tuple(sorted(indexed, key=lambda item: item[0]))
+
+    def resolve_image(self, reference: str) -> FirmwareImage | None:
+        """Resolve a UUID or a previously listed numeric index to a validated image.
+
+        Parameters
+        ----------
+        reference : str
+            Image UUID or decimal index from ``firmware list``.
+
+        Returns
+        -------
+        FirmwareImage or None
+            The selected image, or None if the reference no longer exists.
+
+        Raises
+        ------
+        FirmwareError
+            If the index is unavailable or the selected image is invalid.
+        OSError
+            If the workspace or image cannot be inspected.
+        sqlite3.Error
+            If the index database cannot be read.
+        """
+        if re.fullmatch(r"[0-9]+", reference) is None:
+            return self.get_image(reference)
+        if len(reference) > 19 or not 1 <= int(reference) <= 2**63 - 1:
+            return None
+        database = self.root / "firmware-index.sqlite3"
+        if database.is_symlink():
+            raise FirmwareError("firmware index database must not be a symbolic link")
+        if not database.exists():
+            raise FirmwareError("firmware index unavailable; run `firmware list` first")
+        with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute(
+                "SELECT image_id FROM image_indexes WHERE idx = ?", (int(reference),)
+            ).fetchone()
+        return None if row is None else self.get_image(row[0])
 
     def inspect_images(self) -> tuple[tuple[FirmwareImage, ...], dict[str, str]]:
         """List valid images and report each unavailable image independently.

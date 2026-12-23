@@ -239,6 +239,7 @@ The local dashboard commands are:
 ```text
 firmware list
 firmware import FILE [--address ADDRESS]
+firmware read FIRMWARE_BIN --address ADDRESS
 firmware candidates
 firmware dump REGION_INDEX
 firmware analyze IMAGE_ID
@@ -249,10 +250,19 @@ firmware correlate IMAGE_ID RESULT_FILE SVD_FILE [--include-indirect]
 firmware suggest IMAGE_ID RESULT_FILE SVD_FILE FUNCTION_ADDRESS [--include-indirect]
 ```
 
-`firmware list` and `firmware import` work without a target connection. ELF
-imports use `PT_LOAD` metadata. BIN imports require `--address`; other formats
-are rejected explicitly until an importer is added. `--firmware-workspace DIR`
-selects the persistent local image directory.
+`firmware list`, `firmware import`, and `firmware read` work without a target
+connection. `firmware read` imports a local BIN into the same workspace as
+`firmware import`; both require its actual load address via `--address`. ELF
+imports use `PT_LOAD` metadata. Other formats are rejected explicitly until an
+importer is added. `--firmware-workspace DIR` selects the persistent local image
+directory.
+
+`firmware list` assigns and displays a persistent numeric index alongside each
+UUID. Any dashboard command accepting `IMAGE_ID`, including project and audit
+commands, accepts either value. Indexes are local to the firmware workspace and
+are not reused when an image is removed. Preserve `firmware-index.sqlite3` when
+moving or backing up the workspace; without it, indexes must be assigned again
+and may differ. The UUID remains the identity stored in manifests and evidence.
 
 Target acquisition requires a stopped GDB target and is deliberately
 operator-authorized. `firmware candidates` reads the server-declared memory map,
@@ -290,6 +300,11 @@ Angr and Capstone are included in the standard installation. Angr is the
 default analysis provider and uses Capstone to decode instructions. Angr
 includes native dependencies but does not require Java or Ghidra. Use
 `--enable-ghidra` to select Ghidra instead.
+
+If angr reports incompatible Protobuf generated-code and runtime versions,
+reinstall the toolkit and its dependencies in the dashboard's Python
+environment, then restart the dashboard. Use an isolated environment if other
+packages require an incompatible Protobuf version.
 
 Import an ELF with `firmware import FILE`, then run `firmware analyze IMAGE_ID`.
 The result is saved as `analysis/angr-v1.json`; it can be reviewed and linked
