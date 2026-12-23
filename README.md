@@ -243,8 +243,9 @@ python -m pip install -e . -e ./dashboard
 ```
 
 Releases publish two distributions at the same repository version. Build from
-the desired Git tag, using empty output directories, then publish both to the
-same package index:
+the desired Git tag with complete Git history and tags: shallow checkouts can
+produce an incorrect version. Use empty output directories, then publish both
+to the same package index:
 
 ```console
 python -m pip install build twine
