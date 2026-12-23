@@ -17,13 +17,14 @@ from unittest.mock import AsyncMock, Mock
 from jsonschema import Draft202012Validator
 from google.protobuf.runtime_version import VersionError
 import pytest
-from textual.widgets import Input, RichLog
+from textual.widgets import Input, RichLog, Tree
 
 from silicore_analysis import AnalysisImportError, import_provider_result
 from silicore_audit.model import Evidence
 from silicore_dashboard.analysis import AnalysisError
 import silicore_dashboard.analysis.angr as angr_module
 from silicore_dashboard.analysis.angr import AngrProvider
+from silicore_dashboard.analysis.raw_architecture import select_raw_architecture
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.cli import _parser, analysis_provider
 from silicore_dashboard.firmware import FirmwareWorkspace, firmware_input_digest
@@ -305,6 +306,50 @@ def test_dashboard_firmware_commands_work_without_server(tmp_path: Path) -> None
             app.client.request.assert_not_called()
 
     asyncio.run(exercise())
+
+
+def test_offline_reverse_recovers_concrete_cortex_m_mmio(tmp_path: Path) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(
+        struct.pack("<II", 0x20002000, 0x08000009)
+        + bytes.fromhex("02480121016041607047000000000048")
+    )
+    svd = tmp_path / "device.svd"
+    svd.write_text(
+        "<device><name>STM32Test</name><peripherals><peripheral><name>GPIOA</name>"
+        "<baseAddress>0x48000000</baseAddress><registers><register><name>MODER</name>"
+        "<addressOffset>0</addressOffset><size>32</size></register>"
+        "<register><name>OTYPER</name><addressOffset>4</addressOffset><size>32</size>"
+        "</register></registers>"
+        "</peripheral></peripherals></device>"
+    )
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(source, 0x08000000)
+    select_raw_architecture(image, "cortex-m", 0x08000009)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=AngrProvider()
+    )
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+    app.client.request = AsyncMock()
+
+    async def run() -> None:
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command(f'svd read "{svd}"')
+            await app.execute_command("firmware list")
+            result = await app._execute_firmware_command("firmware reverse 1")
+            assert result is not None
+            assert result["mmio_mappings"] >= 2
+            assert result["reference_sha256"] is not None
+            assert "operator-selected entry" in result["entrypoint"]
+            tree = app.query_one("#reverse-call-tree", Tree)
+            assert any(
+                "configure_gpioa" in str(node.label) and "[proposal" in str(node.label)
+                for node in tree.root.children
+            )
+            app.client.request.assert_not_called()
+
+    asyncio.run(run())
 
 
 def test_selected_firmware_path_commands_and_explicit_override(tmp_path: Path) -> None:

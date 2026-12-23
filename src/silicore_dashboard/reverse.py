@@ -3,7 +3,7 @@
 
 """Local, snapshot-bound firmware review and annotation persistence."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Mapping
 import hashlib
 import json
@@ -16,6 +16,7 @@ from silicore_analysis import (
     FirmwareHardwareProfile,
     FunctionHardwareAssessment,
     IndirectReference,
+    MemoryReference,
     correlate_mmio,
     load_svd_device,
     profile_hardware_functions,
@@ -43,6 +44,8 @@ class ReverseSnapshot:
     indirect_sha256: str | None
     target_context_id: str | None = None
     svd_model_sha256: str | None = None
+    reference_sha256: str | None = None
+    reference_limitations: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,8 @@ def load_reverse_snapshot(
     skills_directory: Path | None,
     include_indirect: bool = False,
     target_svd: TargetSvd | None = None,
+    extra_references: tuple[tuple[int, MemoryReference], ...] = (),
+    reference_limitations: tuple[str, ...] = (),
 ) -> ReverseSnapshot:
     """Load verified analysis and, if requested, correlate a local SVD and rules."""
     analysis, result_digest = load_firmware_analysis(image, provider)
@@ -90,7 +95,36 @@ def load_reverse_snapshot(
     if include_indirect:
         document, indirect_digest = load_indirect_result(image, analysis, result_digest)
         indirect = indirect_references(document)
-    profile = correlate_mmio(analysis, device, indirect)
+    analysis_for_correlation = analysis
+    reference_digest: str | None = None
+    if extra_references:
+        entries = {function.start: function for function in analysis.functions}
+        grouped: dict[int, list[MemoryReference]] = {}
+        records: list[tuple[int, int, int, str]] = []
+        for address, reference in extra_references:
+            function = entries.get(address)
+            if function is None or not function.start <= reference.source < function.end:
+                raise ValueError("reconstructed reference does not belong to an analyzed function")
+            grouped.setdefault(address, []).append(reference)
+            records.append((address, reference.source, reference.target, reference.kind))
+        reference_digest = hashlib.sha256(
+            json.dumps(sorted(records), separators=(",", ":")).encode("ascii")
+        ).hexdigest()
+        analysis_for_correlation = replace(
+            analysis,
+            functions=tuple(
+                replace(
+                    function,
+                    memory_references=tuple(
+                        dict.fromkeys(
+                            (*function.memory_references, *grouped.get(function.start, ()))
+                        )
+                    ),
+                )
+                for function in analysis.functions
+            ),
+        )
+    profile = correlate_mmio(analysis_for_correlation, device, indirect)
     assessments: tuple[FunctionHardwareAssessment, ...] = ()
     if skills_directory is not None:
         browser = SkillBrowser(skills_directory)
@@ -111,6 +145,8 @@ def load_reverse_snapshot(
         indirect_digest,
         target_svd.context_id if target_svd is not None else None,
         model_digest,
+        reference_digest,
+        reference_limitations,
     )
 
 
@@ -121,7 +157,7 @@ def _annotation_path(snapshot: ReverseSnapshot) -> Path:
 
 
 def _identity(snapshot: ReverseSnapshot) -> JsonObject:
-    return {
+    result: JsonObject = {
         "image_id": snapshot.analysis.image_id,
         "provider": snapshot.analysis.provider,
         "input_sha256": snapshot.analysis.sha256,
@@ -129,6 +165,9 @@ def _identity(snapshot: ReverseSnapshot) -> JsonObject:
         "svd_sha256": snapshot.svd_sha256,
         "indirect_sha256": snapshot.indirect_sha256,
     }
+    if snapshot.reference_sha256 is not None:
+        result["reference_sha256"] = snapshot.reference_sha256
+    return result
 
 
 def read_annotations(snapshot: ReverseSnapshot) -> JsonObject:

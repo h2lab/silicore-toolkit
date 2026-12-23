@@ -12,9 +12,11 @@ import shutil
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from silicore_analysis import FirmwareAnalysis, MemoryReference
+
 from ..firmware import FirmwareError, FirmwareImage, FirmwareWorkspace, firmware_input_identity
 from ..llm.contracts import JsonObject, JsonValue
-from .provider import AnalysisError
+from .provider import AnalysisError, StaticReferenceScan, verify_analysis_input
 from .raw_architecture import RawModel, resolve_raw_model, staged_raw_binary
 
 _MAX_FUNCTIONS = 5000
@@ -103,6 +105,102 @@ class AngrProvider:
     """Produce a bounded static firmware inventory without Ghidra or Java."""
 
     provider_id = "angr"
+
+    def resolve_memory_references(
+        self, image: FirmwareImage, analysis: FirmwareAnalysis
+    ) -> StaticReferenceScan:
+        """Recover concrete single-block memory-access candidates without a target."""
+        verify_analysis_input(image, analysis, self.provider_id)
+        references: set[tuple[int, int, int, str]] = set()
+        failures: list[str] = []
+        truncated_references = False
+        scanned = 0
+        total = sum(len(function.basic_blocks) for function in analysis.functions)
+        limit = 5000
+        with verified_angr_project(image) as (angr, project, _, raw_model):
+            thumb = (
+                raw_model.architecture == "cortex-m"
+                if raw_model is not None
+                else project.arch.name.startswith("ARM") and bool(project.entry & 1)
+            )
+            for function in analysis.functions:
+                for block in function.basic_blocks:
+                    if scanned >= limit:
+                        break
+                    scanned += 1
+                    if block.end - block.start > 4096:
+                        failures.append(f"{block.start:#x}: block exceeds 4096 bytes")
+                        continue
+                    state = project.factory.blank_state(addr=block.start | int(thumb))
+                    state.options.add(angr.options.SYMBOL_FILL_UNCONSTRAINED_MEMORY)
+                    state.options.add(angr.options.SYMBOL_FILL_UNCONSTRAINED_REGISTERS)
+                    state.options.add(angr.options.NO_SYMBOLIC_JUMP_RESOLUTION)
+                    if thumb:
+                        state.regs.itstate = 0
+
+                    def collect(current: Any, operation: str) -> None:
+                        nonlocal truncated_references
+                        attributes = current.inspect.attrs
+                        address = (
+                            attributes.mem_read_address
+                            if operation == "READ"
+                            else attributes.mem_write_address
+                        )
+                        source = current.scratch.ins_addr
+                        if (
+                            address is None
+                            or address.symbolic
+                            or not isinstance(source, int)
+                            or not block.start <= (source & ~int(thumb)) < block.end
+                        ):
+                            return
+                        target = current.solver.eval(address)
+                        if isinstance(target, int) and 0 <= target < 1 << 64:
+                            if len(references) >= 50000:
+                                truncated_references = True
+                                return
+                            references.add(
+                                (function.start, source & ~int(thumb), target, operation)
+                            )
+
+                    state.inspect.b(
+                        "mem_read",
+                        when=angr.BP_BEFORE,
+                        action=lambda current: collect(current, "READ"),
+                    )
+                    state.inspect.b(
+                        "mem_write",
+                        when=angr.BP_BEFORE,
+                        action=lambda current: collect(current, "WRITE"),
+                    )
+                    try:
+                        project.factory.successors(state, size=block.end - block.start)
+                    except angr.errors.AngrError as error:
+                        failures.append(f"{block.start:#x}: {error}")
+                if scanned >= limit:
+                    break
+        verify_analysis_input(image, analysis, self.provider_id)
+        limitations = [
+            "Memory references are candidates from independent bounded symbolic block scans; "
+            "initial registers and memory are unknown and snapshot bytes are assumed unchanged.",
+            f"Scanned {scanned} of {total} recovered blocks (limit {limit}); "
+            f"{len(failures)} block(s) could not be scanned.",
+        ]
+        if thumb:
+            limitations.append("Thumb blocks are analyzed with an empty initial IT state.")
+        if failures:
+            limitations.append("Scan failures (first 5): " + "; ".join(failures[:5]))
+        if truncated_references:
+            limitations.append(
+                "Memory-reference limit reached (50000); additional references omitted."
+            )
+        return StaticReferenceScan(
+            tuple(
+                (function, MemoryReference(source, target, operation))
+                for function, source, target, operation in sorted(references)
+            ),
+            tuple(limitations),
+        )
 
     def explore_paths(
         self, image: FirmwareImage, operation: str, arguments: JsonObject

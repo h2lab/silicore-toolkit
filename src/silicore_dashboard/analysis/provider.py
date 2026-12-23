@@ -5,12 +5,18 @@
 
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
-from silicore_analysis import AnalysisImportError, FirmwareAnalysis, import_provider_result
+from silicore_analysis import (
+    AnalysisImportError,
+    FirmwareAnalysis,
+    MemoryReference,
+    import_provider_result,
+)
 
 from ..firmware import FirmwareError, FirmwareImage, firmware_input_identity
 from ..llm.contracts import JsonObject
@@ -70,6 +76,25 @@ class AnalysisIndirectProvider(Protocol):
 
     def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
         """Return static reconstructed references and explicit scan limitations."""
+        ...
+
+
+@dataclass(frozen=True)
+class StaticReferenceScan:
+    """Bounded additional memory references and their explicit limitations."""
+
+    references: tuple[tuple[int, MemoryReference], ...]
+    limitations: tuple[str, ...]
+
+
+@runtime_checkable
+class AnalysisMemoryProvider(Protocol):
+    """Optional local reconstruction of static memory references."""
+
+    def resolve_memory_references(
+        self, image: FirmwareImage, analysis: FirmwareAnalysis
+    ) -> StaticReferenceScan:
+        """Recover additional candidate memory references from a verified image."""
         ...
 
 

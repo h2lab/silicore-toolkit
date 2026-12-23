@@ -40,6 +40,7 @@ from silicore_analysis import (
     FunctionAnalysis,
     FunctionHardwareProfile,
     IndirectReference,
+    MemoryReference,
     SvdLoadError,
     correlate_mmio,
     import_provider_result,
@@ -54,6 +55,7 @@ from .analysis import (
     AnalysisError,
     AnalysisIndirectProvider,
     AnalysisInteractionProvider,
+    AnalysisMemoryProvider,
     AnalysisPathProvider,
     AnalysisProvider,
     save_analysis_result,
@@ -79,7 +81,8 @@ from .llm.contracts import JsonObject, JsonValue, ToolCall
 from .llm.controller import AgentController, AgentSettings, OpenedSession
 from .llm.project.elf import ElfError, ElfInspector
 from .llm.tools import ToolCatalogue
-from .llm.firmware_evidence import load_firmware_analysis
+from .llm.firmware_evidence import load_firmware_analysis, validate_svd_snapshot
+from .llm.context import fetch_target_context
 from .llm.orchestrator import (
     AgentEvent,
     AgentGeneration,
@@ -105,7 +108,7 @@ from .llm.rendering import (
     printable,
 )
 from .llm.store import ContextStore, StoreError, import_journal
-from .llm.skills import SkillBrowser
+from .llm.skills import SkillBrowser, SkillError, bundled_skills_directory
 from .camelot import project_camelot_exchange
 from .project import load_project, supported_project_types
 from .project_firmware import (
@@ -118,6 +121,7 @@ from .projects import Projects, SavedProject, current_threat_model, select_threa
 from .project_screen import ProjectPanel
 from .rpc import JsonRpcClient, RpcError
 from .reverse_screen import ReversePanel
+from .reverse import TargetSvd, load_reverse_snapshot
 from .workspace import download_workspace_file, validate_workspace_filename
 
 _COMMAND_HISTORY_LIMIT = 40
@@ -644,6 +648,7 @@ class SilicoreDashboardApp(App[None]):
         self._saved_project: SavedProject | None = None
         self._selected_elf: str | None = None
         self._selected_firmware: str | None = None
+        self._local_svd: tuple[Path, str] | None = None
         self._agent_settings = agent
         self._audit_journal: ContextStore | None = None
         self._audit_transition = False
@@ -1342,6 +1347,7 @@ class SilicoreDashboardApp(App[None]):
                     "architecture",
                     "list",
                     "select",
+                    "reverse",
                     "analyze",
                     "cfg",
                     "paths",
@@ -1356,8 +1362,14 @@ class SilicoreDashboardApp(App[None]):
             )
         )
         local_elf = bool(words) and words[0].lower() == "elf"
+        local_svd = (
+            not self._connected
+            and len(words) > 1
+            and words[0].lower() == "svd"
+            and words[1].lower() == "read"
+        )
         local = local or local_firmware
-        local = local or local_elf
+        local = local or local_elf or local_svd
         local = local or (
             len(words) > 1 and words[0].lower() == "project" and words[1].startswith("--")
         )
@@ -1415,6 +1427,30 @@ class SilicoreDashboardApp(App[None]):
             if elf is not None:
                 self._finish_manual(operation, "ok", elf)
                 return
+            words = shlex.split(command)
+            if (
+                not self._connected
+                and len(words) >= 2
+                and [word.lower() for word in words[:2]] == ["svd", "read"]
+            ):
+                if len(words) != 3:
+                    raise ValueError("Usage: svd read FILE")
+                path = Path(words[2]).expanduser().resolve(strict=True)
+                before = await asyncio.to_thread(
+                    lambda: hashlib.sha256(path.read_bytes()).hexdigest()
+                )
+                device = await asyncio.to_thread(load_svd_device, path)
+                after = await asyncio.to_thread(
+                    lambda: hashlib.sha256(path.read_bytes()).hexdigest()
+                )
+                if before != after:
+                    raise ValueError("SVD changed while loading; retry")
+                self._local_svd = (path, before)
+                if self.is_running:
+                    self._render_local_svd(device)
+                self._append_output(f"Loaded local SVD {path} (SHA-256 {before})")
+                self._finish_manual(operation, "ok", {"local_svd": str(path), "sha256": before})
+                return
             firmware = await self._execute_firmware_command(command)
             if firmware is not None:
                 self._finish_manual(operation, "ok", firmware)
@@ -1446,6 +1482,8 @@ class SilicoreDashboardApp(App[None]):
         if failed:
             self._append_output(response.get("record", "GDB command failed"), error=True)
         if command.strip().lower().startswith(("svd load", "svd read")):
+            if not failed:
+                self._local_svd = None
             await self.refresh_svd_tree()
         normalized = command.strip().lower()
         if normalized.startswith(("dap core", "gdb dap core", "gdb thread", "gdb inferior")):
@@ -1971,6 +2009,7 @@ class SilicoreDashboardApp(App[None]):
             for line in (
                 "firmware list",
                 "firmware select IMAGE_ID",
+                "firmware reverse IMAGE_ID",
                 "firmware import FILE [--address ADDRESS]",
                 "firmware read FIRMWARE_BIN [--address ADDRESS]",
                 "firmware architecture IMAGE_ID [--select ARCH --entry ADDRESS]",
@@ -2018,7 +2057,7 @@ class SilicoreDashboardApp(App[None]):
             words = arguments[1:]
             positionals = _firmware_positionals(words)
             use_selected = (
-                (action in {"cfg", "analyze", "resolve-indirect"} and not words)
+                (action in {"cfg", "analyze", "resolve-indirect", "reverse"} and not words)
                 or (action == "architecture" and (not words or words[0].startswith("--")))
                 or (action in {"paths", "reachability"} and len(positionals) == 2)
                 or (
@@ -2039,6 +2078,155 @@ class SilicoreDashboardApp(App[None]):
             )
             if use_selected:
                 arguments = [arguments[0], self._selected_firmware, *words]
+        if action == "reverse":
+            if len(arguments) != 2:
+                raise ValueError("Usage: firmware reverse IMAGE_ID")
+            image = await asyncio.to_thread(self._firmware_workspace.resolve_image, arguments[1])
+            if image is None:
+                raise AnalysisError(f"firmware image not found: {arguments[1]}")
+            provider = self._analysis_provider
+            if provider is None:
+                raise AnalysisError("firmware analysis provider is unavailable")
+            svd_path: Path | None = None
+            target_svd: TargetSvd | None = None
+            if self._local_svd is not None:
+                local_svd_path, expected_svd = self._local_svd
+                svd_path = local_svd_path
+                current_svd = await asyncio.to_thread(
+                    lambda: hashlib.sha256(local_svd_path.read_bytes()).hexdigest()
+                )
+                if current_svd != expected_svd:
+                    raise AnalysisError("local SVD changed; run `svd read FILE` again")
+            elif self._connected:
+                context = await fetch_target_context(self.client)
+                response = await self.client.request("svd.correlation_snapshot", {}, timeout=60)
+                if await fetch_target_context(self.client) != context:
+                    raise AnalysisError("target context changed during SVD capture; retry")
+                device, digest = validate_svd_snapshot(response)
+                target_svd = TargetSvd(device, digest, context.context_id)
+            else:
+                raise AnalysisError("load an SVD first with `svd read FILE`")
+            analysis_directory = image.directory / "analysis"
+            result_path = analysis_directory / f"{provider.provider_id}-v1.json"
+            if analysis_directory.is_symlink() or result_path.is_symlink():
+                raise AnalysisError("firmware analysis paths must not be symbolic links")
+            reverse_analysis: FirmwareAnalysis | None = None
+            result_digest = ""
+            if result_path.exists():
+                try:
+                    reverse_analysis, result_digest = await asyncio.to_thread(
+                        load_firmware_analysis, image, provider.provider_id
+                    )
+                except (AnalysisError, ValueError) as error:
+                    if isinstance(error.__cause__, OSError):
+                        raise
+                    self._append_output(f"Existing analysis is invalid; regenerating: {error}")
+            if reverse_analysis is None:
+                document = await asyncio.to_thread(provider.analyze, image)
+                await asyncio.to_thread(save_analysis_result, image, provider.provider_id, document)
+                reverse_analysis, result_digest = await asyncio.to_thread(
+                    load_firmware_analysis, image, provider.provider_id
+                )
+            if reverse_analysis is None:
+                raise AnalysisError("firmware analysis is unavailable")
+            has_indirect = False
+            if isinstance(provider, AnalysisIndirectProvider):
+                indirect_path = analysis_directory / f"{provider.provider_id}-indirect-v1.json"
+                if indirect_path.is_symlink():
+                    raise AnalysisError("indirect analysis path must not be a symbolic link")
+                if indirect_path.exists():
+                    try:
+                        await asyncio.to_thread(
+                            load_indirect_result, image, reverse_analysis, result_digest
+                        )
+                        has_indirect = True
+                    except AnalysisError as error:
+                        if isinstance(error.__cause__, OSError):
+                            raise
+                        self._append_output(f"Indirect analysis is invalid; regenerating: {error}")
+                if not has_indirect:
+                    scan = await asyncio.to_thread(provider.resolve_indirect, image)
+                    await asyncio.to_thread(
+                        save_indirect_result, image, reverse_analysis, result_digest, scan
+                    )
+                    has_indirect = True
+            extra_references: tuple[tuple[int, MemoryReference], ...] = ()
+            reference_limitations: tuple[str, ...] = ()
+            if isinstance(provider, AnalysisMemoryProvider):
+                memory_scan = await asyncio.to_thread(
+                    provider.resolve_memory_references, image, reverse_analysis
+                )
+                extra_references = memory_scan.references
+                reference_limitations = memory_scan.limitations
+            skills = self._agent_settings.skills_directory if self._agent_settings else None
+            if skills is None:
+                try:
+                    skills = bundled_skills_directory()
+                except SkillError as error:
+                    self._append_output(
+                        f"Hardware naming rules unavailable; no names will be proposed: {error}",
+                        error=True,
+                    )
+            snapshot = await asyncio.to_thread(
+                load_reverse_snapshot,
+                image,
+                provider.provider_id,
+                svd_path,
+                skills,
+                has_indirect,
+                target_svd,
+                extra_references,
+                reference_limitations,
+            )
+            if self._local_svd is not None and snapshot.svd_sha256 != self._local_svd[1]:
+                raise AnalysisError("local SVD changed during reverse; run `svd read FILE` again")
+            entry: int | None = None
+            description = "Unknown entry point"
+            recorded_entry = image.manifest.get("entrypoint")
+            if isinstance(recorded_entry, int) and not isinstance(recorded_entry, bool):
+                entry = recorded_entry
+                description = f"ELF entry {entry:#x}"
+            elif image.manifest["artifacts"][0]["format"] == "bin":
+                detection = await asyncio.to_thread(inspect_raw_architecture, image)
+                model = detection.get("selected")
+                entry_candidate = (
+                    model.get("entry")
+                    if isinstance(model, dict)
+                    else (
+                        detection.get("cortex_m_vector_entry")
+                        if detection.get("automatic_architecture") == "cortex-m"
+                        else None
+                    )
+                )
+                if isinstance(entry_candidate, str):
+                    entry = int(entry_candidate, 16)
+                    description = (
+                        f"operator-selected entry {entry:#x}"
+                        if isinstance(model, dict)
+                        else f"unverified vector-table entry {entry:#x}"
+                    )
+            if entry is not None and reverse_analysis.program.language_id.upper().startswith("ARM"):
+                entry &= ~1
+            if self.is_running:
+                self.query_one(ReversePanel).show_reverse(snapshot, entry, description)
+            matches = (
+                sum(len(function.accesses) for function in snapshot.profile.functions)
+                if snapshot.profile is not None
+                else 0
+            )
+            result: JsonObject = {
+                "image_id": image.image_id,
+                "provider": provider.provider_id,
+                "functions": len(reverse_analysis.functions),
+                "entrypoint": description,
+                "svd_sha256": snapshot.svd_sha256,
+                "mmio_mappings": matches,
+                "reference_sha256": snapshot.reference_sha256,
+                "limitations": list(reference_limitations),
+            }
+            self._append_output(format_structure(result))
+            self._append_output("Static candidates and proposed names require auditor review.")
+            return result
         if action == "architecture":
             parser = _ElfArgumentParser(prog="firmware architecture", add_help=False)
             parser.add_argument("image_id")
@@ -2917,6 +3105,26 @@ class SilicoreDashboardApp(App[None]):
                 )
         tree.root.expand()
 
+    def _render_local_svd(self, device: dict[str, object]) -> None:
+        tree = self.query_one("#svd-tree", Tree)
+        peripherals = device["peripherals"]
+        if not isinstance(peripherals, dict):
+            raise SvdLoadError("local SVD peripheral metadata is invalid")
+        tree.reset(f"{device['name']} · {len(peripherals)} peripherals (local)")
+        for peripheral in peripherals.values():
+            if not isinstance(peripheral, dict):
+                raise SvdLoadError("local SVD peripheral metadata is invalid")
+            node = tree.root.add(
+                f"{peripheral['name']}  0x{peripheral['base_address']:08X}",
+                data={"kind": "local-peripheral"},
+            )
+            for register in peripheral["registers"]:
+                node.add_leaf(
+                    f"{register['name']}  +0x{register['address_offset']:04X}",
+                    data={"kind": "local-register"},
+                )
+        tree.root.expand()
+
     def on_tree_node_expanded(self, event: Tree.NodeExpanded[Any]) -> None:
         """Inspect a peripheral as soon as its tree node is opened."""
         data = event.node.data
@@ -3057,6 +3265,7 @@ def _help_text(
             "firmware": (
                 "  firmware list",
                 "  firmware select IMAGE_ID",
+                "  firmware reverse IMAGE_ID",
                 "  firmware import FILE [--address ADDRESS]",
                 "  firmware read FIRMWARE_BIN [--address ADDRESS]",
                 "  firmware architecture IMAGE_ID [--select ARCH --entry ADDRESS]",

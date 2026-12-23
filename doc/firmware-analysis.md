@@ -369,6 +369,25 @@ views, audit records and agent summaries. Absence of a function, call, path or
 reference does not establish its absence from the firmware or live target.
 To test the provider, run `tox -e angr`.
 
+### Reverse with SVD correlation
+
+`firmware reverse IMAGE_ID` works offline after `svd read FILE`, or with an
+SVD loaded on the connected server. It reuses a valid saved analysis or
+generates one, then correlates its memory references with the SVD. Ghidra
+also reconstructs indirect references when supported. Angr independently
+scans up to 5,000 recovered blocks for concrete memory addresses, with a
+maximum of 4,096 bytes per block and 50,000 references. It assumes unknown
+initial registers and memory and an empty Thumb IT state; it does not follow
+state between blocks. Scan failures, limits and assumptions are reported.
+The additional references are recomputed for the review, not added to the
+saved analysis.
+
+The call tree, register matches and proposed names are static candidates,
+not proof that an instruction executed or that the SVD matches the device.
+The operator must review proposals. A vector-table entry is an unverified
+candidate unless an explicit model was selected; an ELF entry comes from its
+manifest. A changed local SVD must be loaded again before reverse.
+
 ### CFG and bounded symbolic paths
 
 These commands use the configured angr provider and one ELF or supported raw

@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from textual.widgets import (
@@ -22,14 +22,16 @@ from textual.widgets import (
     Select,
     Static,
     TabbedContent,
+    Tree,
 )
 
 from silicore_analysis import load_svd_device
-from silicore_dashboard.analysis import save_analysis_result
+from silicore_dashboard.analysis import AnalysisError, save_analysis_result
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, ToolCall, ToolResult
 from silicore_dashboard.llm.orchestrator import AgentPlan, AgentToolResults
+from silicore_dashboard.llm.skills import SkillError
 from silicore_dashboard.llm.store import ContextStore, EntryKind, FirmwareConclusionDraft
 from silicore_dashboard.reverse import (
     approve_proposal,
@@ -126,6 +128,169 @@ def test_review_without_skill_or_svd_and_rejects_stale_svd(
         approve_proposal(snapshot, snapshot.assessments[0], 0)
 
 
+def test_offline_firmware_reverse_uses_loaded_svd_and_renders_call_tree(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+) -> None:
+    workspace, image, svd, _ = review
+    provider = Mock(spec_set=["provider_id", "analyze"])
+    provider.provider_id = "fixture"
+    provider.analyze.side_effect = AssertionError("existing analysis should be reused")
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+    app.client.request = AsyncMock()
+
+    async def exercise() -> None:
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command(f'svd read "{svd}"')
+            await app.execute_command("firmware list")
+            await app.execute_command("firmware reverse 1")
+            await pilot.pause()
+            panel = app.query_one(ReversePanel)
+            assert panel._snapshot is not None
+            assert panel._snapshot.profile is not None
+            assert panel._snapshot.profile.functions[0].accesses
+            tree = app.query_one("#reverse-call-tree", Tree)
+            labels = [str(node.label) for node in tree.root.children]
+            assert any("configure_gpioa" in label and "[proposal" in label for label in labels), (
+                labels,
+                panel._snapshot.assessments,
+            )
+            root = tree.root.children[0]
+            root.expand()
+            await pilot.pause()
+            assert any("other_helper" in str(node.label) for node in root.children)
+            assert not app.query("#reverse-load")
+            assert not app.query("#reverse-refresh")
+            assert (
+                "GPIOA" in str(app.query_one("#svd-tree", Tree).root.label)
+                or len(app.query_one("#svd-tree", Tree).root.children) == 1
+            )
+            provider.analyze.assert_not_called()
+            app.client.request.assert_not_called()
+
+    asyncio.run(exercise())
+
+
+def test_firmware_reverse_requires_unchanged_svd_offline(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+) -> None:
+    workspace, image, svd, _ = review
+    provider = Mock(spec_set=["provider_id", "analyze"])
+    provider.provider_id = "fixture"
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app._append_output = Mock()
+    app.client.request = AsyncMock()
+
+    async def exercise() -> None:
+        with pytest.raises(AnalysisError, match="load an SVD first"):
+            await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+        await app.execute_command(f'svd read "{svd}"')
+        svd.write_text(svd.read_text() + "\n")
+        with pytest.raises(AnalysisError, match="local SVD changed"):
+            await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+        provider.analyze.assert_not_called()
+        app.client.request.assert_not_called()
+
+    asyncio.run(exercise())
+
+
+def test_firmware_reverse_uses_connected_target_svd(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+) -> None:
+    workspace, image, svd, _ = review
+    provider = Mock(spec_set=["provider_id", "analyze"])
+    provider.provider_id = "fixture"
+    device = load_svd_device(svd)
+    encoded = json.dumps(device, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    digest = hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+    async def request(method: str, *args: object, **kwargs: object) -> object:
+        if method == "target.context":
+            return _snapshot()
+        assert method == "svd.correlation_snapshot"
+        return {"schema_version": 1, "device": device, "sha256": digest}
+
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app._append_output = Mock()
+    app._connected = True
+    app.client.request = AsyncMock(side_effect=request)
+
+    async def exercise() -> None:
+        result = await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+        assert result is not None
+        assert result["svd_sha256"] == digest
+        assert result["mmio_mappings"] == 2
+        provider.analyze.assert_not_called()
+
+    asyncio.run(exercise())
+
+
+def test_reverse_reports_unavailable_naming_rules(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, image, svd, _ = review
+    provider = Mock(spec_set=["provider_id", "analyze"])
+    provider.provider_id = "fixture"
+    monkeypatch.setattr(
+        "silicore_dashboard.app.bundled_skills_directory",
+        Mock(side_effect=SkillError("not installed")),
+    )
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app._append_output = Mock()
+
+    async def exercise() -> None:
+        await app.execute_command(f'svd read "{svd}"')
+        result = await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+        assert result is not None
+        assert result["mmio_mappings"] == 2
+        assert any(
+            "Hardware naming rules unavailable" in call.args[0]
+            for call in app._append_output.call_args_list
+        )
+
+    asyncio.run(exercise())
+
+
+def test_call_tree_marks_cycles_and_unresolved_calls(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+) -> None:
+    workspace, image, svd, skills = review
+    result_path = image.directory / "analysis" / "fixture-v1.json"
+    result = json.loads(result_path.read_text())
+    result["functions"][1]["calls"] = [
+        {"source": 0x08002000, "target": 0x08001000, "target_name": "parent"},
+        {"source": 0x08002000, "target": 0x08003000, "target_name": "external"},
+    ]
+    save_analysis_result(image, "fixture", result)
+    snapshot = load_reverse_snapshot(image, "fixture", svd, skills)
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            app.query_one(ReversePanel).show_reverse(snapshot, 0x08001000, "test entry")
+            root = app.query_one("#reverse-call-tree", Tree).root.children[0]
+            root.expand()
+            await pilot.pause()
+            root.children[0].expand()
+            await pilot.pause()
+            labels = [str(node.label) for node in root.children[0].children]
+            assert any("[cycle]" in label for label in labels)
+            assert any("external" in label for label in labels)
+
+    asyncio.run(exercise())
+
+
 def test_review_rejects_changed_result_and_symlinked_annotations(
     review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path], tmp_path: Path
 ) -> None:
@@ -188,7 +353,7 @@ def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
             await pilot.press("right")
             await pilot.pause()
             assert selector.value == image.image_id
-            await pilot.click("#reverse-load")
+            await app.query_one(ReversePanel)._load()
             await pilot.pause()
             assert "no analysis yet" in str(app.query_one("#reverse-status", Static).render())
             text = "\n".join(
@@ -261,7 +426,7 @@ def test_target_svd_review_rejects_changed_snapshot(
             app.query_one("#reverse-provider", Input).value = "fixture"
             app.query_one("#reverse-skills", Input).value = str(skills)
             app.query_one("#reverse-target-svd", Checkbox).value = True
-            await pilot.click("#reverse-load")
+            await panel._load()
             await pilot.pause()
             tabs = app.query_one("#central-tabs", TabbedContent)
             tabs.active = "reverse-tab-peripherals"
@@ -321,7 +486,7 @@ def test_reverse_journal_and_local_names_reopen(
                 await pilot.pause()
                 app.query_one("#reverse-image", Select).value = image.image_id
                 app.query_one("#reverse-provider", Input).value = "fixture"
-                await pilot.click("#reverse-load")
+                await panel._load()
                 await pilot.pause()
                 tabs = app.query_one("#central-tabs", TabbedContent)
                 assert not app.query("#reverse-tab-agent")
@@ -338,6 +503,10 @@ def test_reverse_journal_and_local_names_reopen(
                 assert "Ghidra was not modified" in str(
                     app.query_one("#reverse-status", Static).render()
                 )
+                assert any(
+                    "gpio_setup [auditor;" in str(node.label)
+                    for node in app.query_one("#reverse-call-tree", Tree).root.children
+                )
             reopened = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
             async with reopened.run_test(size=(160, 55)) as pilot:
                 panel = reopened.query_one(ReversePanel)
@@ -349,7 +518,7 @@ def test_reverse_journal_and_local_names_reopen(
                 await pilot.pause()
                 reopened.query_one("#reverse-image", Select).value = image.image_id
                 reopened.query_one("#reverse-provider", Input).value = "fixture"
-                await pilot.click("#reverse-load")
+                await panel._load()
                 await pilot.pause()
                 reopened.query_one("#central-tabs", TabbedContent).active = "reverse-tab-symbols"
                 await pilot.pause()
@@ -393,7 +562,7 @@ def test_agent_conclusions_refresh_without_overwriting_auditor_work(
                 app.query_one("#reverse-image", Select).value = image.image_id
                 app.query_one("#reverse-provider", Input).value = "fixture"
                 app.query_one("#reverse-svd", Input).value = str(svd)
-                await pilot.click("#reverse-load")
+                await panel._load()
                 await pilot.pause()
                 tabs = app.query_one("#central-tabs", TabbedContent)
                 tabs.active = "reverse-tab-symbols"
@@ -502,7 +671,7 @@ def test_dashboard_reverse_tabs_and_filter_offline(
             screen.query_one("#reverse-provider", Input).value = "fixture"
             screen.query_one("#reverse-svd", Input).value = str(svd)
             screen.query_one("#reverse-skills", Input).value = str(skills)
-            await pilot.click("#reverse-load")
+            await app.query_one(ReversePanel)._load()
             await pilot.pause()
             assert "Loaded" in str(screen.query_one("#reverse-status", Static).render())
             tabs.active = "reverse-tab-symbols"
@@ -558,7 +727,7 @@ def test_dashboard_reverse_tabs_and_filter_offline(
             screen.query_one("#reverse-settings", Collapsible).collapsed = False
             await pilot.pause()
             screen.query_one("#reverse-provider", Input).value = "missing"
-            await pilot.click("#reverse-load")
+            await app.query_one(ReversePanel)._load()
             await pilot.pause()
             assert "no analysis yet" in str(screen.query_one("#reverse-status", Static).render())
 
@@ -586,7 +755,7 @@ def test_devices_tab_retains_registers_with_many_references(
             app.screen.query_one("#reverse-image", Select).value = image.image_id
             app.screen.query_one("#reverse-provider", Input).value = "fixture"
             app.screen.query_one("#reverse-svd", Input).value = str(svd)
-            await pilot.click("#reverse-load")
+            await app.query_one(ReversePanel)._load()
             await pilot.pause()
             assert "Loaded" in str(app.screen.query_one("#reverse-status", Static).render())
             app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-peripherals"
@@ -619,19 +788,18 @@ def test_compact_dashboard_firmware_tab_refreshes_and_replaces_action_row(
             assert not app.query("#send-dump")
             assert not app.query("#reverse-open")
             app.query_one("#reverse-image", Select).value = image.image_id
-            assert app.query_one("#reverse-load", Button).region.width > 0
+            assert not app.query("#reverse-load")
+            assert app.query_one("#reverse-call-tree", Tree)
             assert app.query_one("#output-column").region.height >= 16
             assert app.query_one("#output-column").region.width >= 76
             app.query_one("#reverse-provider", Input).value = "fixture"
             app.query_one("#reverse-svd", Input).value = str(svd)
-            app.query_one("#reverse-load", Button).focus()
-            await pilot.pause()
-            await pilot.press("enter")
+            await app.query_one(ReversePanel)._load()
             await pilot.pause()
             assert "Loaded" in str(app.query_one("#reverse-status", Static).render())
             tabs.query_one("ContentTabs").focus()
             await pilot.press("right")
-            await pilot.pause()
+            await pilot.pause(0.3)
             assert tabs.active == "reverse-tab-symbols"
             symbol_tab = app.query_one("#reverse-tab-symbols")
             assert not app.query("#reverse-tab-functions")
