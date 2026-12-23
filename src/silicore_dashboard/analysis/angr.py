@@ -42,6 +42,7 @@ def verified_angr_project(image: FirmwareImage) -> Iterator[tuple[Any, Any, str,
             angr = importlib.import_module("angr")
             engine_errors = (
                 angr.errors.AngrError,
+                angr.errors.SimError,
                 importlib.import_module("cle.errors").CLEError,
                 importlib.import_module("pyvex.errors").PyVEXError,
                 importlib.import_module("archinfo.archerror").ArchError,
@@ -175,8 +176,8 @@ class AngrProvider:
                     )
                     try:
                         project.factory.successors(state, size=block.end - block.start)
-                    except angr.errors.AngrError as error:
-                        failures.append(f"{block.start:#x}: {error}")
+                    except (angr.errors.AngrError, angr.errors.SimError) as error:
+                        failures.append(f"{block.start:#x}: {type(error).__name__}: {error}")
                 if scanned >= limit:
                     break
         verify_analysis_input(image, analysis, self.provider_id)

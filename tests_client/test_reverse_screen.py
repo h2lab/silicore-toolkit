@@ -26,8 +26,10 @@ from textual.widgets import (
     Tree,
 )
 
-from silicore_analysis import load_svd_device
+from silicore_analysis import FirmwareAnalysis, load_svd_device
 from silicore_dashboard.analysis import AnalysisError, save_analysis_result
+from silicore_dashboard.analysis.provider import StaticReferenceScan
+from silicore_dashboard.analysis.provider import save_cfg_result
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, ToolCall, ToolResult
@@ -38,10 +40,13 @@ from silicore_dashboard.reverse import (
     approve_proposal,
     export_annotations,
     load_reverse_snapshot,
+    merged_call_graph,
     read_annotations,
     remove_annotation,
+    validate_cfg_results,
 )
 from silicore_dashboard.reverse_screen import ReversePanel
+from silicore_dashboard.rpc import RpcError
 from test_analysis import _analysis_result, _raw_image
 from test_llm_gateway import _snapshot
 from test_llm_store import _context
@@ -127,6 +132,133 @@ def test_review_without_skill_or_svd_and_rejects_stale_svd(
     svd.write_text(svd.read_text() + "\n")
     with pytest.raises(ValueError, match="SVD changed"):
         approve_proposal(snapshot, snapshot.assessments[0], 0)
+
+
+def test_cfg_contributions_preserve_reverse_and_accumulate(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+) -> None:
+    _, image, svd, skills = review
+    base_path = image.directory / "analysis" / "fixture-v1.json"
+    base_bytes = base_path.read_bytes()
+    before = load_reverse_snapshot(image, "fixture", svd, skills)
+    approve_proposal(before, before.assessments[0], 0)
+    result = json.loads(base_bytes)
+    result["functions"][0]["calls"].append(
+        {"source": 0x08001000, "target": 0x08003000, "target_name": "new_helper"}
+    )
+    result["functions"].append(
+        {
+            "start": 0x08003000,
+            "end": 0x08003002,
+            "name": "new_helper",
+            "instructions": [],
+            "memory_references": [],
+            "calls": [],
+            "basic_blocks": [],
+        }
+    )
+    first = save_cfg_result(image, "fixture", result)
+    result["functions"][0]["calls"].append(
+        {"source": 0x08001000, "target": 0x08004000, "target_name": None}
+    )
+    save_cfg_result(image, "fixture", result)
+    snapshot = load_reverse_snapshot(image, "fixture", svd, skills)
+    graph = merged_call_graph(snapshot)
+    assert base_path.read_bytes() == base_bytes
+    assert len(snapshot.cfg_results) == 2
+    assert graph[0x08001000].name == "FUN_08001000"
+    assert {call.target for call in graph[0x08001000].calls} == {
+        0x08002000,
+        0x08003000,
+        0x08004000,
+    }
+    assert 0x08003000 in graph
+    assert snapshot.profile == before.profile
+    assert read_annotations(snapshot)["annotations"][0]["applied_name"] == "configure_gpioa"
+    first.write_bytes(first.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="digest"):
+        load_reverse_snapshot(image, "fixture", svd, skills)
+
+
+def test_cfg_rejects_incompatible_architecture(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+) -> None:
+    _, image, svd, skills = review
+    result = json.loads((image.directory / "analysis" / "fixture-v1.json").read_bytes())
+    result["program"]["language_id"] = "x86"
+    save_cfg_result(image, "fixture", result)
+    with pytest.raises(ValueError, match="incompatible"):
+        load_reverse_snapshot(image, "fixture", svd, skills)
+
+
+@pytest.mark.parametrize(
+    ("reverse_language", "cfg_language", "compatible"),
+    [
+        ("ARM:LE:32:v8-m", "ARMEL", True),
+        ("RISCV:LE:64:default", "RISCV64", True),
+        ("RISCV:LE:32:default", "RISCV64", False),
+        ("x86:LE:64:default", "AMD64", True),
+        ("x86:LE:32:default", "AMD64", False),
+    ],
+)
+def test_cfg_requires_compatible_architectures(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+    reverse_language: str,
+    cfg_language: str,
+    compatible: bool,
+) -> None:
+    _, image, _, _ = review
+    snapshot = load_reverse_snapshot(image, "fixture", None, None)
+    analysis = snapshot.analysis
+    reverse = replace(analysis, program=replace(analysis.program, language_id=reverse_language))
+    cfg = replace(analysis, program=replace(analysis.program, language_id=cfg_language))
+    if compatible:
+        validate_cfg_results(reverse, ((cfg, "digest"),))
+    else:
+        with pytest.raises(ValueError, match="incompatible"):
+            validate_cfg_results(reverse, ((cfg, "digest"),))
+
+
+def test_cfg_uses_angr_when_reverse_provider_is_ghidra(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, image, svd, skills = review
+    result = json.loads((image.directory / "analysis" / "fixture-v1.json").read_bytes())
+    result["provider"] = "ghidra"
+    save_analysis_result(image, "ghidra", result)
+    ghidra = Mock(spec_set=["provider_id", "analyze"])
+    ghidra.provider_id = "ghidra"
+    cfg = json.loads(json.dumps(result))
+    cfg["provider"] = "angr"
+    cfg["program"]["language_id"] = "ARMEL"
+    cfg["functions"][0]["calls"].append(
+        {"source": 0x08001000, "target": 0x08003000, "target_name": "angr_helper"}
+    )
+
+    class FakeAngr:
+        provider_id = "angr"
+
+        def analyze(self, image: FirmwareImage) -> dict[str, Any]:
+            return cfg
+
+        def explore_paths(
+            self, image: FirmwareImage, operation: str, arguments: dict[str, Any]
+        ) -> dict[str, Any]:
+            raise AssertionError("path exploration is not requested")
+
+    monkeypatch.setattr("silicore_dashboard.app.AngrProvider", FakeAngr)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=ghidra
+    )
+    monkeypatch.setattr(app, "_append_output", Mock())
+    outcome = asyncio.run(app._execute_firmware_command(f"firmware cfg {image.image_id}"))
+    assert outcome is not None and outcome["provider"] == "angr"
+    snapshot = load_reverse_snapshot(image, "ghidra", svd, skills)
+    assert snapshot.profile is not None
+    assert len(snapshot.cfg_results) == 1
+    assert any(call.target == 0x08003000 for call in merged_call_graph(snapshot)[0x08001000].calls)
+    ghidra.analyze.assert_not_called()
 
 
 def test_firmware_tab_shows_commands_until_reverse_is_loaded(
@@ -252,7 +384,177 @@ def test_stale_image_refresh_does_not_clear_new_reverse(
     asyncio.run(exercise())
 
 
-def test_firmware_reverse_requires_unchanged_svd_offline(
+def test_reverse_progress_and_cfg_are_sequenced(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, image, svd, _ = review
+    result = json.loads((image.directory / "analysis" / "fixture-v1.json").read_text())
+    result["functions"][0]["calls"].append(
+        {"source": 0x08001000, "target": 0x08003000, "target_name": "cfg_helper"}
+    )
+    scan_started, release_scan, cfg_started = Event(), Event(), Event()
+
+    class PausedProvider:
+        provider_id = "fixture"
+
+        def resolve_memory_references(
+            self, image: FirmwareImage, analysis: FirmwareAnalysis
+        ) -> StaticReferenceScan:
+            scan_started.set()
+            if not release_scan.wait(10):
+                raise TimeoutError("test did not release reverse scan")
+            return StaticReferenceScan((), ())
+
+        def analyze(self, image: FirmwareImage) -> dict[str, Any]:
+            cfg_started.set()
+            return {**result, "limitations": ["Updated CFG analysis."]}
+
+        def explore_paths(
+            self, image: FirmwareImage, operation: str, arguments: dict[str, Any]
+        ) -> dict[str, Any]:
+            raise AssertionError("path exploration is not requested")
+
+    provider = PausedProvider()
+    monkeypatch.setattr("silicore_dashboard.app._REVERSE_PROGRESS_SECONDS", 0.1)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+
+    async def exercise() -> None:
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command(f'svd read "{svd}"')
+            await app.execute_command("firmware list")
+            await app.execute_command("firmware select 1")
+            command = app.query_one("#command", Input)
+            command.value = "firmware reverse 1"
+            command.focus()
+            await pilot.press("enter")
+            try:
+                assert await asyncio.to_thread(scan_started.wait, 5), "\n".join(
+                    line.text for line in app.query_one("#command-output", RichLog).lines
+                )
+                await pilot.pause()
+                text = "\n".join(
+                    line.text for line in app.query_one("#command-output", RichLog).lines
+                )
+                assert "Reverse starting" in text
+                assert "memory references" in text
+                await pilot.pause(0.3)
+                text = "\n".join(
+                    line.text for line in app.query_one("#command-output", RichLog).lines
+                )
+                assert "memory scan still running" in text
+                assert "progress" in str(app.query_one("#reverse-empty", Static).render()).lower()
+                command.value = "firmware cfg 1"
+                await pilot.press("enter")
+                await pilot.pause(0.3)
+                assert not cfg_started.is_set()
+            finally:
+                release_scan.set()
+            assert await asyncio.to_thread(cfg_started.wait, 10)
+            for _ in range(50):
+                await pilot.pause(0.1)
+                if app._manual_running == 0:
+                    break
+            assert app._manual_running == 0
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            await pilot.pause()
+            assert app.query_one(ReversePanel)._snapshot is not None
+            assert app.query_one("#reverse-call-tree", Tree).root.children
+            assert not app.query_one("#reverse-stale-warning", Static).display
+            panel = app.query_one(ReversePanel)
+            assert panel._snapshot is not None and panel._snapshot.profile is not None
+            tree = app.query_one("#reverse-call-tree", Tree)
+            root = tree.root.children[0]
+            assert "configure_gpioa" in str(root.label)
+            root.expand()
+            await pilot.pause()
+            assert any(
+                "cfg_helper" in str(node.label) and "[CFG]" in str(node.label)
+                for node in root.children
+            )
+            text = "\n".join(line.text for line in app.query_one("#command-output", RichLog).lines)
+            assert "Reverse finished" in text
+
+    asyncio.run(exercise())
+
+
+def test_svd_read_select_and_reverse_are_sequenced(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, image, svd, _ = review
+    loading, release = Event(), Event()
+    provider = Mock(spec_set=["provider_id", "analyze"])
+    provider.provider_id = "fixture"
+
+    def slow_load(path: Path) -> dict[str, Any]:
+        loading.set()
+        if not release.wait(10):
+            raise TimeoutError("test did not release SVD loading")
+        return load_svd_device(path)
+
+    monkeypatch.setattr("silicore_dashboard.app.load_svd_device", slow_load)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+    app.client.request = AsyncMock()
+
+    async def exercise() -> None:
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command("firmware list")
+            read = asyncio.create_task(app.execute_command(f'svd read "{svd}"'))
+            try:
+                assert await asyncio.to_thread(loading.wait, 5)
+                select = asyncio.create_task(app.execute_command("firmware select 1"))
+                await asyncio.sleep(0)
+                reverse = asyncio.create_task(app.execute_command("firmware reverse"))
+                await pilot.pause(0.1)
+                assert not select.done() and not reverse.done()
+            finally:
+                release.set()
+            await asyncio.gather(read, select, reverse)
+            snapshot = app.query_one(ReversePanel)._snapshot
+            assert snapshot is not None and snapshot.image.image_id == image.image_id
+            assert snapshot.profile is not None and snapshot.profile.functions[0].accesses
+            app.client.request.assert_not_called()
+
+    asyncio.run(exercise())
+
+
+def test_failed_reverse_restores_empty_state(
+    tmp_path: Path,
+) -> None:
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    provider = Mock(spec_set=["provider_id", "analyze"])
+    provider.provider_id = "fixture"
+    provider.analyze.side_effect = AnalysisError("test analysis failure")
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+
+    async def exercise() -> None:
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command(f"firmware reverse {image.image_id}")
+            empty = str(app.query_one("#reverse-empty", Static).render())
+            assert "No firmware reverse loaded" in empty
+            text = "\n".join(line.text for line in app.query_one("#command-output", RichLog).lines)
+            assert "Reverse starting" in text
+            assert "test analysis failure" in text
+            assert "Reverse finished" not in text
+
+    asyncio.run(exercise())
+
+
+def test_firmware_reverse_offline_without_svd_and_rejects_changed_svd(
     review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
 ) -> None:
     workspace, image, svd, _ = review
@@ -265,14 +567,71 @@ def test_firmware_reverse_requires_unchanged_svd_offline(
     app.client.request = AsyncMock()
 
     async def exercise() -> None:
-        with pytest.raises(AnalysisError, match="load an SVD first"):
-            await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+        result = await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+        assert result is not None
+        assert result["svd_sha256"] is None
+        assert result["mmio_mappings"] is None
+        assert "SVD" in " ".join(result["limitations"])
+        assert any("SVD" in call.args[0] for call in app._append_output.call_args_list)
         await app.execute_command(f'svd read "{svd}"')
         svd.write_text(svd.read_text() + "\n")
         with pytest.raises(AnalysisError, match="local SVD changed"):
             await app._execute_firmware_command(f"firmware reverse {image.image_id}")
         provider.analyze.assert_not_called()
         app.client.request.assert_not_called()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    "error", [RpcError(-32000, "target unavailable"), ConnectionError("disconnected")]
+)
+@pytest.mark.parametrize("stage", ["context", "svd"])
+def test_firmware_reverse_when_server_svd_unavailable(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path], error: Exception, stage: str
+) -> None:
+    workspace, image, _, _ = review
+    provider = Mock(spec_set=["provider_id", "analyze"])
+    provider.provider_id = "fixture"
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app._append_output = Mock()
+    app._connected = True
+    app.client.request = AsyncMock(
+        side_effect=error if stage == "context" else [_snapshot(), error]
+    )
+
+    async def exercise() -> None:
+        result = await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+        assert result is not None
+        assert result["mmio_mappings"] is None
+        assert str(error) in " ".join(result["limitations"])
+        assert any(str(error) in call.args[0] for call in app._append_output.call_args_list)
+        provider.analyze.assert_not_called()
+
+    asyncio.run(exercise())
+
+
+def test_firmware_reverse_rejects_changed_target_context(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+) -> None:
+    workspace, image, _, _ = review
+    provider = Mock(spec_set=["provider_id", "analyze"])
+    provider.provider_id = "fixture"
+    first = _snapshot()
+    changed = {**first, "context_id": "different"}
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app._append_output = Mock()
+    app._connected = True
+    app.client.request = AsyncMock(side_effect=[first, {}, changed])
+
+    async def exercise() -> None:
+        with pytest.raises(AnalysisError, match="target context changed"):
+            await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+        provider.analyze.assert_not_called()
 
     asyncio.run(exercise())
 

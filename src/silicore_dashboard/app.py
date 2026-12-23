@@ -67,6 +67,8 @@ from .analysis.indirect import (
     reconstruction_json,
     save_indirect_result,
 )
+from .analysis.angr import AngrProvider
+from .analysis.provider import save_cfg_result
 from .analysis.raw_architecture import inspect_raw_architecture, select_raw_architecture
 from .display import format_structure, parse_structured_text
 from .firmware import (
@@ -81,7 +83,7 @@ from .llm.contracts import JsonObject, JsonValue, ToolCall
 from .llm.controller import AgentController, AgentSettings, OpenedSession
 from .llm.project.elf import ElfError, ElfInspector
 from .llm.tools import ToolCatalogue
-from .llm.firmware_evidence import load_firmware_analysis, validate_svd_snapshot
+from .llm.firmware_evidence import load_cfg_results, load_firmware_analysis, validate_svd_snapshot
 from .llm.context import fetch_target_context
 from .llm.orchestrator import (
     AgentEvent,
@@ -121,11 +123,12 @@ from .projects import Projects, SavedProject, current_threat_model, select_threa
 from .project_screen import ProjectPanel
 from .rpc import JsonRpcClient, RpcError
 from .reverse_screen import ReversePanel
-from .reverse import TargetSvd, load_reverse_snapshot
+from .reverse import TargetSvd, load_reverse_snapshot, validate_cfg_results
 from .workspace import download_workspace_file, validate_workspace_filename
 
 _COMMAND_HISTORY_LIMIT = 40
 _CREDITS_REFRESH_SECONDS = 60.0
+_REVERSE_PROGRESS_SECONDS = 15.0
 _AUDIT_SUBCOMMANDS = {"start", "status", "resume", "stop", "--export"}
 _AUDIT_LOCAL = {"status", "--export", "product"}
 _AGENT_COMMANDS = {
@@ -672,6 +675,7 @@ class SilicoreDashboardApp(App[None]):
         self._connected = False
         self._ocd_executable = "unknown"
         self._target_refresh_lock = asyncio.Lock()
+        self._firmware_command_lock = asyncio.Lock()
         self._command_history: list[str] = []
         self._history_position: int | None = None
         self._history_draft = ""
@@ -1370,6 +1374,9 @@ class SilicoreDashboardApp(App[None]):
         )
         local = local or local_firmware
         local = local or local_elf or local_svd
+        svd_command = (
+            len(words) > 1 and words[0].lower() == "svd" and words[1].lower() in {"read", "load"}
+        )
         local = local or (
             len(words) > 1 and words[0].lower() == "project" and words[1].startswith("--")
         )
@@ -1383,6 +1390,22 @@ class SilicoreDashboardApp(App[None]):
                 await self._execute_audit_command(command)
             elif self._audit_transition:
                 raise StoreError("wait for the audit snapshot to complete")
+            elif local_firmware or svd_command:
+                if self._firmware_command_lock.locked():
+                    self._append_output(
+                        "Queued until the previous firmware or SVD command finishes."
+                    )
+                async with self._firmware_command_lock:
+                    try:
+                        await self._execute_manual_command(command)
+                    finally:
+                        if (
+                            len(words) > 1
+                            and words[0].lower() == "firmware"
+                            and words[1].lower() == "reverse"
+                            and self.is_running
+                        ):
+                            self.query_one(ReversePanel).finish_reverse()
             else:
                 await self._execute_manual_command(command)
         except (AnalysisError, RpcError, OSError, ValueError, StoreError, sqlite3.Error) as error:
@@ -2087,25 +2110,44 @@ class SilicoreDashboardApp(App[None]):
             provider = self._analysis_provider
             if provider is None:
                 raise AnalysisError("firmware analysis provider is unavailable")
+            self._append_output(
+                f"Reverse starting: firmware {image.image_id}, provider {provider.provider_id}."
+            )
+            if self.is_running:
+                self.query_one(ReversePanel).begin_reverse()
             svd_path: Path | None = None
             target_svd: TargetSvd | None = None
+            svd_unavailable: str | None = None
             if self._local_svd is not None:
                 local_svd_path, expected_svd = self._local_svd
                 svd_path = local_svd_path
+                self._append_output(f"Reverse: using local SVD {local_svd_path}.")
                 current_svd = await asyncio.to_thread(
                     lambda: hashlib.sha256(local_svd_path.read_bytes()).hexdigest()
                 )
                 if current_svd != expected_svd:
                     raise AnalysisError("local SVD changed; run `svd read FILE` again")
             elif self._connected:
-                context = await fetch_target_context(self.client)
-                response = await self.client.request("svd.correlation_snapshot", {}, timeout=60)
-                if await fetch_target_context(self.client) != context:
-                    raise AnalysisError("target context changed during SVD capture; retry")
-                device, digest = validate_svd_snapshot(response)
-                target_svd = TargetSvd(device, digest, context.context_id)
+                self._append_output("Reverse: retrieving the server SVD snapshot.")
+                try:
+                    context = await fetch_target_context(self.client)
+                    response = await self.client.request("svd.correlation_snapshot", {}, timeout=60)
+                    current_context = await fetch_target_context(self.client)
+                except (RpcError, ConnectionError, TimeoutError) as error:
+                    svd_unavailable = f"Server SVD unavailable: {error}"
+                else:
+                    if current_context != context:
+                        raise AnalysisError("target context changed during SVD capture; retry")
+                    device, digest = validate_svd_snapshot(response)
+                    target_svd = TargetSvd(device, digest, context.context_id)
             else:
-                raise AnalysisError("load an SVD first with `svd read FILE`")
+                svd_unavailable = "No SVD loaded."
+            if svd_unavailable is not None:
+                svd_unavailable += (
+                    " MMIO correlation and hardware name proposals were not performed; "
+                    "load an SVD and run firmware reverse again."
+                )
+                self._append_output(f"Warning: {svd_unavailable}")
             analysis_directory = image.directory / "analysis"
             result_path = analysis_directory / f"{provider.provider_id}-v1.json"
             if analysis_directory.is_symlink() or result_path.is_symlink():
@@ -2117,11 +2159,13 @@ class SilicoreDashboardApp(App[None]):
                     reverse_analysis, result_digest = await asyncio.to_thread(
                         load_firmware_analysis, image, provider.provider_id
                     )
+                    self._append_output("Reverse: reusing the existing analysis.")
                 except (AnalysisError, ValueError) as error:
                     if isinstance(error.__cause__, OSError):
                         raise
                     self._append_output(f"Existing analysis is invalid; regenerating: {error}")
             if reverse_analysis is None:
+                self._append_output(f"Reverse: analyzing firmware using {provider.provider_id}.")
                 document = await asyncio.to_thread(provider.analyze, image)
                 await asyncio.to_thread(save_analysis_result, image, provider.provider_id, document)
                 reverse_analysis, result_digest = await asyncio.to_thread(
@@ -2130,7 +2174,7 @@ class SilicoreDashboardApp(App[None]):
             if reverse_analysis is None:
                 raise AnalysisError("firmware analysis is unavailable")
             has_indirect = False
-            if isinstance(provider, AnalysisIndirectProvider):
+            if svd_unavailable is None and isinstance(provider, AnalysisIndirectProvider):
                 indirect_path = analysis_directory / f"{provider.provider_id}-indirect-v1.json"
                 if indirect_path.is_symlink():
                     raise AnalysisError("indirect analysis path must not be a symbolic link")
@@ -2145,21 +2189,42 @@ class SilicoreDashboardApp(App[None]):
                             raise
                         self._append_output(f"Indirect analysis is invalid; regenerating: {error}")
                 if not has_indirect:
+                    self._append_output("Reverse: reconstructing indirect references.")
                     scan = await asyncio.to_thread(provider.resolve_indirect, image)
                     await asyncio.to_thread(
                         save_indirect_result, image, reverse_analysis, result_digest, scan
                     )
                     has_indirect = True
             extra_references: tuple[tuple[int, MemoryReference], ...] = ()
-            reference_limitations: tuple[str, ...] = ()
-            if isinstance(provider, AnalysisMemoryProvider):
-                memory_scan = await asyncio.to_thread(
-                    provider.resolve_memory_references, image, reverse_analysis
+            reference_limitations: tuple[str, ...] = (
+                (svd_unavailable,) if svd_unavailable is not None else ()
+            )
+            if svd_unavailable is None and isinstance(provider, AnalysisMemoryProvider):
+                self._append_output("Reverse: scanning memory references.")
+                scan_task = asyncio.create_task(
+                    asyncio.to_thread(provider.resolve_memory_references, image, reverse_analysis)
                 )
+                try:
+                    elapsed = 0.0
+                    while True:
+                        done, _ = await asyncio.wait(
+                            (scan_task,), timeout=_REVERSE_PROGRESS_SECONDS
+                        )
+                        if done:
+                            memory_scan = scan_task.result()
+                            break
+                        elapsed += _REVERSE_PROGRESS_SECONDS
+                        self._append_output(
+                            f"Reverse: memory scan still running ({elapsed:.0f} seconds)."
+                        )
+                except asyncio.CancelledError:
+                    self._append_output("Reverse cancelled; waiting for the memory scan to finish.")
+                    await asyncio.shield(scan_task)
+                    raise
                 extra_references = memory_scan.references
                 reference_limitations = memory_scan.limitations
             skills = self._agent_settings.skills_directory if self._agent_settings else None
-            if skills is None:
+            if skills is None and svd_unavailable is None:
                 try:
                     skills = bundled_skills_directory()
                 except SkillError as error:
@@ -2167,6 +2232,8 @@ class SilicoreDashboardApp(App[None]):
                         f"Hardware naming rules unavailable; no names will be proposed: {error}",
                         error=True,
                     )
+            if svd_unavailable is None:
+                self._append_output("Reverse: correlating memory references with the SVD.")
             snapshot = await asyncio.to_thread(
                 load_reverse_snapshot,
                 image,
@@ -2209,10 +2276,11 @@ class SilicoreDashboardApp(App[None]):
                 entry &= ~1
             if self.is_running:
                 self.query_one(ReversePanel).show_reverse(snapshot, entry, description)
+            self._append_output(f"Reverse finished: firmware {image.image_id}.")
             matches = (
                 sum(len(function.accesses) for function in snapshot.profile.functions)
                 if snapshot.profile is not None
-                else 0
+                else None
             )
             result: JsonObject = {
                 "image_id": image.image_id,
@@ -2272,15 +2340,39 @@ class SilicoreDashboardApp(App[None]):
                 raise AnalysisError(f"firmware image not found: {image_id}")
             normalized["image_id"] = image.image_id
             path_provider = self._analysis_provider
+            if path_provider is None:
+                raise AnalysisError("no firmware analysis provider is configured")
+            if action == "cfg" and not isinstance(path_provider, AnalysisPathProvider):
+                path_provider = AngrProvider()
             if not isinstance(path_provider, AnalysisPathProvider):
                 raise AnalysisError(
                     "configured analysis provider does not support angr path analysis"
                 )
             if action == "cfg":
                 cfg_document = await asyncio.to_thread(path_provider.analyze, image)
+                cfg_analysis = import_provider_result(cfg_document)
+                assert self._analysis_provider is not None
+                reverse_provider = self._analysis_provider.provider_id
+                reverse_path = image.directory / "analysis" / f"{reverse_provider}-v1.json"
+                if reverse_path.is_symlink():
+                    raise AnalysisError("analysis result path must not be a symbolic link")
+                if reverse_path.exists():
+                    base_analysis, _ = await asyncio.to_thread(
+                        load_firmware_analysis, image, reverse_provider
+                    )
+                    validate_cfg_results(base_analysis, ((cfg_analysis, ""),))
                 cfg_file = await asyncio.to_thread(
-                    save_analysis_result, image, path_provider.provider_id, cfg_document
+                    save_cfg_result, image, path_provider.provider_id, cfg_document
                 )
+                if not reverse_path.exists() and reverse_provider == path_provider.provider_id:
+                    await asyncio.to_thread(
+                        save_analysis_result, image, path_provider.provider_id, cfg_document
+                    )
+                cfg_results = await asyncio.to_thread(
+                    load_cfg_results, image, path_provider.provider_id
+                )
+                if self.is_running:
+                    await self.query_one(ReversePanel).merge_cfg(image.image_id, cfg_results)
                 cfg_functions = cfg_document.get("functions")
                 if not isinstance(cfg_functions, list):
                     raise AnalysisError("analysis provider returned a result without functions")
@@ -2288,6 +2380,7 @@ class SilicoreDashboardApp(App[None]):
                     "image_id": image.image_id,
                     "provider": path_provider.provider_id,
                     "analysis": str(cfg_file),
+                    "cfg_sha256": cfg_file.stem.rsplit("-", 1)[-1],
                     "functions": len(cfg_functions),
                     "limitations": cfg_document.get("limitations", []),
                 }

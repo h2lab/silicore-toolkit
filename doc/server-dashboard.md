@@ -242,9 +242,18 @@ not establish that a connected target runs that image.
 
 ### Inspect firmware and name functions
 
-Load an SVD using `svd read FILE` offline or `svd load` when connected, then
-run `firmware reverse IMAGE_ID`. A valid saved analysis is reused; otherwise
-the selected provider analyzes the image. A selected firmware can omit the ID.
+Run `firmware reverse IMAGE_ID` to reconstruct the call tree without a target.
+To also correlate MMIO accesses and suggest hardware names, first load an SVD
+using `svd read FILE` offline or `svd load` when connected. Without an SVD,
+the dashboard explicitly reports that correlation is unavailable. A valid
+saved analysis is reused; otherwise the selected provider analyzes the image.
+A selected firmware can omit the ID.
+Output reports when the reverse starts, its analysis and SVD/MMIO stages, and
+when it finishes. Firmware and SVD commands submitted while another such command
+is running are queued in submission order.
+`firmware cfg IMAGE_ID` merges angr call candidates into the existing tree
+without discarding its names or SVD/MMIO findings; CFG-only functions are not
+automatically rescanned for MMIO.
 The connected target SVD is obtained from the server, not its filesystem path;
 after disconnecting, load a local SVD to start another reverse.
 

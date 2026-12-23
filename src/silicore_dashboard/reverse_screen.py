@@ -25,6 +25,8 @@ from textual.widgets import (
     Tree,
 )
 
+from silicore_analysis.model import FirmwareAnalysis, FunctionAnalysis
+
 from .analysis import AnalysisError
 from .audit import ProjectContext
 from .display import format_structure
@@ -42,14 +44,25 @@ from .llm.store import (
 from .reverse import (
     ReverseSnapshot,
     TargetSvd,
+    attach_cfg_results,
     load_reverse_snapshot,
+    merged_call_graph,
     read_annotations,
+    verify_reverse_sources,
     verify_reverse_snapshot,
 )
 from .rpc import RpcError
 from .project_firmware import current_project_firmware_link
 from .project_screen import ProductCommand, ProjectCommand, ProjectPanel
 from .projects import SavedProject
+
+_REVERSE_EMPTY_MESSAGE = (
+    "No firmware reverse loaded.\n\n"
+    "Acquire a firmware while connected: firmware candidates, firmware dump INDEX\n"
+    "Or select an existing image: firmware list, firmware select IMAGE_ID\n"
+    "Optional MMIO names: svd read FILE (or svd load while connected)\n"
+    "Reconstruct the call tree: firmware reverse"
+)
 
 
 class ReversePanel(Vertical):
@@ -70,6 +83,7 @@ class ReversePanel(Vertical):
     ReversePanel #reverse-call-tree { height: 1fr; min-height: 5; }
     ReversePanel #reverse-image-view { height: 5; }
     ReversePanel #reverse-tree-help { height: auto; }
+    ReversePanel #reverse-stale-warning { height: auto; display: none; color: $warning; }
     ReversePanel #reverse-empty { height: auto; display: none; }
     ReversePanel.reverse-empty #reverse-empty { display: block; }
     ReversePanel.reverse-empty #reverse-call-tree,
@@ -114,6 +128,7 @@ class ReversePanel(Vertical):
         self._images: tuple[FirmwareImage, ...] = ()
         self._image: FirmwareImage | None = None
         self._snapshot: ReverseSnapshot | None = None
+        self._graph_functions: dict[int, FunctionAnalysis] = {}
         self._project_link: tuple[SavedProject, JsonObject] | None = None
         self._image_generation = 0
         self._entrypoint: int | None = None
@@ -129,17 +144,18 @@ class ReversePanel(Vertical):
                 yield RichLog(id="command-output", wrap=True, markup=False, highlight=False)
             with TabPane("Firmware", id="reverse-tab-image"):
                 yield Static(
-                    "No firmware reverse loaded.\n\n"
-                    "Acquire a firmware while connected: firmware candidates, firmware dump INDEX\n"
-                    "Or select an existing image: firmware list, firmware select IMAGE_ID\n"
-                    "Load the SVD: svd read FILE (or svd load while connected)\n"
-                    "Reconstruct the call tree: firmware reverse",
+                    _REVERSE_EMPTY_MESSAGE,
                     id="reverse-empty",
                     markup=False,
                 )
                 yield Static(
                     "Tab: focus  |  Up/Down: move  |  Space: expand/collapse",
                     id="reverse-tree-help",
+                    markup=False,
+                )
+                yield Static(
+                    "Analysis changed; displayed tree is historical. Run firmware reverse again.",
+                    id="reverse-stale-warning",
                     markup=False,
                 )
                 yield Tree("Run firmware reverse IMAGE_ID", id="reverse-call-tree")
@@ -499,10 +515,12 @@ class ReversePanel(Vertical):
     def _clear_review(self) -> None:
         self._image = None
         self._snapshot = None
+        self._graph_functions = {}
         self._project_link = None
         self._entrypoint = None
         self._entrypoint_description = "Unknown entry point"
         self._approved_names.clear()
+        self.query_one("#reverse-stale-warning", Static).display = False
         self.query_one("#reverse-link-context", Static).update("")
         self.query_one("#reverse-link-context", Static).display = False
         self._symbols.clear()
@@ -513,6 +531,7 @@ class ReversePanel(Vertical):
 
     def _clear_views(self) -> None:
         self.add_class("reverse-empty")
+        self.query_one("#reverse-empty", Static).update(_REVERSE_EMPTY_MESSAGE)
         self.query_one("#reverse-call-tree", Tree).reset("No firmware analysis loaded")
         for view in (
             "image",
@@ -532,7 +551,13 @@ class ReversePanel(Vertical):
         if snapshot.reference_limitations:
             self._write(
                 "#reverse-image-view",
-                "Memory scan limitations:\n" + "\n".join(snapshot.reference_limitations),
+                "Reverse limitations:\n" + "\n".join(snapshot.reference_limitations),
+            )
+        for cfg, digest in snapshot.cfg_results:
+            self._write(
+                "#reverse-image-view",
+                f"CFG contribution: {cfg.provider}, SHA-256 {digest}\n"
+                + "\n".join(cfg.limitations),
             )
         try:
             annotations = read_annotations(snapshot)["annotations"]
@@ -552,6 +577,31 @@ class ReversePanel(Vertical):
         self._update_functions()
         self._render_peripherals()
         self.remove_class("reverse-empty")
+
+    def begin_reverse(self) -> None:
+        """Indicate an ongoing reverse until its call tree is available."""
+        if self._snapshot is None:
+            self.query_one("#reverse-empty", Static).update(
+                "Firmware reverse in progress. See Output for analysis and correlation progress."
+            )
+
+    def finish_reverse(self) -> None:
+        """Restore the empty-state guidance if the reverse did not produce a review."""
+        if self._snapshot is None:
+            self.query_one("#reverse-empty", Static).update(_REVERSE_EMPTY_MESSAGE)
+
+    async def merge_cfg(
+        self, image_id: str, cfg_results: tuple[tuple[FirmwareAnalysis, str], ...]
+    ) -> None:
+        """Consolidate verified CFG contributions into the current call tree."""
+        snapshot = self._snapshot
+        if snapshot is not None and snapshot.image.image_id == image_id:
+            await asyncio.to_thread(verify_reverse_sources, snapshot)
+            if self._snapshot is not snapshot:
+                raise ValueError("firmware review changed while merging CFG; retry")
+            self._snapshot = attach_cfg_results(snapshot, cfg_results)
+            self._render_review(self._snapshot)
+            self._status("CFG candidates merged; reverse names and MMIO evidence are preserved.")
 
     def show_reverse(
         self, snapshot: ReverseSnapshot, entrypoint: int | None, description: str
@@ -577,6 +627,7 @@ class ReversePanel(Vertical):
         self._status(
             f"Loaded {snapshot.image.image_id}; {len(snapshot.analysis.functions)} function(s). "
             "Call graph and MMIO mappings are static candidates, not proof of execution."
+            + (" No SVD; MMIO correlation unavailable." if snapshot.profile is None else "")
         )
 
     def _function_label(self, address: int, name: str) -> str:
@@ -602,8 +653,10 @@ class ReversePanel(Vertical):
         if snapshot is None:
             tree.reset("No firmware analysis loaded")
             return
-        functions = {item.start: item for item in snapshot.analysis.functions}
-        tree.reset(f"Static call graph · {self._entrypoint_description}")
+        functions = merged_call_graph(snapshot)
+        self._graph_functions = functions
+        suffix = " · CFG contributions merged" if snapshot.cfg_results else ""
+        tree.reset(f"Static call graph · {self._entrypoint_description}{suffix}")
         incoming = {
             call.target
             for function in functions.values()
@@ -628,10 +681,13 @@ class ReversePanel(Vertical):
                 call.target for call in functions[address].calls if call.target in functions
             )
 
+        original_entries = {item.start for item in snapshot.analysis.functions}
+
         def add_root(address: int) -> None:
             function = functions[address]
+            cfg_only = address not in original_entries
             tree.root.add(
-                Text(self._function_label(address, function.name)),
+                Text(self._function_label(address, function.name) + (" [CFG]" if cfg_only else "")),
                 data={
                     "kind": "firmware-call",
                     "address": address,
@@ -658,26 +714,41 @@ class ReversePanel(Vertical):
         if data.get("loaded"):
             return
         data["loaded"] = True
-        functions = {item.start: item for item in snapshot.analysis.functions}
+        functions = self._graph_functions
         function = functions.get(data["address"])
         if function is None:
             return
         path = data["path"]
+        original = next(
+            (item for item in snapshot.analysis.functions if item.start == function.start), None
+        )
+        original_calls = (
+            {(call.source, call.target) for call in original.calls}
+            if original is not None
+            else set()
+        )
         for call in function.calls[:500]:
             target = functions.get(call.target)
+            provenance = " [CFG]" if (call.source, call.target) not in original_calls else ""
             if target is None:
-                event.node.add_leaf(Text(f"{call.target:#x} {call.target_name or '(unresolved)'}"))
+                event.node.add_leaf(
+                    Text(f"{call.target:#x} {call.target_name or '(unresolved)'}{provenance}")
+                )
             elif call.target in path:
                 event.node.add_leaf(
-                    Text(self._function_label(call.target, target.name) + " [cycle]")
+                    Text(self._function_label(call.target, target.name) + provenance + " [cycle]")
                 )
             elif len(path) >= 32:
                 event.node.add_leaf(
-                    Text(self._function_label(call.target, target.name) + " [depth limit]")
+                    Text(
+                        self._function_label(call.target, target.name)
+                        + provenance
+                        + " [depth limit]"
+                    )
                 )
             else:
                 event.node.add(
-                    Text(self._function_label(call.target, target.name)),
+                    Text(self._function_label(call.target, target.name) + provenance),
                     data={
                         "kind": "firmware-call",
                         "address": call.target,

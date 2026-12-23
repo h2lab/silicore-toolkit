@@ -4,6 +4,8 @@
 """Tests for the angr firmware analysis provider."""
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 import importlib
 import json
 import platform
@@ -12,6 +14,7 @@ import shutil
 import struct
 import subprocess
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 from jsonschema import Draft202012Validator
@@ -21,15 +24,17 @@ from textual.widgets import Input, RichLog, TabbedContent, Tree
 
 from silicore_analysis import AnalysisImportError, import_provider_result
 from silicore_audit.model import Evidence
-from silicore_dashboard.analysis import AnalysisError
+from silicore_dashboard.analysis import AnalysisError, save_analysis_result
 import silicore_dashboard.analysis.angr as angr_module
 from silicore_dashboard.analysis.angr import AngrProvider
 from silicore_dashboard.analysis.raw_architecture import select_raw_architecture
 from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.cli import _parser, analysis_provider
-from silicore_dashboard.firmware import FirmwareWorkspace, firmware_input_digest
+from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmware_input_digest
 from silicore_dashboard.llm.firmware_evidence import firmware_evidence_page, load_firmware_analysis
 from silicore_dashboard.llm.registry import default_registry
+from silicore_dashboard.reverse_screen import ReversePanel
+from test_firmware import FakeDumpRpc, _candidate
 from test_llm_elf import TEXT_ADDRESS, _elf_bytes
 
 
@@ -209,7 +214,7 @@ def test_angr_rejects_ambiguous_raw_binary(tmp_path: Path, monkeypatch: pytest.M
         pass
 
     module = SimpleNamespace(
-        errors=SimpleNamespace(AngrError=EngineError),
+        errors=SimpleNamespace(AngrError=EngineError, SimError=EngineError),
         CLEError=EngineError,
         PyVEXError=EngineError,
         ArchError=EngineError,
@@ -353,6 +358,73 @@ def test_offline_reverse_recovers_concrete_cortex_m_mmio(tmp_path: Path) -> None
             app.client.request.assert_not_called()
 
     asyncio.run(run())
+
+
+def test_offline_reverse_real_dump_without_svd(tmp_path: Path) -> None:
+    data = struct.pack("<II", 0x20002000, 0x08000009) + bytes.fromhex("00207047")
+    candidate = {**_candidate(), "end": 0x08000000 + len(data)}
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = asyncio.run(
+        workspace.dump_region(
+            FakeDumpRpc({0: data}), "a" * 64, candidate, {"architecture": "armv7-m"}
+        )
+    )
+    select_raw_architecture(image, "cortex-m", 0x08000009)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=AngrProvider()
+    )
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+    app.client.request = AsyncMock()
+
+    async def run() -> None:
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command("firmware list")
+            await app.execute_command("firmware reverse 1")
+            panel = app.query_one(ReversePanel)
+            assert panel._snapshot is not None, "\n".join(
+                line.text for line in app.query_one("#command-output", RichLog).lines
+            )
+            assert panel._snapshot.profile is None
+            assert panel._snapshot.analysis.functions
+            assert "No SVD" in str(app.query_one("#reverse-status").render())
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            await pilot.pause()
+            assert app.query_one("#reverse-call-tree", Tree).root.children
+            app.client.request.assert_not_called()
+
+    asyncio.run(run())
+
+
+def test_memory_scan_reports_simulation_errors_as_partial_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(struct.pack("<II", 0x20002000, 0x08000009) + bytes.fromhex("00207047"))
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(source, 0x08000000)
+    select_raw_architecture(image, "cortex-m", 0x08000009)
+    provider = AngrProvider()
+    save_analysis_result(image, provider.provider_id, provider.analyze(image))
+    analysis, _ = load_firmware_analysis(image, provider.provider_id)
+    original = angr_module.verified_angr_project
+
+    @contextmanager
+    def project_with_failing_block(image: FirmwareImage) -> Iterator[tuple[Any, Any, str, Any]]:
+        with original(image) as (angr, project, digest, model):
+
+            def fail(*args: object, **kwargs: object) -> None:
+                raise angr.errors.SimError("unsupported operation")
+
+            monkeypatch.setattr(project.factory, "successors", fail)
+            yield angr, project, digest, model
+
+    monkeypatch.setattr(angr_module, "verified_angr_project", project_with_failing_block)
+    scan = provider.resolve_memory_references(image, analysis)
+    assert any(
+        "block(s) could not be scanned" in item for item in scan.limitations
+    ), scan.limitations
+    assert any("SimError: unsupported operation" in item for item in scan.limitations)
 
 
 def test_selected_firmware_path_commands_and_explicit_override(tmp_path: Path) -> None:

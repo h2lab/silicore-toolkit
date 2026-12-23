@@ -371,10 +371,13 @@ To test the provider, run `tox -e angr`.
 
 ### Reverse with SVD correlation
 
-`firmware reverse IMAGE_ID` works offline after `svd read FILE`, or with an
-SVD loaded on the connected server. It reuses a valid saved analysis or
-generates one, then correlates its memory references with the SVD. Ghidra
-also reconstructs indirect references when supported. Angr independently
+`firmware reverse IMAGE_ID` works offline without a board or pyGdbServer. It
+reuses a valid saved analysis or generates one. If an SVD is available through
+offline `svd read FILE` or on the connected server, it correlates memory
+references with that SVD. Without an available SVD, the call tree remains
+available but MMIO correlations and hardware-derived name proposals are
+explicitly unavailable, not zero. Load an SVD and repeat the reverse to add
+them. Ghidra also reconstructs indirect references when supported. Angr independently
 scans up to 5,000 recovered blocks for concrete memory addresses, with a
 maximum of 4,096 bytes per block and 50,000 references. It assumes unknown
 initial registers and memory and an empty Thumb IT state; it does not follow
@@ -390,8 +393,9 @@ manifest. A changed local SVD must be loaded again before reverse.
 
 ### CFG and bounded symbolic paths
 
-These commands use the configured angr provider and one ELF or supported raw
-segment. They do not require a target connection:
+These commands use angr and one ELF or supported raw segment. The path commands
+require an angr-compatible configured provider; `cfg` uses angr even when Ghidra
+is configured for reverse. They do not require a target connection:
 
 ```text
 firmware cfg IMAGE_ID
@@ -400,8 +404,16 @@ firmware check-path IMAGE_ID START ADDRESS... [--register NAME=VALUE] [--max-ste
 firmware reachability IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]
 ```
 
-`cfg` runs CFGFast and saves the same `analysis/angr-v1.json` inventory as
-`firmware analyze`. `paths` searches for up to four paths, while `reachability`
+`cfg` runs angr CFGFast, including when Ghidra is the configured reverse provider.
+Its content-addressed results are kept separately from the original reverse
+analysis and merged into the displayed call tree immediately and on later
+reverse loads. Functions are matched by exact entry address; distinct call
+sites and previously discovered functions are retained. New CFG-only edges
+are marked `[CFG]`, and the contributing result digests and limitations remain
+visible. Existing names, approvals and SVD/MMIO evidence are preserved; CFG-only
+functions are not automatically subjected to another MMIO scan or naming.
+All edges remain static candidates, not proof of execution. `paths` searches
+for up to four paths, while `reachability`
 stops at the first one. `check-path` checks the exact instruction-address
 sequence returned by a previous search; include `START` as its first address.
 Addresses use `0x` hexadecimal notation. ARM Thumb instruction addresses
