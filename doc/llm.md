@@ -285,8 +285,8 @@ It reads all tables by default; `table` selects one exact section name such as
 default (or one selected by `table`) and returns every matching definition in
 bounded pages. For example, `symbol: "mpu"` finds names containing `mpu`.
 `elf_function_disassemble` disassembles defined function symbols from ARM/Thumb,
-AArch64, x86, x86-64 or little-endian RISC-V ELF images. It requires the optional
-`disassembly` extra, processes at most 512 bytes per call and returns
+AArch64, x86, x86-64 or little-endian RISC-V ELF images using Capstone.
+It processes at most 512 bytes per call and returns
 `next_offset` when more function bytes remain; use that offset to continue.
 The result reports incomplete decoding and response-size truncation explicitly.
 `elf_address_lookup` reports allocated sections containing the address and
@@ -725,8 +725,7 @@ result remains available. The added word arrays increase the size of large
 results and may contribute to the gateway result size limit. This limit is not
 permission to read MMIO.
 
-With the optional `silicore-toolkit[disassembly]` extra installed, `memory_read`
-also advertises `instruction_set: "thumb"` for explicitly identified Arm
+`memory_read` advertises `instruction_set: "thumb"` for explicitly identified Arm
 M-class code. This limits the read to 128 bytes at a halfword-aligned 32-bit
 address. After the same policy and approval checks as any memory read, the
 gateway disassembles the returned bytes locally and includes the instruction

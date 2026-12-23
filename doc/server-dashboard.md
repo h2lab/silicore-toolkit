@@ -146,8 +146,8 @@ actual target.
 
 ### Example: analyze an ELF or BIN without a target
 
-For an ELF without Java or Ghidra, install `silicore-toolkit[angr]` and start
-the dashboard normally. Angr is selected by default. Import and analyze the image:
+For an ELF without Java or Ghidra, start the dashboard normally. Angr and
+Capstone are installed by default. Import and analyze the image:
 
 ```text
 firmware import ./build/firmware.elf
@@ -195,8 +195,8 @@ not establish that a connected target runs that image.
 ### Inspect firmware and name functions
 
 Select the central **Firmware** tab, expand **Image and sources** if necessary,
-select the image and enter its provider identifier (`ghidra` for the standard
-provider). Enter a local SVD path or tick **Use connected target SVD**, then
+select the image and check its provider identifier (`angr` by default, or
+`ghidra` when enabled). Enter a local SVD path or tick **Use connected target SVD**, then
 click **Load**. Do not select both SVD sources.
 The target SVD is retrieved from the server, not from its filesystem path.
 The settings collapse after a successful load; reopen them to change inputs.

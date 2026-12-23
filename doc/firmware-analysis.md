@@ -27,9 +27,9 @@ reuses the existing memory-map, target-memory, file-transfer and ELF facilities.
   chunked protocol and must not be repurposed as an unrestricted firmware API.
 - The dashboard's `project` command transfers declared RTOS build artifacts.
   `ElfInspector` analyzes those local ELF artifacts with `pyelftools`; it is
-  not a general firmware importer. Optional Capstone support only disassembles
-  explicitly supplied Thumb bytes. Optional angr and Ghidra providers are
-  separate dashboard-side analysis backends described below.
+  not a general firmware importer. Capstone also disassembles explicitly
+  supplied Thumb bytes. The angr and Ghidra providers are separate
+  dashboard-side analysis backends described below.
 - Dashboard skills and pyGdbKnowledge are optional LLM-facing facilities.
   Neither is required to acquire or import an image, or to run static analysis.
 
@@ -44,7 +44,7 @@ reuses the existing memory-map, target-memory, file-transfer and ELF facilities.
    it does not depend on Ghidra, LLMs or RAG.
 3. **`silicore-dashboard`** owns the local firmware workspace, imports local
    ELF/BIN artifacts, persists manifests and acquired data, and orchestrates
-   optional analysis providers.
+   analysis providers.
 4. **angr and Ghidra** are dashboard-side providers. angr is the default and is
    loaded only when analysis is requested; Ghidra is explicitly enabled and
    validated at startup. Their output is normalized into a Silicore-owned JSON
@@ -284,13 +284,12 @@ to the model.
 Timeout or cancellation does not publish an incomplete image, although an
 in-flight target read may still complete.
 
-## Optional angr ELF analysis
+## Angr ELF analysis
 
-Angr is the default analysis provider. Install it with
-`pip install 'silicore-toolkit[angr]'`; the dashboard can otherwise start normally
-and reports the missing dependency when analysis is requested. Angr includes
-native dependencies but does not require Java or Ghidra. Use `--enable-ghidra`
-to select Ghidra instead.
+Angr and Capstone are included in the standard installation. Angr is the
+default analysis provider and uses Capstone to decode instructions. Angr
+includes native dependencies but does not require Java or Ghidra. Use
+`--enable-ghidra` to select Ghidra instead.
 
 Import an ELF with `firmware import FILE`, then run `firmware analyze IMAGE_ID`.
 The result is saved as `analysis/angr-v1.json`; it can be reviewed and linked
@@ -315,7 +314,7 @@ saved analysis in the reverse review instead.
 The versioned result carries explicit `limitations`, propagated to evidence
 views, audit records and agent summaries. Absence of a function, call, path or
 reference does not establish its absence from the firmware or live target.
-To test the optional dependency, run `tox -e angr`.
+To test the provider, run `tox -e angr`.
 
 ## Optional Ghidra analysis and reverse engineering
 

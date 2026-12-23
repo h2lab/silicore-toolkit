@@ -37,13 +37,15 @@ Silicore brings these perspectives together in one investigation environment.
 
 ### Firmware reverse engineering
 
-Silicore integrates Ghidra to analyse firmware images and expose structured information for further investigation.
+Silicore uses angr and Capstone by default to analyse ELF firmware images and
+expose structured information for further investigation. Ghidra is available
+as an optional analysis backend for ELF and raw binary images.
 
 - Import ELF and raw binary firmware images.
 - Acquire firmware images from a connected target.
 - Analyse functions, instructions, calls and control-flow information.
-- Inspect decompiled code and memory references.
-- Resolve additional indirect references when possible.
+- Inspect decompiled code and memory references with Ghidra.
+- Resolve additional indirect references when possible with Ghidra.
 - Preserve image metadata, analysis results and their identities.
 
 Ghidra is an optional integration and requires a compatible local installation.
@@ -122,7 +124,7 @@ flowchart TD
     A2["Target firmware dump"] --> A
     A3["Sources and project metadata"] --> A
 
-    B --> D["Ghidra analysis"]
+    B --> D["angr / Ghidra analysis"]
     B --> E["Normalized firmware model"]
     B --> F["SVD / MMIO correlation"]
     C --> G["GDB / OCD / target observations"]
@@ -153,8 +155,8 @@ An AI model can assist with interpretation and investigation, but it does not re
 Use this workflow when an ELF or binary is available but the target is not connected.
 
 1. Import the firmware image.
-2. Run Ghidra analysis.
-3. Explore functions, decompilation, calls and memory references.
+2. Run analysis with the default angr provider, or explicitly enable Ghidra.
+3. Explore functions and calls; Ghidra also provides decompilation and memory references.
 4. Load the matching CMSIS-SVD description.
 5. Correlate firmware references with peripherals and registers.
 6. Review evidence and hardware recognition proposals.
@@ -189,7 +191,7 @@ Use the dashboard to combine project information, firmware analysis and live tar
 - Python 3.12 or newer.
 - GDB with compatible embedded Python support for live target workflows.
 - A supported debug probe and GDB server, or QEMU for emulated targets.
-- A compatible local Ghidra installation for firmware reverse engineering.
+- A compatible local Ghidra installation and Java environment for optional Ghidra analysis.
 
 ### Installation
 
@@ -201,6 +203,9 @@ python3 -m venv .venv
 python -m pip install silicore-toolkit
 ```
 
+The standard installation includes angr and Capstone. Firmware ELF analysis
+uses angr and Capstone by default; Ghidra is selected explicitly.
+
 Install optional integrations as needed:
 
 ```console
@@ -211,9 +216,6 @@ python -m pip install "silicore-toolkit[ghidra]"
 python -m pip install "silicore-toolkit[openai]"
 python -m pip install "silicore-toolkit[copilot]"
 python -m pip install "silicore-toolkit[opencode]"
-
-# Local Thumb disassembly
-python -m pip install "silicore-toolkit[disassembly]"
 ```
 
 The Ghidra integration additionally requires a compatible Ghidra installation and Java environment. See the documentation for configuration details.
