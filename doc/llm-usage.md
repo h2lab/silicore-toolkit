@@ -37,10 +37,10 @@ Each session needs a running `pyGdbServer`; see
 
 ## Configuring GitHub Copilot
 
-Install the optional Copilot support, provision its runtime and sign in:
+Install the dashboard, provision the Copilot runtime and sign in:
 
 ```console
-python -m pip install '.[copilot]'
+python -m pip install 'silicore-toolkit[dashboard]'
 python -m copilot download-runtime
 copilot login
 ```
@@ -66,7 +66,7 @@ Use a local or LAN OpenAI-compatible server (Ollama, llama.cpp, vLLM) running
 on trusted equipment:
 
 ```console
-python -m pip install '.[openai]'
+python -m pip install 'silicore-toolkit[dashboard]'
 silicore-dashboard ws://localhost:1234 --llm openai \
     --openai-url http://ollama.lan:11434/v1 --openai-model qwen3 \
     --llm-store audit.sqlite
@@ -86,7 +86,7 @@ Connect to an **already running OpenCode V2 server** that has been configured
 to use a model, such as Ollama on the network:
 
 ```console
-python -m pip install '.[opencode]'
+python -m pip install 'silicore-toolkit[dashboard]'
 export OPENCODE_PASSWORD='<server password>'
 silicore-dashboard ws://localhost:1234 --llm opencode \
     --opencode-url http://opencode.lan:4096 \

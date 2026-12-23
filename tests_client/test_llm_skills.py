@@ -260,7 +260,7 @@ def _complete_skill(browser: SkillBrowser, skill: str) -> str:
 
 
 def test_auditor_skill_is_discoverable_and_paginated() -> None:
-    browser = SkillBrowser(Path(__file__).resolve().parents[1] / "skills")
+    browser = SkillBrowser(Path(__file__).resolve().parents[1] / "dashboard/skills")
     listing = _call(browser, "skill_list")
     assert any(entry["name"] == "auditor" for entry in listing["skills"])
     loaded = _call(browser, "skill_load", skill="auditor")
@@ -273,7 +273,7 @@ def test_auditor_skill_is_discoverable_and_paginated() -> None:
 
 
 def test_secure_review_skill_is_available_in_default_catalogue() -> None:
-    browser = SkillBrowser(Path(__file__).resolve().parents[1] / "skills")
+    browser = SkillBrowser(Path(__file__).resolve().parents[1] / "dashboard/skills")
     listing = _call(browser, "skill_list")
     assert any(entry["name"] == "secure-review" for entry in listing["skills"])
     loaded = _call(browser, "skill_load", skill="secure-review")
@@ -329,7 +329,7 @@ def test_mixed_skill_and_memory_plan_requires_approval(tmp_path: Path, approved:
 
 
 def test_repository_skill_is_discovered_and_its_binary_reference_can_be_read() -> None:
-    root = Path(__file__).resolve().parents[1] / "skills"
+    root = Path(__file__).resolve().parents[1] / "dashboard/skills"
     browser = SkillBrowser(root)
     listing = _call(browser, "skill_list")
     assert any(skill["name"] == "arm-cortex-m" for skill in listing["skills"])
@@ -345,7 +345,7 @@ def test_repository_skill_is_discovered_and_its_binary_reference_can_be_read() -
 
 
 def test_stm32_skill_loads_vendor_rules_through_the_skill_browser() -> None:
-    root = Path(__file__).resolve().parents[1] / "skills"
+    root = Path(__file__).resolve().parents[1] / "dashboard/skills"
     browser = SkillBrowser(root)
 
     rules = browser.hardware_rules("stm32")

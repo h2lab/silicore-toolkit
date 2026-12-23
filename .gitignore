@@ -14,9 +14,10 @@ dist
 **venv*
 *.svd
 *.json
-!skills/stm32/hardware-rules.json
-!src/silicore_dashboard/schemas/firmware-analysis-v1.schema.json
-!src/silicore_dashboard/schemas/firmware-indirect-v1.schema.json
+!dashboard/skills/stm32/hardware-rules.json
+!dashboard/src/silicore_dashboard/schemas/audit-report-v1.schema.json
+!dashboard/src/silicore_dashboard/schemas/firmware-analysis-v1.schema.json
+!dashboard/src/silicore_dashboard/schemas/firmware-indirect-v1.schema.json
 /.pygdbserver-logs/
 /cscope.out
 /cscope.out.in

@@ -154,7 +154,9 @@ class CopilotProvider:
             try:
                 installed = version("github-copilot-sdk")
             except PackageNotFoundError:
-                raise ProviderError("Install pyGdbToolkit[copilot] to enable Copilot.") from None
+                raise ProviderError(
+                    "Install silicore-toolkit[dashboard] to enable Copilot."
+                ) from None
             if installed != SDK_VERSION:
                 raise ProviderError(f"Copilot requires github-copilot-sdk=={SDK_VERSION}.")
             path = self._config.runtime_path

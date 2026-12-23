@@ -58,7 +58,7 @@ def verified_angr_project(image: FirmwareImage) -> Iterator[tuple[Any, Any, str,
     except (ImportError, OSError) as error:
         raise AnalysisError(
             "angr or a required dependency cannot be imported; "
-            f"reinstall silicore-toolkit and its dependencies: {error}"
+            f"reinstall silicore-toolkit[dashboard] and its dependencies: {error}"
         ) from error
     try:
         selected = FirmwareWorkspace(image.directory.parent).get_image(image.image_id)

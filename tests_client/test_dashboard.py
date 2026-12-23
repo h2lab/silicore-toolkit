@@ -18,6 +18,8 @@ from silicore_dashboard.app import SilicoreDashboardApp, _help_text
 from silicore_dashboard.firmware import FirmwareWorkspace
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 
+from agent_harness import until
+
 _TOOLKIT_HELP: list[dict[str, Any]] = [
     {
         "name": "lscpu",
@@ -299,26 +301,39 @@ def test_textual_dashboard_populates_tree_and_shows_expanded_peripheral() -> Non
 
     async def exercise() -> tuple[list[str], str]:
         commands: list[str] = []
+        slow_svd_response = True
 
         async def handler(websocket: ServerConnection) -> None:
+            nonlocal slow_svd_response
             async for payload in websocket:
                 request = json.loads(payload)
                 if request["method"] == "command.execute":
                     commands.append(request["params"]["command"])
+                if request["method"] == "svd.peripherals" and slow_svd_response:
+                    slow_svd_response = False
+                    await asyncio.sleep(0.75)
                 await _respond(websocket, request)
 
         async with serve(handler, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
             app = SilicoreDashboardApp(f"ws://127.0.0.1:{port}")
             async with app.run_test(size=(150, 48)) as pilot:
-                await pilot.pause(0.5)
                 tree = app.query_one("#svd-tree", Tree)
+                await until(
+                    pilot,
+                    lambda: len(tree.root.children) == 1
+                    and not any(worker.group == "svd" for worker in app.workers),
+                )
                 assert len(tree.root.children) == 1
                 assert tree.root.children[0].label.plain.startswith("GPIOA")
                 summary = app.query_one("#target-summary")
                 assert summary.lines
                 await pilot.click(tree, offset=(3, 2))
-                await pilot.pause(0.2)
+                await until(
+                    pilot,
+                    lambda: "svd show GPIOA" in commands
+                    and not any(worker.group == "commands" for worker in app.workers),
+                )
                 state = app.query_one("#target-state").render()
                 return commands, str(state)
 
@@ -856,5 +871,44 @@ def test_target_status_error_after_svd_read_stops_background_retries() -> None:
                 assert requests.count("target.status") == 1
                 assert requests.count("target.cores") >= 4
                 assert "svd.peripherals" in requests
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("delayed_method", ["target.cores", "target.status"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_target_refresh_response_after_dashboard_shutdown(delayed_method: str, fails: bool) -> None:
+    """Pending target responses must not update widgets after shutdown."""
+
+    async def exercise() -> None:
+        requested = asyncio.Event()
+        release = asyncio.Event()
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._connect_and_initialize = AsyncMock()
+
+        async def request(method: str, **kwargs: Any) -> dict[str, Any]:
+            if method == delayed_method:
+                requested.set()
+                await release.wait()
+                if fails:
+                    raise ConnectionError("connection closed")
+            if method == "target.cores":
+                return {
+                    "cores": [
+                        {"id": 0, "name": "core", "selected": True, "endpoint": "localhost:3333"}
+                    ]
+                }
+            assert method == "target.status"
+            return {"state": "stopped"}
+
+        app.client.request = AsyncMock(side_effect=request)
+        async with app.run_test(size=(150, 48)):
+            app._connected = True
+            refresh = asyncio.create_task(app._refresh_target_status())
+            await asyncio.wait_for(requested.wait(), timeout=2)
+        release.set()
+        await asyncio.wait_for(refresh, timeout=2)
+        if delayed_method == "target.cores":
+            assert app.client.request.await_count == 1
 
     asyncio.run(exercise())

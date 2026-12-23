@@ -18,7 +18,9 @@ def _pdf(path: Path, report: dict[str, object]) -> None:
         layout = import_module("reportlab.platypus")
         styles = import_module("reportlab.lib.styles").getSampleStyleSheet()
     except ModuleNotFoundError as error:
-        raise ValueError("PDF export requires silicore-toolkit[audit-pdf]") from error
+        raise ValueError(
+            "PDF export requires the reportlab dependency of silicore-dashboard"
+        ) from error
     story = []
 
     def line(value: object, style: str = "BodyText") -> None:

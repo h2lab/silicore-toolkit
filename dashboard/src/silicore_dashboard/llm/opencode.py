@@ -30,7 +30,7 @@ from .provider import (
 )
 
 _LABEL = "OpenCode"
-_INSTALL = "Install pyGdbToolkit[opencode] to enable the OpenCode provider."
+_INSTALL = "Install silicore-toolkit[dashboard] to enable the OpenCode provider."
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _SESSION_ID = re.compile(r"ses[A-Za-z0-9_-]{1,128}")
 _MAX_RESPONSE_BYTES = 1024 * 1024

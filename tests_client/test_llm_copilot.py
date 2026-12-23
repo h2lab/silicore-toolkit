@@ -909,7 +909,10 @@ def test_copilot_skill_call_uses_the_shared_gateway(runtime: Runtime) -> None:
             client = JsonRpcClient(server.url)
             await client.connect()
             controller = AgentController(
-                AgentSettings(backend, skills_directory=Path(__file__).resolve().parents[1] / "skills"),
+                AgentSettings(
+                    backend,
+                    skills_directory=Path(__file__).resolve().parents[1] / "dashboard/skills",
+                ),
                 client,
                 approver=approve,
                 sink=lambda event: None,
