@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import sqlite3
 import stat
 from tempfile import TemporaryDirectory
@@ -677,6 +678,26 @@ class FirmwareWorkspace:
         return FirmwareImage(
             image_id, directory, _load_manifest(directory / "manifest.json", image_id)
         )
+
+    def delete_image(self, image_id: str) -> None:
+        """Delete an image and all of its local artifacts and analysis results.
+
+        Parameters
+        ----------
+        image_id : str
+            Exact validated image identifier.
+
+        Raises
+        ------
+        FirmwareError
+            If the image does not exist or is invalid.
+        OSError
+            If the image directory cannot be removed.
+        """
+        image = self.get_image(image_id)
+        if image is None:
+            raise FirmwareError(f"firmware image not found: {image_id}")
+        shutil.rmtree(image.directory)
 
     def import_image(
         self,

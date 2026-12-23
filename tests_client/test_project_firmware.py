@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 from threading import Event
 from unittest.mock import Mock
@@ -92,6 +93,25 @@ def test_project_firmware_associations_survive_reload_and_detect_stale_inputs(
         assert link["artifact_sha256"] == firmware_input_digest(image)
         assert link["analysis_sha256"]
         assert link["local_status"] == "current"
+        with pytest.raises(ValueError, match="references firmware.*cannot be deleted"):
+            await app._execute_firmware_command(f"firmware del {image.image_id}")
+        assert image.directory.is_dir()
+        saved = app._saved_project
+        assert saved is not None
+        with sqlite3.connect(saved.database) as db:
+            db.execute(
+                "CREATE TABLE dashboard_analysis_state_v1 "
+                "(key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            db.execute(
+                "INSERT INTO dashboard_analysis_state_v1 VALUES ('reverse', ?)",
+                (json.dumps({"image_id": duplicate.image_id}),),
+            )
+        with pytest.raises(ValueError, match="references firmware.*cannot be deleted"):
+            await app._execute_firmware_command(f"firmware del {duplicate.image_id}")
+        assert duplicate.directory.is_dir()
+        with sqlite3.connect(saved.database) as db:
+            db.execute("DELETE FROM dashboard_analysis_state_v1 WHERE key = 'reverse'")
         with pytest.raises(ValueError, match="declared executable"):
             await app._manage_project(
                 ["--firmware-link", "application", "sample_c_app", elf, image.image_id]

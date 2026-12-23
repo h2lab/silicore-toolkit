@@ -72,6 +72,7 @@ from .analysis.provider import save_cfg_result
 from .analysis.raw_architecture import inspect_raw_architecture, select_raw_architecture
 from .display import format_structure, parse_structured_text
 from .firmware import (
+    FirmwareError,
     FirmwareWorkspace,
     decode_dump_candidates,
     default_firmware_workspace,
@@ -118,9 +119,11 @@ from .project_firmware import (
     link_project_firmware,
     project_firmware_functions,
     project_firmware_inventory,
+    project_references_firmware,
 )
 from .projects import Projects, SavedProject, current_threat_model, select_threat_model
 from .project_state import (
+    clear_selected_firmware,
     export_project_history,
     load_local_svd,
     load_review,
@@ -128,6 +131,7 @@ from .project_state import (
     load_target_svd,
     project_operation_history,
     record_project_operation,
+    saved_review_references_firmware,
     save_local_svd,
     save_review,
     save_selected_firmware,
@@ -155,6 +159,7 @@ _PROJECT_ACTIONS = {
     "show",
     "create",
     "select",
+    "del",
     "close",
     "history",
     "export-history",
@@ -1789,6 +1794,14 @@ class SilicoreDashboardApp(App[None]):
             args = ["--load" if action == "select" else f"--{action}", *args[1:]]
         if args == ["--list"]:
             return json.dumps(await asyncio.to_thread(self._projects.list))
+        if args[:1] == ["--del"]:
+            if len(args) != 2:
+                raise ValueError("Usage: project del ID")
+            name = args[1]
+            if self._saved_project is not None and self._saved_project.name == name:
+                await self._manage_project(["--close"], own_command=own_command)
+            await asyncio.to_thread(self._projects.delete, name)
+            return f"Deleted project {name} and its local data."
         if args == ["--show"]:
             saved = self._saved_project
             if saved is None:
@@ -2080,7 +2093,7 @@ class SilicoreDashboardApp(App[None]):
             raise ValueError(
                 "Usage: project list | show | select NAME | close | reload NAME | "
                 "history [OFFSET] | export-history FILE | "
-                "show-threats-model | select-threat-model ID | create NAME VERSION | "
+                "show-threats-model | select-threat-model ID | create NAME VERSION | del ID | "
                 "import-llm FILE | firmware | firmware-import KIND COMPONENT ARTIFACT | "
                 "firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
                 "firmware-functions LINK_ID [OFFSET] | firmware-exchange LINK_ID LAYOUT_TASK | "
@@ -2292,6 +2305,7 @@ class SilicoreDashboardApp(App[None]):
         if not arguments or arguments[0].lower() == "help":
             for line in (
                 "firmware list",
+                "firmware del IMAGE_ID",
                 "firmware select IMAGE_ID",
                 "firmware reverse IMAGE_ID",
                 "firmware import FILE [--address ADDRESS]",
@@ -2349,6 +2363,38 @@ class SilicoreDashboardApp(App[None]):
                     self._append_output(f"Saved reverse could not be restored: {error}", error=True)
             self._append_output(f"Selected firmware {image.image_id}")
             return {"image_id": image.image_id}
+        if action == "del":
+            if len(arguments) != 2:
+                raise ValueError("Usage: firmware del IMAGE_ID")
+            if (
+                self._audit_transition
+                or self._manual_running > 1
+                or self._agent_running
+                or self._core_selecting
+                or (self.is_running and self.query_one(ReversePanel).busy)
+            ):
+                raise StoreError("wait for the current operation before deleting firmware")
+            image = await asyncio.to_thread(self._firmware_workspace.resolve_image, arguments[1])
+            if image is None:
+                raise FirmwareError(f"firmware image not found: {arguments[1]}")
+            saved = self._saved_project
+            if saved is not None and (
+                await asyncio.to_thread(project_references_firmware, saved, image.image_id)
+                or await asyncio.to_thread(saved_review_references_firmware, saved, image.image_id)
+            ):
+                raise ValueError(
+                    f"project {saved.name} references firmware {image.image_id}; "
+                    "it cannot be deleted"
+                )
+            await asyncio.to_thread(self._firmware_workspace.delete_image, image.image_id)
+            if saved is not None:
+                await asyncio.to_thread(clear_selected_firmware, saved, image.image_id)
+            if self._selected_firmware == image.image_id:
+                self._selected_firmware = None
+            if self.is_running:
+                await self.query_one(ReversePanel).refresh_images()
+            self._append_output(f"Deleted firmware {image.image_id} and its local analysis data")
+            return {"image_id": image.image_id, "deleted": True}
 
         if self._selected_firmware is not None:
             words = arguments[1:]
@@ -3260,7 +3306,7 @@ class SilicoreDashboardApp(App[None]):
             }
 
         raise ValueError(
-            "Usage: firmware list | import FILE [--address ADDRESS] | "
+            "Usage: firmware list | del IMAGE_ID | import FILE [--address ADDRESS] | "
             "candidates | dump REGION_INDEX | analyze IMAGE_ID | resolve-indirect IMAGE_ID | "
             "functions IMAGE_ID [FILTER] | decompile IMAGE_ID ADDRESS | "
             "correlate IMAGE_ID RESULT_FILE SVD_FILE [--include-indirect] | "
@@ -3672,6 +3718,7 @@ def _help_text(
             ),
             "firmware": (
                 "  firmware list",
+                "  firmware del IMAGE_ID",
                 "  firmware select IMAGE_ID",
                 "  firmware reverse IMAGE_ID",
                 "  firmware import FILE [--address ADDRESS]",
@@ -3724,7 +3771,7 @@ def _help_text(
             "project": (
                 f"  project <path> <type> [--workspace <path>] (types: {', '.join(supported_project_types())})",
                 "  project create NAME VERSION",
-                "  project list | show | select NAME | close",
+                "  project list | show | select NAME | close | del NAME",
                 "  project history [OFFSET] | export-history FILE",
                 "  project show-threats-model",
                 "  project select-threat-model ID",

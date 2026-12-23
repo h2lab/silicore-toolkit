@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 
 from silicore_audit.model import AuditProject
@@ -233,3 +234,23 @@ class Projects:
                 if _NAME.fullmatch(path.name) and not path.is_symlink() and path.is_dir()
             )
         )
+
+    def delete(self, name: str) -> None:
+        """Delete a named project and its project-local data.
+
+        Parameters
+        ----------
+        name : str
+            Project name listed by :meth:`list`.
+
+        Raises
+        ------
+        ValueError
+            If the name is invalid, the project is missing, or its directory is a link.
+        OSError
+            If the project data cannot be removed.
+        """
+        directory = self._directory(name)
+        if not directory.is_dir():
+            raise ValueError(f"project not found: {name}")
+        shutil.rmtree(directory)
