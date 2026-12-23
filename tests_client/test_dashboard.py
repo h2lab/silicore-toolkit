@@ -100,6 +100,13 @@ async def _respond(websocket: ServerConnection, request: dict[str, Any]) -> None
         }
     elif method == "toolkit.help":
         params = {"commands": _TOOLKIT_HELP}
+    elif method == "toolkit.commands":
+        params = {
+            "commands": [
+                {"name": command["name"], "summary": command["summary"]}
+                for command in _TOOLKIT_HELP
+            ]
+        }
     elif method == "missing":
         error = {"code": -32601, "message": "Method not found"}
     elif method == "logs.subscribe":
@@ -323,45 +330,47 @@ def test_quit_commands_only_stop_the_server_when_all_is_requested() -> None:
 
 
 def test_help_lists_client_toolkit_gdb_and_selected_ocd_manual() -> None:
-    """Help includes client commands, server-provided toolkit help, and OCD manuals."""
+    """Bare help lists command names and summaries without argument details."""
     pyocd_help = "\n".join(paragraph.plain for paragraph in _help_text("pyocd", _TOOLKIT_HELP))
     openocd_help = "\n".join(paragraph.plain for paragraph in _help_text("openocd"))
 
     for expected in (
         "help",
         "history",
-        "upload FILE",
-        "ls            List only the server workspace",
-        "erase FILE",
-        "Agent use requires auditor approval",
-        "project <path> <type>",
-        "types: camelot",
-        "project /path/to/sample-project camelot",
-        "local source root and artifact digests",
-        "use /new in the agent input",
-        "audit [FILE]",
-        "unavailable parts include a reason",
-        "audit audit.json",
-        "local export is not masked",
-        "audit does not update an existing agent session",
-        "quit --all",
+        "upload",
+        "ls",
+        "erase",
+        "project",
+        "audit",
+        "quit",
         "lscpu",
-        "Display the CPU report",
-        "rtos showsched <num>",
-        "memmap discover --verify",
-        "Candidates are not physical capacities.",
-        "<path> is resolved by GDB.",
-        "gdb XXX",
-        "monitor XXX",
+        "Identify the core.",
+        "rtos",
+        "gdb",
+        "monitor",
         "https://sourceware.org/gdb/current/onlinedocs/gdb.html/",
     ):
         assert expected in pyocd_help
     assert "https://pyocd.io/docs/" in pyocd_help
     assert "https://openocd.org/doc/html/" in openocd_help
-    assert "not connected" in openocd_help
-    assert "ls [DIR]" not in pyocd_help
-    assert "project <path> <type>" in openocd_help
-    assert "audit [FILE]" in openocd_help
+    assert "memmap discover --verify" not in pyocd_help
+    assert "rtos showsched <num>" not in pyocd_help
+    assert "upload FILE" not in pyocd_help
+
+
+def test_help_command_name_shows_full_details() -> None:
+    """A named help request includes toolkit usage and client argument details."""
+    memmap_help = "\n".join(
+        paragraph.plain for paragraph in _help_text("pyocd", _TOOLKIT_HELP, "memmap")
+    )
+    project_help = "\n".join(
+        paragraph.plain for paragraph in _help_text("pyocd", _TOOLKIT_HELP, "project")
+    )
+
+    assert "memmap discover --verify" in memmap_help
+    assert "Candidates are not physical capacities." in memmap_help
+    assert "project --firmware-import KIND COMPONENT ARTIFACT" in project_help
+    assert "project --reload NAME" in project_help
 
 
 def test_client_upload_uses_a_dedicated_rpc(tmp_path: Path) -> None:
@@ -572,10 +581,11 @@ def test_help_command_is_handled_locally() -> None:
 
     methods, rendered = asyncio.run(exercise())
 
-    assert "toolkit.help" in methods
-    assert "project <path> <type>" in rendered
-    assert "audit [FILE]" in rendered
-    assert "rtos showsched <num>" in rendered
+    assert "toolkit.commands" in methods
+    assert "project" in rendered
+    assert "audit" in rendered
+    assert "rtos" in rendered
+    assert "rtos showsched <num>" not in rendered
 
 
 @pytest.mark.parametrize("size", [(150, 48), (80, 40)])
