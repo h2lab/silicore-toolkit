@@ -369,6 +369,60 @@ views, audit records and agent summaries. Absence of a function, call, path or
 reference does not establish its absence from the firmware or live target.
 To test the provider, run `tox -e angr`.
 
+### Triton dynamic trace
+
+Install the optional dynamic-analysis engine with
+`pip install 'silicore-toolkit[triton]'`. The `triton-library` package is the
+Triton binary-analysis library, not the unrelated GPU compiler package named
+`triton`. The current release is a prerelease; platform and Python wheels are
+limited, so an unavailable distribution must be installed from the Triton
+project's sources.
+
+`firmware analyze IMAGE_ID --dynamic` starts a bounded Cortex-M Thumb
+emulation and taint trace, independently of the selected static provider. It
+does not run instructions on the target. For an offline trace, supply the
+complete explicit register state as repeated `--register NAME=VALUE`
+arguments: `r0` through `r12`, `sp`, `lr`, `pc`, and `xpsr`. Supply concrete
+data bytes with repeated `--memory 0xADDRESS:HEXBYTES`, and optionally select
+`--max-steps N` (1 to 1024, default 256). For example, an offline trace with a
+four-byte input at `0x20000000` can use `--memory 0x20000000:01020304`;
+the required register values must come from the scenario being modeled.
+
+Alternatively, on a connected and stopped Cortex-M target:
+
+```text
+firmware analyze IMAGE_ID --dynamic --target --memory 0x20000000:100 --max-steps 256
+```
+
+In target mode each memory argument is `0xADDRESS:HEXLENGTH`, so `100`
+requests 256 bytes. Only the explicitly listed ranges are read, at most
+4096 bytes in total. The command captures the CPU registers and rechecks the
+selected context, target status and register values; this is not an atomic
+snapshot and cannot exclude changes such as DMA. No peripheral is read
+implicitly. Even explicitly requested MMIO reads may clear status bits or
+consume FIFO data. Inspect and approve each range before use. The loaded
+firmware is not automatically verified against target memory.
+
+All explicitly supplied or captured data bytes are taint sources; firmware
+bytes and initial CPU registers are not. SVD register matches and saved
+memory-map discovery are historical context, not permission to read the
+device. Unknown values, unsupported instructions and execution bounds limit
+the trace; consult its recorded stop reason and limitations. Absence of a
+taint or access is not proof of absence on hardware.
+
+Results, including the initial concrete state, are saved as private
+content-addressed `analysis/triton-dynamic-*.json` files in the selected
+firmware workspace. A named project uses its own firmware workspace and records
+manual operation summaries in its journal. Treat these files as sensitive.
+With a project selected, successful `memmap discover` and `memmap probe`
+operations also save a historical discovery snapshot for later traces.
+The `firmware_dynamic` LLM tool runs the same trace and requires auditor
+approval; target-mode reads remain subject to local register and memory
+restrictions. The tool returns a summary rather than the captured state.
+Its summary includes instruction and tainted-instruction counts; detailed
+traces and captured values remain in the local result file.
+Test the integration with `tox -e triton`.
+
 ### Reverse with SVD correlation
 
 `firmware reverse IMAGE_ID` works offline without a board or pyGdbServer. It

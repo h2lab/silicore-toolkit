@@ -246,6 +246,7 @@ class AgentController:
         analysis_provider: AnalysisProvider | None = None,
         saved_project: Callable[[], SavedProject | None] | None = None,
         elf_selected: Callable[[], str | None] | None = None,
+        local_svd: Callable[[], tuple[Path, str] | None] | None = None,
     ) -> None:
         """Bind the provider to the server transport and the auditor interface."""
         self._settings = settings
@@ -255,6 +256,7 @@ class AgentController:
         self._analysis_provider = analysis_provider
         self._saved_project = saved_project
         self._elf_selected = elf_selected
+        self._local_svd = local_svd
         self._approver = approver
         self._sink = sink
         self._session_ids = session_ids
@@ -702,6 +704,8 @@ class AgentController:
                 metrics=metrics,
                 firmware_workspace=self._firmware_workspace,
                 analysis_provider=self._analysis_provider,
+                saved_project=saved_project,
+                local_svd=self._local_svd,
                 store=store,
             )
             self._orchestrator = AgentOrchestrator(

@@ -66,6 +66,21 @@ def _prohibited(start: int = 0x1000, end: int = 0x1010) -> MemoryRegion:
     return MemoryRegion(start, end, "protected", "auditor", "Device control")
 
 
+def test_dynamic_target_capture_respects_underlying_read_restrictions() -> None:
+    call = ToolCall(
+        "dynamic",
+        "firmware_dynamic",
+        {"image_id": "image-1", "mode": "target", "memory": ["0x1000:10"]},
+    )
+    enabled = ProtectionPolicy(firmware_enabled=True)
+    assert enabled.evaluate(_plan(call), _context()).outcome is PolicyOutcome.REQUIRE_APPROVAL
+    for denied in ("memory_read", "register_values", "svd_peripherals"):
+        policy = ProtectionPolicy(firmware_enabled=True, denied_tools=(denied,))
+        assert policy.evaluate(_plan(call), _context()).outcome is PolicyOutcome.DENY
+    policy = ProtectionPolicy(firmware_enabled=True, denied_memory=(_prohibited(),))
+    assert policy.evaluate(_plan(call), _context()).outcome is PolicyOutcome.DENY
+
+
 def test_product_observation_requires_approval_and_respects_prohibition() -> None:
     call = ToolCall("observation", "audit_observation", {"record_id": 3})
     assert (

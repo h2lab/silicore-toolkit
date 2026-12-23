@@ -16,6 +16,7 @@ import struct
 import subprocess
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 from elftools.elf.elffile import ELFFile
@@ -1959,6 +1960,42 @@ def test_firmware_analyze_command_runs_offline_and_persists_provider_result(
     assert json.loads(analysis_path.read_text(encoding="utf-8"))["provider"] == "fixture"
     output = [call.args[0] for call in app._append_output.call_args_list]
     assert any("Analyzed" in line and "1 function(s)" in line for line in output)
+
+
+def test_firmware_analyze_dynamic_dispatches_explicit_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from silicore_dashboard.analysis import dynamic_request
+
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = _raw_image(workspace, tmp_path)
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234", firmware_workspace=workspace.root)
+    app._append_output = Mock()
+    received: list[JsonObject] = []
+
+    async def run(
+        image: FirmwareImage, arguments: JsonObject, client: Any, saved: Any, **kwargs: Any
+    ) -> JsonObject:
+        received.append(arguments)
+        return {"image_id": image.image_id, "result": {"status": "bounded", "trace": []}}
+
+    monkeypatch.setattr(dynamic_request, "run_dynamic", run)
+    registers = " ".join(
+        f"--register {name}=0" for name in [*(f"r{i}" for i in range(13)), "sp", "lr", "pc", "xpsr"]
+    )
+    outcome = asyncio.run(
+        app._execute_firmware_command(
+            f"firmware analyze {image.image_id} --dynamic {registers} --memory 0x20000000:0102"
+        )
+    )
+    assert outcome is not None and outcome["summary"] == {
+        "status": "bounded",
+        "instructions": 0,
+        "tainted_instructions": 0,
+        "taint_unavailable": 0,
+    }
+    assert received[0]["memory"] == ["0x20000000:0102"]
+    assert received[0]["mode"] == "offline"
 
 
 def test_firmware_analyze_reports_disabled_provider_in_dashboard(

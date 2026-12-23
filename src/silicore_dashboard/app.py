@@ -132,6 +132,7 @@ from .project_state import (
     project_operation_history,
     record_project_operation,
     saved_review_references_firmware,
+    save_discovery_context,
     save_local_svd,
     save_review,
     save_selected_firmware,
@@ -722,6 +723,7 @@ class SilicoreDashboardApp(App[None]):
                 analysis_provider=self._analysis_provider,
                 saved_project=lambda: self._saved_project,
                 elf_selected=lambda: self._selected_elf,
+                local_svd=lambda: self._local_svd,
             )
         )
         self._connected = False
@@ -1502,7 +1504,7 @@ class SilicoreDashboardApp(App[None]):
         self._record_audit("manual_start", {"operation_id": operation, "command": command})
         words = command.split(maxsplit=1)
         firmware_command = bool(words) and (
-            words[0].lower() in {"firmware", "svd"}
+            words[0].lower() in {"firmware", "svd", "memmap"}
             or (
                 words[0].lower() == "project"
                 and len(words) > 1
@@ -1607,6 +1609,23 @@ class SilicoreDashboardApp(App[None]):
                 summary.write(Text.from_ansi(part))
         if failed:
             self._append_output(response.get("record", "GDB command failed"), error=True)
+        if (
+            not failed
+            and self._saved_project is not None
+            and command.strip().lower().startswith(("memmap discover", "memmap probe"))
+        ):
+            try:
+                context = await fetch_target_context(self.client)
+                await asyncio.to_thread(save_discovery_context, self._saved_project, context)
+            except (
+                RpcError,
+                ConnectionError,
+                TimeoutError,
+                OSError,
+                ValueError,
+                sqlite3.Error,
+            ) as error:
+                self._append_output(f"Project discovery was not saved: {error}", error=True)
         if command.strip().lower().startswith(("svd load", "svd read")):
             if not failed:
                 self._local_svd = None
@@ -2313,7 +2332,8 @@ class SilicoreDashboardApp(App[None]):
                 "firmware architecture IMAGE_ID [--select ARCH --entry ADDRESS]",
                 "firmware candidates",
                 "firmware dump REGION_INDEX",
-                "firmware analyze IMAGE_ID",
+                "firmware analyze IMAGE_ID [--dynamic [--target] "
+                "[--register NAME=VALUE] [--memory 0xADDRESS:HEX] [--max-steps N]]",
                 "firmware cfg IMAGE_ID",
                 "firmware paths IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]",
                 "firmware check-path IMAGE_ID START ADDRESS... [--register NAME=VALUE] "
@@ -2401,6 +2421,7 @@ class SilicoreDashboardApp(App[None]):
             positionals = _firmware_positionals(words)
             use_selected = (
                 (action in {"cfg", "analyze", "resolve-indirect", "reverse"} and not words)
+                or (action == "analyze" and words and words[0].startswith("--"))
                 or (action == "architecture" and (not words or words[0].startswith("--")))
                 or (action in {"paths", "reachability"} and len(positionals) == 2)
                 or (
@@ -2421,6 +2442,51 @@ class SilicoreDashboardApp(App[None]):
             )
             if use_selected:
                 arguments = [arguments[0], self._selected_firmware, *words]
+        if action == "analyze" and "--dynamic" in arguments:
+            from .analysis.dynamic_request import run_dynamic, summarize_dynamic
+
+            parser = _ElfArgumentParser(prog="firmware analyze", add_help=False)
+            parser.add_argument("image_id")
+            parser.add_argument("--dynamic", action="store_true", required=True)
+            parser.add_argument("--target", action="store_true")
+            parser.add_argument("--register", dest="registers", action="append")
+            parser.add_argument("--memory", action="append")
+            parser.add_argument("--max-steps", type=int)
+            options = parser.parse_args(arguments[1:])
+            if options.target and not self._connected:
+                raise AnalysisError("target mode requires a connected, stopped target")
+            params: JsonObject = {
+                "image_id": options.image_id,
+                "mode": "target" if options.target else "offline",
+            }
+            if options.registers is not None:
+                params["registers"] = options.registers
+            if options.memory is not None:
+                params["memory"] = options.memory
+            if options.max_steps is not None:
+                params["max_steps"] = options.max_steps
+            image = await asyncio.to_thread(
+                self._firmware_workspace.resolve_image, options.image_id
+            )
+            if image is None:
+                raise AnalysisError(f"firmware image not found: {options.image_id}")
+            params["image_id"] = image.image_id
+            prepared = ToolCatalogue(include_firmware=True).prepare(
+                ToolCall("manual-dynamic", "firmware_dynamic", params)
+            )
+            dynamic_outcome = await run_dynamic(
+                image,
+                prepared.tool_call().arguments,
+                self.client,
+                self._saved_project,
+                local_svd=self._local_svd,
+            )
+            dynamic_result = dynamic_outcome.pop("result")
+            if not isinstance(dynamic_result, dict):
+                raise AnalysisError("invalid dynamic analysis result")
+            dynamic_outcome["summary"] = summarize_dynamic(dynamic_result)
+            self._append_output(format_structure(dynamic_outcome))
+            return dynamic_outcome
         if action == "reverse":
             if len(arguments) != 2:
                 raise ValueError("Usage: firmware reverse IMAGE_ID")
@@ -3726,7 +3792,7 @@ def _help_text(
                 "  firmware architecture IMAGE_ID [--select ARCH --entry ADDRESS]",
                 "  firmware candidates",
                 "  firmware dump INDEX",
-                "  firmware analyze IMAGE_ID",
+                "  firmware analyze IMAGE_ID [--dynamic ...]",
                 "  firmware resolve-indirect IMAGE_ID",
                 "  firmware functions IMAGE_ID [FILTER]",
                 "  firmware decompile IMAGE_ID ADDRESS",

@@ -668,6 +668,68 @@ def test_agent_analysis_denial_and_errors_do_not_publish_results(tmp_path: Path)
     asyncio.run(exercise())
 
 
+def test_agent_dynamic_requires_approval_and_returns_only_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from silicore_dashboard.analysis import dynamic_request
+
+    calls: list[JsonObject] = []
+
+    async def run(
+        image: FirmwareImage, arguments: JsonObject, client: Any, saved: Any, context: Any, svd: Any
+    ) -> JsonObject:
+        calls.append(arguments)
+        return {
+            "image_id": image.image_id,
+            "result_file": "trace.json",
+            "result": {
+                "status": "bounded",
+                "initial_state": {"memory": "sensitive"},
+                "trace": [{"tainted": True, "disassembly": "private-code"}],
+            },
+        }
+
+    monkeypatch.setattr(dynamic_request, "run_dynamic", run)
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+        call = ToolCall(
+            "dynamic", "firmware_dynamic", {"image_id": image.image_id, "mode": "target"}
+        )
+
+        async def reject(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=False)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        policy = ProtectionPolicy(firmware_enabled=True)
+        gateway = ToolGateway(
+            RecordingRequester(), policy, approver=reject, firmware_workspace=workspace
+        )
+        with pytest.raises(GatewayError, match="rejected"):
+            await gateway.execute(_plan(call), _context())
+        assert not calls
+        gateway = ToolGateway(
+            RecordingRequester(), policy, approver=approve, firmware_workspace=workspace
+        )
+        (result,) = await gateway.execute(_plan(call), _context())
+        assert not result.is_error
+        assert json.loads(result.content)["result"]["summary"] == {
+            "status": "bounded",
+            "instructions": 1,
+            "tainted_instructions": 1,
+            "taint_unavailable": 0,
+        }
+        assert "sensitive" not in result.content
+        assert "private-code" not in result.content
+
+    asyncio.run(exercise())
+
+
 def test_agent_does_not_publish_when_image_changes_during_analysis(tmp_path: Path) -> None:
     class ChangingProvider(AnalysisRequester):
         def analyze(self, image: FirmwareImage) -> JsonObject:
@@ -1431,7 +1493,9 @@ def test_agent_does_not_disclose_evidence_from_changed_image(tmp_path: Path, cha
         (first,) = await gateway.execute(
             _plan(
                 ToolCall(
-                    "first", "firmware_hardware_evidence", {**base, "view": "references", "limit": 1}
+                    "first",
+                    "firmware_hardware_evidence",
+                    {**base, "view": "references", "limit": 1},
                 )
             ),
             _context(),
@@ -1681,11 +1745,7 @@ def test_camelot_exchange_evidence_is_bound_to_the_analyzed_elf(
     expected_error = (
         "exactly one .svcexchange"
         if bounds == "no_section"
-        else (
-            "requires an executable ELF"
-            if bounds == "pie"
-            else "missing, ambiguous or disagree"
-        )
+        else ("requires an executable ELF" if bounds == "pie" else "missing, ambiguous or disagree")
     )
     if bounds == "matching":
         with elf_path.open("rb") as stream:
@@ -2084,8 +2144,7 @@ def test_allow_routes_through_real_rpc_and_replaces_model_effect_claims() -> Non
 
 def test_svd_peripheral_filter_runs_before_result_truncation() -> None:
     peripherals = [
-        {"name": f"OTHER{i}", "description": "x" * 500, "registers": []}
-        for i in range(150)
+        {"name": f"OTHER{i}", "description": "x" * 500, "registers": []} for i in range(150)
     ]
     rcc = {"name": "RCC", "base_address": 0x46020C00, "registers": [{"name": "RCC_CR"}]}
     response = {"loaded": True, "device": "STM32U5A5", "peripherals": peripherals + [rcc]}
@@ -2169,12 +2228,16 @@ def test_entire_plan_is_validated_before_policy_or_transport(grouped: bool) -> N
     requester = RecordingRequester()
     policy = RecordingPolicy()
     plan = _plan(
-        ToolCall("ok", "target_observe", {"operation": "core"})
-        if grouped
-        else ToolCall("ok", "target_core", {}),
-        ToolCall("bad", "target_inspect", {"operation": "peripheral"})
-        if grouped
-        else ToolCall("bad", "memory_read", {"address": 0, "length": 4097}),
+        (
+            ToolCall("ok", "target_observe", {"operation": "core"})
+            if grouped
+            else ToolCall("ok", "target_core", {})
+        ),
+        (
+            ToolCall("bad", "target_inspect", {"operation": "peripheral"})
+            if grouped
+            else ToolCall("bad", "memory_read", {"address": 0, "length": 4097})
+        ),
     )
     with pytest.raises(ToolValidationError):
         asyncio.run(ToolGateway(requester, policy).execute(plan, _context()))
@@ -2566,8 +2629,7 @@ def test_analyze_address_requires_approval_before_rpc(approved: bool) -> None:
             {"unavailable_reason": "unrecognized memory result"},
         ),
         (
-            'done,memory=[{begin="0x08000000",offset="0x0",end="0x08000003",'
-            'contents="010203"}]',
+            'done,memory=[{begin="0x08000000",offset="0x0",end="0x08000003",' 'contents="010203"}]',
             4,
             {"unavailable_reason": "memory result does not cover the requested range"},
         ),
