@@ -72,6 +72,9 @@ opencode = [
 ghidra = [
     "pyghidra>=3.2,<4",
 ]
+triton = [
+    "triton-library==1.0.0rc4",
+]
 dev = [
     "black",
     "flake8",

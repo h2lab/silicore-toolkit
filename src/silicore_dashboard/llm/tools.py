@@ -683,6 +683,46 @@ _TOOLS = (
 
 _FIRMWARE_TOOLS = (
     _Tool(
+        "firmware_dynamic",
+        "Execute a bounded local Triton Cortex-M trace with taint tracking. Explicitly "
+        "supplied data or approved target captures are taint sources. Target memory reads "
+        "can have side effects. Results are saved in the firmware workspace and may "
+        "contain captured data; emulation is not evidence of live execution.",
+        "local.firmware.dynamic",
+        (ActionEffect.PERSISTENT_CHANGE,),
+        (
+            _Parameter("image_id", "string", "Local firmware image ID.", max_length=36),
+            _Parameter(
+                "mode",
+                "string",
+                "offline or target.",
+                False,
+                default="offline",
+                choices=("offline", "target"),
+            ),
+            _Parameter(
+                "registers",
+                "string_array",
+                "Offline register values NAME=VALUE.",
+                False,
+                max_length=40,
+                max_items=17,
+            ),
+            _Parameter(
+                "memory",
+                "string_array",
+                "Ranges 0xADDRESS:HEXBYTES offline or 0xADDRESS:HEXLENGTH for target capture.",
+                False,
+                max_length=8192,
+                max_items=16,
+            ),
+            _Parameter(
+                "max_steps", "integer", "Maximum instructions.", False, 1, 1024, default=256
+            ),
+        ),
+        timeout=_ANALYSIS_TIMEOUT,
+    ),
+    _Tool(
         "firmware_record_conclusion",
         "Record one unapproved model interpretation for an exact function entry or SVD "
         "peripheral. Obtain the analysis_result_sha256 and, when relevant, svd_sha256 from "
@@ -1534,6 +1574,20 @@ class ToolCatalogue:
         if tool is None:
             raise ToolValidationError(f"unknown tool: {call.name}")
         arguments = tool.arguments(call.arguments)
+        if tool.name == "firmware_dynamic":
+            from silicore_dashboard.analysis.dynamic_request import parse_memory, parse_registers
+            from silicore_dashboard.analysis.provider import AnalysisError
+
+            try:
+                target = arguments.get("mode") == "target"
+                parse_memory(arguments.get("memory", []), target=target)
+                if target:
+                    if arguments.get("registers", []):
+                        raise AnalysisError("target mode does not accept supplied registers")
+                else:
+                    parse_registers(arguments.get("registers", []))
+            except AnalysisError as error:
+                raise ToolValidationError(str(error)) from error
         if tool.name in (
             "memory_read",
             "svd_read_register",
@@ -1727,6 +1781,9 @@ class ToolCatalogue:
         timeout = arguments["timeout"]
         if not isinstance(timeout, (int, float)):
             raise ToolValidationError("timeout must be a number")
+        effects = tool.effects
+        if tool.name == "firmware_dynamic" and arguments.get("mode") == "target":
+            effects = (*effects, ActionEffect.READ_MEMORY)
         return PreparedCall(
             call.call_id,
             tool.name,
@@ -1734,7 +1791,7 @@ class ToolCatalogue:
             tool.method,
             json.dumps(params, sort_keys=True, allow_nan=False),
             float(timeout),
-            tool.effects,
+            effects,
         )
 
 

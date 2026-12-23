@@ -31,6 +31,7 @@ from silicore_dashboard.analysis import (
 from silicore_dashboard.analysis.provider import save_cfg_result
 from silicore_dashboard.metrics import MetricSpan, MetricsRecorder, MetricValue
 from silicore_dashboard.firmware import FirmwareWorkspace, decode_dump_candidates
+from silicore_dashboard.projects import SavedProject
 from silicore_dashboard.rpc import RpcError
 from silicore_dashboard.reverse import validate_cfg_results
 from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_workspace_file
@@ -387,6 +388,8 @@ class ToolGateway:
         metrics: MetricsRecorder | None = None,
         firmware_workspace: FirmwareWorkspace | None = None,
         analysis_provider: AnalysisProvider | None = None,
+        saved_project: SavedProject | None = None,
+        local_svd: Callable[[], tuple[Path, str] | None] | None = None,
         store: ContextStore | None = None,
     ) -> None:
         """Bind transport, policy and an optional auditor UI with a finite deadline.
@@ -419,6 +422,8 @@ class ToolGateway:
         self._skills = skills
         self._firmware_workspace = firmware_workspace
         self._analysis_provider = analysis_provider
+        self._saved_project = saved_project
+        self._local_svd = local_svd
         self._store = store
         self._firmware_candidates: _FirmwareCandidates | None = None
         self._catalogue = ToolCatalogue(
@@ -867,6 +872,7 @@ class ToolGateway:
                     }
                     if call.name in (
                         "firmware_list",
+                        "firmware_dynamic",
                         "firmware_record_conclusion",
                         "firmware_hardware_evidence",
                         "firmware_dump_candidates",
@@ -1510,6 +1516,32 @@ class ToolGateway:
                 ],
                 "next_offset": next_offset if next_offset < len(images) else None,
             }
+        if call.name == "firmware_dynamic":
+            from silicore_dashboard.analysis.dynamic_request import run_dynamic, summarize_dynamic
+
+            if self._project_current is not None and not self._project_current():
+                raise AnalysisError("project changed; open a new agent session")
+            arguments = call.tool_call().arguments
+            image_id = arguments["image_id"]
+            if not isinstance(image_id, str):
+                raise AnalysisError("invalid firmware image ID")
+            image = await asyncio.to_thread(workspace.get_image, image_id)
+            if image is None:
+                raise AnalysisError(f"firmware image not found: {image_id}")
+            svd = self._local_svd() if self._local_svd is not None else None
+            outcome = await asyncio.wait_for(
+                run_dynamic(image, arguments, self._client, self._saved_project, context, svd),
+                timeout=call.timeout,
+            )
+            if self._project_current is not None and not self._project_current():
+                raise AnalysisError("project changed during dynamic analysis")
+            if self._local_svd is not None and self._local_svd() != svd:
+                raise AnalysisError("local SVD selection changed during dynamic analysis")
+            result = outcome.pop("result")
+            if not isinstance(result, dict):
+                raise AnalysisError("invalid dynamic analysis result")
+            outcome["summary"] = summarize_dynamic(result)
+            return outcome
         if call.name in (
             "firmware_analyze",
             "firmware_cfg",

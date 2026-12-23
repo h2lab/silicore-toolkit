@@ -408,6 +408,38 @@ class ProtectionPolicy:
                 PolicyOutcome.REQUIRE_APPROVAL,
                 reasons,
             )
+        if call.name == "firmware_dynamic":
+            arguments = call.tool_call().arguments
+            dynamic_reasons = [
+                "runs local emulation and persists captured data and firmware-derived evidence",
+                "the trace describes a modeled execution, not observed live execution",
+                "a timed-out operation may continue writing its result",
+            ]
+            if arguments.get("mode") == "target":
+                if self._denied_tools & {"memory_read", "register_values", "diagnostic_registers"}:
+                    return PolicyDecision(
+                        PolicyOutcome.DENY, ("underlying target reads are prohibited",)
+                    )
+                if "svd_peripherals" in self._denied_tools and context.svd_file.value is not None:
+                    return PolicyDecision(
+                        PolicyOutcome.DENY, ("underlying target SVD metadata is prohibited",)
+                    )
+                from silicore_dashboard.analysis.dynamic_request import parse_memory
+
+                for address, length in parse_memory(arguments.get("memory", []), target=True):
+                    if not isinstance(length, int):
+                        return PolicyDecision(PolicyOutcome.DENY, ("invalid target range",))
+                    for region in self._denied_memory:
+                        if address < region.end and region.start < address + length:
+                            return PolicyDecision(
+                                PolicyOutcome.DENY,
+                                (f"read overlaps locally prohibited range: {_describe(region)}",),
+                            )
+                    dynamic_reasons.append(
+                        f"reads [0x{address:x}, 0x{address + length:x}) from target"
+                    )
+                dynamic_reasons.append("target reads may have MMIO side effects")
+            return PolicyDecision(PolicyOutcome.REQUIRE_APPROVAL, tuple(dynamic_reasons))
         if call.name in {"firmware_analyze", "firmware_cfg"}:
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,

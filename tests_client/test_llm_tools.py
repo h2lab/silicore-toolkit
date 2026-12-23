@@ -227,6 +227,30 @@ def test_firmware_analysis_tools_require_an_enabled_provider() -> None:
         catalogue.prepare(ToolCall("d", "firmware_decompile", {**arguments, "address": "-1"}))
 
 
+def test_dynamic_tool_is_independent_of_static_provider_and_validates_capture() -> None:
+    catalogue = ToolCatalogue(include_firmware=True)
+    assert "firmware_dynamic" in {item.name for item in catalogue.definitions(black_box=True)}
+    assert "firmware_dynamic" not in {item.name for item in ToolCatalogue().definitions()}
+    prepared = catalogue.prepare(
+        ToolCall(
+            "dynamic",
+            "firmware_dynamic",
+            {"image_id": "image-1", "mode": "target", "memory": ["0x1000:10"]},
+        )
+    )
+    assert ActionEffect.READ_MEMORY in prepared.effects
+    with pytest.raises(ToolValidationError):
+        catalogue.prepare(ToolCall("dynamic", "firmware_dynamic", {"image_id": "image-1"}))
+    with pytest.raises(ToolValidationError):
+        catalogue.prepare(
+            ToolCall(
+                "dynamic",
+                "firmware_dynamic",
+                {"image_id": "image-1", "mode": "target", "memory": ["0xffffffff:10"]},
+            )
+        )
+
+
 @pytest.mark.parametrize("black_box", [False, True])
 def test_advertised_evidence_and_byte_order_guidance(black_box: bool) -> None:
     definitions = ToolCatalogue(include_knowledge=True).definitions(black_box=black_box)
@@ -256,9 +280,7 @@ def test_black_box_catalogue_reduces_schemas_without_removing_optional_tools() -
     assert Draft202012Validator(schemas["target_inspect"]).is_valid(
         {"operation": "peripheral", "peripheral": "RCC"}
     )
-    assert not Draft202012Validator(schemas["target_inspect"]).is_valid(
-        {"operation": "peripheral"}
-    )
+    assert not Draft202012Validator(schemas["target_inspect"]).is_valid({"operation": "peripheral"})
     assert not Draft202012Validator(schemas["target_inspect"]).is_valid(
         {"operation": "register_values", "peripheral": "RCC"}
     )

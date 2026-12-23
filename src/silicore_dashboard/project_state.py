@@ -4,7 +4,7 @@
 """Persistent, project-local firmware and SVD review state."""
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
@@ -18,6 +18,8 @@ from silicore_analysis import HardwareRuleSet, MemoryReference
 from .analysis.provider import _write_immutable_result
 from .firmware import FirmwareWorkspace
 from .llm.contracts import JsonObject, JsonValue
+from .llm.context import parse_target_context
+from .llm.contracts import TargetContext
 from .llm.firmware_evidence import validate_svd_snapshot
 from .llm.skills.loader import parse_hardware_rules
 from .projects import SavedProject, _validate_project_identity
@@ -68,6 +70,38 @@ def _write(saved: SavedProject, key: str, value: JsonObject) -> None:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (key, encoded),
             )
+
+
+def save_discovery_context(saved: SavedProject, context: TargetContext) -> None:
+    """Save a target discovery snapshot as historical project evidence.
+
+    Parameters
+    ----------
+    saved : SavedProject
+        Project receiving the snapshot.
+    context : TargetContext
+        Validated target and memory-map context.
+    """
+    value = json.loads(json.dumps(asdict(context)))
+    parse_target_context(value)
+    _write(saved, "target_context", value)
+
+
+def load_discovery_context(saved: SavedProject) -> TargetContext | None:
+    """Restore historical discovery, not an active target connection.
+
+    Parameters
+    ----------
+    saved : SavedProject
+        Project whose snapshot is requested.
+
+    Returns
+    -------
+    TargetContext or None
+        Stored discovery or None when no snapshot exists.
+    """
+    value = _read(saved, "target_context")
+    return None if value is None else parse_target_context(value)
 
 
 def record_project_operation(
