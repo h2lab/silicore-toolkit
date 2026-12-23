@@ -361,6 +361,65 @@ def test_offline_reverse_recovers_concrete_cortex_m_mmio(tmp_path: Path) -> None
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_offline_reverse_reports_blocks_outside_their_function(
+    tmp_path: Path, position: str
+) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(
+        struct.pack("<II", 0x20002000, 0x08000009)
+        + bytes.fromhex("02480121016041607047000000000048")
+    )
+    svd = tmp_path / "device.svd"
+    svd.write_text(
+        "<device><name>STM32Test</name><peripherals><peripheral><name>GPIOA</name>"
+        "<baseAddress>0x48000000</baseAddress><registers><register><name>MODER</name>"
+        "<addressOffset>0</addressOffset><size>32</size></register>"
+        "</registers></peripheral></peripherals></device>"
+    )
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(source, 0x08000000)
+    select_raw_architecture(image, "cortex-m", 0x08000009)
+    provider = AngrProvider()
+    result = json.loads(json.dumps(provider.analyze(image)))
+    reset = next(item for item in result["functions"] if item["start"] == 0x08000008)
+    if position == "before":
+        owner = {
+            **reset,
+            "start": reset["end"] + 4,
+            "end": reset["end"] + 6,
+            "name": "other_function",
+            "instructions": [],
+            "calls": [],
+            "basic_blocks": [reset["basic_blocks"][0]],
+        }
+        result["functions"].append(owner)
+    else:
+        owner = next(item for item in result["functions"] if item["start"] == 0x08000000)
+        owner["basic_blocks"].append(reset["basic_blocks"][0])
+    save_analysis_result(image, provider.provider_id, result)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+
+    async def run() -> None:
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command(f'svd read "{svd}"')
+            reverse = await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+            assert reverse is not None and reverse["mmio_mappings"] >= 1
+            assert any("outside function" in item for item in reverse["limitations"])
+            assert any("BlockOutsideFunction: 1" in item for item in reverse["limitations"])
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            await pilot.pause()
+            panel = app.query_one(ReversePanel)
+            assert panel._snapshot is not None
+            assert app.query_one("#reverse-call-tree", Tree).root.children
+
+    asyncio.run(run())
+
+
 def test_offline_reverse_real_dump_without_svd(tmp_path: Path) -> None:
     data = struct.pack("<II", 0x20002000, 0x08000009) + bytes.fromhex("00207047")
     candidate = {**_candidate(), "end": 0x08000000 + len(data)}

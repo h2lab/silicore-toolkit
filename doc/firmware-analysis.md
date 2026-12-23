@@ -384,7 +384,8 @@ initial registers and memory and an empty Thumb IT state; it does not follow
 state between blocks. A simulation or Claripy error makes the affected block
 incomplete; scanning continues with the remaining blocks. Failure counts and
 types, limits and assumptions are reported, so the resulting MMIO evidence
-must be treated as partial.
+must be treated as partial. Blocks outside their declared function range are
+skipped rather than attributing their references to the wrong function.
 The additional references are recomputed for the review, not added to the
 saved analysis.
 

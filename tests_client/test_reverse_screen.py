@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -35,6 +36,7 @@ from silicore_dashboard.firmware import FirmwareImage, FirmwareWorkspace, firmwa
 from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, ToolCall, ToolResult
 from silicore_dashboard.llm.orchestrator import AgentPlan, AgentToolResults
 from silicore_dashboard.llm.skills import SkillError
+import silicore_dashboard.llm.skills.loader as skills_loader
 from silicore_dashboard.llm.store import ContextStore, EntryKind, FirmwareConclusionDraft
 from silicore_dashboard.reverse import (
     approve_proposal,
@@ -291,11 +293,24 @@ def test_firmware_tab_shows_commands_until_reverse_is_loaded(
 
 
 @pytest.mark.parametrize("size", [(160, 55), (80, 24)])
+@pytest.mark.parametrize("editable_install", [False, True])
 def test_offline_firmware_reverse_uses_loaded_svd_and_renders_call_tree(
     review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
     size: tuple[int, int],
+    editable_install: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    workspace, image, svd, _ = review
+    workspace, image, svd, skills = review
+    if editable_install:
+        root = skills.parent
+        metadata = json.dumps({"url": root.as_uri(), "dir_info": {"editable": True}})
+        package = SimpleNamespace(files=(), read_text=lambda _: metadata)
+        monkeypatch.setattr(skills_loader, "distribution", lambda _: package)
+        monkeypatch.setattr(
+            skills_loader,
+            "__file__",
+            str(root / "src/silicore_dashboard/llm/skills/loader.py"),
+        )
     provider = Mock(spec_set=["provider_id", "analyze"])
     provider.provider_id = "fixture"
     provider.analyze.side_effect = AssertionError("existing analysis should be reused")
@@ -683,17 +698,25 @@ def test_reverse_reports_unavailable_naming_rules(
     app = SilicoreDashboardApp(
         "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
     )
-    app._append_output = Mock()
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
 
     async def exercise() -> None:
-        await app.execute_command(f'svd read "{svd}"')
-        result = await app._execute_firmware_command(f"firmware reverse {image.image_id}")
-        assert result is not None
-        assert result["mmio_mappings"] == 2
-        assert any(
-            "Hardware naming rules unavailable" in call.args[0]
-            for call in app._append_output.call_args_list
-        )
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command(f'svd read "{svd}"')
+            result = await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+            assert result is not None
+            assert result["mmio_mappings"] == 2
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            await pilot.pause()
+            panel = app.query_one(ReversePanel)
+            assert panel._snapshot is not None and panel._snapshot.profile is not None
+            assert app.query_one("#reverse-call-tree", Tree).root.children
+            assert not app.query_one("#reverse-empty", Static).display
+            output = "\n".join(
+                line.text for line in app.query_one("#command-output", RichLog).lines
+            )
+            assert "Hardware naming rules unavailable" in output
 
     asyncio.run(exercise())
 

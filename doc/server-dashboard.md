@@ -263,8 +263,9 @@ Cortex-M vector-table candidate, or an unknown entry. Expanding nodes shows
 known calls, with explicit cycle and depth limits. Hardware-derived names are
 proposals marked with confidence and their original function names; they do
 not overwrite approved names. Recognition uses bundled hardware rules, or the
-configured skills directory. If bundled rules are unavailable, the dashboard
-reports this and still performs MMIO correlation.
+configured skills directory, even without an LLM. Editable installations use
+the rules in their source tree. If rules are unavailable, the dashboard reports
+this and still performs MMIO correlation.
 
 Before a reverse is loaded, the tab instead displays the acquisition,
 selection, SVD loading and reverse commands. To navigate the tree, press Tab

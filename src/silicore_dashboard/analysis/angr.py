@@ -132,6 +132,13 @@ class AngrProvider:
                     if scanned >= limit:
                         break
                     scanned += 1
+                    if block.start < function.start or block.end > function.end:
+                        failure_types["BlockOutsideFunction"] += 1
+                        failures.append(
+                            f"{block.start:#x}: block outside function "
+                            f"{function.start:#x}-{function.end:#x}"
+                        )
+                        continue
                     if block.end - block.start > 4096:
                         failures.append(f"{block.start:#x}: block exceeds 4096 bytes")
                         continue
