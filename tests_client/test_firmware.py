@@ -269,6 +269,33 @@ def test_firmware_selection_uses_stable_identity_and_preserves_explicit_override
     asyncio.run(run())
 
 
+def test_firmware_del_removes_image_and_retains_its_index(tmp_path: Path) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(b"firmware")
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    image = workspace.import_image(source, 0x1000)
+    index = dict((item.image_id, number) for number, item in workspace.indexed_images())[
+        image.image_id
+    ]
+    (image.directory / "analysis").mkdir()
+    (image.directory / "analysis" / "result.json").write_text("{}")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1234", firmware_workspace=workspace.root)
+    app._append_output = Mock()
+
+    result = asyncio.run(app._execute_firmware_command(f"firmware del {index}"))
+
+    assert result == {"image_id": image.image_id, "deleted": True}
+    assert not image.directory.exists()
+    assert workspace.resolve_image(str(index)) is None
+    next_image = workspace.import_image(source, 0x2000)
+    assert (
+        dict((item.image_id, number) for number, item in workspace.indexed_images())[
+            next_image.image_id
+        ]
+        > index
+    )
+
+
 def test_firmware_list_shows_dump_source_identity(tmp_path: Path) -> None:
     workspace = FirmwareWorkspace(tmp_path / "workspace")
     image = asyncio.run(

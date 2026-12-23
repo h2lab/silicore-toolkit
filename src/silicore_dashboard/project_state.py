@@ -199,6 +199,73 @@ def save_selected_firmware(saved: SavedProject, image_id: str) -> None:
     _write(saved, "firmware", {"image_id": image_id})
 
 
+def clear_selected_firmware(saved: SavedProject, image_id: str) -> None:
+    """Clear the selected firmware when it is the image being removed.
+
+    Parameters
+    ----------
+    saved : SavedProject
+        Project whose selected firmware state is updated.
+    image_id : str
+        Identifier of the firmware image being removed.
+
+    Raises
+    ------
+    ValueError
+        If the project identity or saved firmware state is invalid.
+    sqlite3.Error
+        If the project database cannot be updated.
+    """
+    with closing(sqlite3.connect(saved.database.absolute().as_uri() + "?mode=rw", uri=True)) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            _validate_project_identity(db, saved)
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_STATE,)
+            ).fetchone():
+                return
+            row = db.execute(f"SELECT value FROM {_STATE} WHERE key='firmware'").fetchone()
+            if row is None:
+                return
+            try:
+                value = json.loads(row[0])
+            except (TypeError, ValueError) as error:
+                raise ValueError("invalid project firmware state") from error
+            if isinstance(value, dict) and value.get("image_id") == image_id:
+                db.execute(f"DELETE FROM {_STATE} WHERE key='firmware'")
+
+
+def saved_review_references_firmware(saved: SavedProject, image_id: str) -> bool:
+    """Return whether the project's saved reverse review references an image.
+
+    Parameters
+    ----------
+    saved : SavedProject
+        Project whose saved review is inspected.
+    image_id : str
+        Exact firmware image identifier.
+
+    Returns
+    -------
+    bool
+        Whether the saved review refers to the image.
+
+    Raises
+    ------
+    ValueError
+        If the project identity or saved review is invalid.
+    sqlite3.Error
+        If the project database cannot be read.
+    """
+    value = _read(saved, "reverse")
+    if value is None:
+        return False
+    image_reference: object = value.get("image_id") if isinstance(value, dict) else None
+    if not isinstance(image_reference, str):
+        raise ValueError("invalid saved reverse")
+    return image_reference == image_id
+
+
 def load_selected_firmware(saved: SavedProject) -> str | None:
     """Restore the selected firmware, rejecting missing or invalid images."""
     value = _read(saved, "firmware")

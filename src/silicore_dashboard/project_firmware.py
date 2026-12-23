@@ -169,6 +169,33 @@ def _records(project: SavedProject) -> list[JsonObject]:
     ]
 
 
+def project_references_firmware(project: SavedProject, image_id: str) -> bool:
+    """Return whether a saved project association references a firmware image.
+
+    Parameters
+    ----------
+    project : SavedProject
+        Project whose association journal is checked.
+    image_id : str
+        Exact firmware image identifier.
+
+    Returns
+    -------
+    bool
+        Whether any persisted association references the image.
+
+    Raises
+    ------
+    ValueError
+        If the project identity or association journal is invalid.
+    OSError
+        If the project database cannot be read.
+    sqlite3.Error
+        If the project database query fails.
+    """
+    return any(record["image_id"] == image_id for record in _records(project))
+
+
 def project_firmware_inventory(project: SavedProject) -> JsonObject:
     """Return executable candidates and revalidated historical associations.
 

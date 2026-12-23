@@ -290,6 +290,35 @@ def test_named_project_rejects_unsafe_names(tmp_path: Path, name: str) -> None:
         Projects(tmp_path / "projects").load(name)
 
 
+def test_project_del_removes_active_project_and_its_firmware(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "source"
+    _make_project(root)
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    from silicore_dashboard.audit import ProjectContext
+
+    projects = Projects(tmp_path / "projects")
+    saved = projects.create("device", "1", ProjectContext.from_loaded(loaded, "now"))
+    firmware = saved.firmware / "test.bin"
+    firmware.write_bytes(b"project firmware")
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+    app._projects = projects
+
+    async def delete_active_project() -> None:
+        await app._manage_project(["--load", "device"])
+        result = await app._manage_project(["del", "device"])
+
+        assert result == "Deleted project device and its local data."
+        assert app._saved_project is None
+        assert not saved.directory.exists()
+        assert not firmware.exists()
+        assert app._firmware_workspace.root == app._standalone_workspace
+
+    asyncio.run(delete_active_project())
+
+
 def test_removed_product_import_reports_usage_offline(tmp_path: Path) -> None:
     app = SilicoreDashboardApp("ws://127.0.0.1:1")
     app._append_output = Mock()

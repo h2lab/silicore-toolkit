@@ -143,6 +143,11 @@ a command or agent request selects **Output** so
 its response remains visible. `--firmware-workspace DIR` selects the local
 workspace until a named project is selected; a selected project uses its own
 `firmware/` directory.
+Use `firmware del IMAGE_ID` to remove one image and its saved analyses and
+artifacts. An image referenced by the selected project's firmware association
+or saved reverse review cannot be removed. Use `project del NAME` to remove a
+named project and all of its project-local data, including its firmware
+workspace; deleting the active project closes it first.
 
 ### Example: capture a target's declared Flash
 
