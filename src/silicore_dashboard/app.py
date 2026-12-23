@@ -4,6 +4,7 @@
 """Textual dashboard for a remote pyGdbServer session."""
 
 import asyncio
+import argparse
 import base64
 from dataclasses import asdict
 import hashlib
@@ -11,7 +12,7 @@ import json
 from pathlib import Path
 import shlex
 import sqlite3
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 from uuid import uuid4
 
 from rich.text import Text
@@ -71,9 +72,10 @@ from .firmware import (
 )
 from .llm.approval import ApprovalRequest, ApprovalResponse
 from .llm.approval_panel import ApprovalPanel
-from .llm.contracts import JsonObject, JsonValue
+from .llm.contracts import JsonObject, JsonValue, ToolCall
 from .llm.controller import AgentController, AgentSettings, OpenedSession
 from .llm.project.elf import ElfError, ElfInspector
+from .llm.tools import ToolCatalogue
 from .llm.firmware_evidence import load_firmware_analysis
 from .llm.orchestrator import (
     AgentEvent,
@@ -143,6 +145,102 @@ _AGENT_HELP = (
     ("/end", "Cancel any request and close the session."),
     ("/help", "Show these agent commands."),
 )
+
+_ELF_HELP = (
+    "elf list",
+    "elf select PROJECT_RELATIVE_ELF_PATH",
+    "elf inspect",
+    "elf sections [--offset N] [--limit N]",
+    "elf symbols [--table NAME] [--offset N] [--limit N]",
+    "elf symbol-lookup SYMBOL [--table NAME] [--offset N] [--limit N]",
+    "elf address-lookup ADDRESS [--table NAME] [--offset N] [--limit N]",
+    "elf relocations [--section NAME] [--offset N] [--limit N]",
+    "elf memory-map [--offset N] [--limit N]",
+    "elf function-disassemble FUNCTION [--table NAME] [--offset N] [--max-bytes N]",
+    "elf investigate-function FUNCTION [--table NAME] [--caller-depth N] [--callee-depth N] "
+    "[--no-callers] [--no-source] [--no-disassembly] [--no-hardware-access]",
+    "Analysis is local and static; results describe the build artifact, not the target.",
+    "Function investigation includes DWARF locations, but not source text or target observations.",
+)
+
+_ELF_COMMAND_TOOLS = {
+    "inspect": "elf_inspect",
+    "sections": "elf_sections",
+    "symbols": "elf_symbols",
+    "symbol-lookup": "elf_symbol_lookup",
+    "address-lookup": "elf_address_lookup",
+    "relocations": "elf_relocations",
+    "memory-map": "elf_memory_map",
+    "function-disassemble": "elf_function_disassemble",
+    "investigate-function": "investigate_function",
+}
+
+
+class _ElfArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise ValueError(f"{self.prog}: {message}")
+
+
+def _elf_arguments(action: str, words: list[str]) -> JsonObject:
+    """Parse CLI arguments before applying the shared ELF tool validation."""
+    parser = _ElfArgumentParser(prog=f"elf {action}", add_help=False)
+    if action in {
+        "symbol-lookup",
+        "address-lookup",
+        "function-disassemble",
+        "investigate-function",
+    }:
+        parser.add_argument(
+            {
+                "symbol-lookup": "symbol",
+                "address-lookup": "address",
+                "function-disassemble": "function",
+                "investigate-function": "function",
+            }[action]
+        )
+    if action in {
+        "symbols",
+        "symbol-lookup",
+        "address-lookup",
+        "function-disassemble",
+        "investigate-function",
+    }:
+        parser.add_argument("--table")
+    if action in {
+        "sections",
+        "symbols",
+        "symbol-lookup",
+        "address-lookup",
+        "relocations",
+        "memory-map",
+        "function-disassemble",
+    }:
+        parser.add_argument("--offset", type=int)
+    if action in {
+        "sections",
+        "symbols",
+        "symbol-lookup",
+        "address-lookup",
+        "relocations",
+        "memory-map",
+    }:
+        parser.add_argument("--limit", type=int)
+    if action == "relocations":
+        parser.add_argument("--section", dest="relocation_section")
+    if action == "function-disassemble":
+        parser.add_argument("--max-bytes", type=int)
+    if action == "investigate-function":
+        parser.add_argument("--caller-depth", type=int)
+        parser.add_argument("--callee-depth", type=int)
+        for option in ("callers", "source", "disassembly", "hardware-access"):
+            parser.add_argument(
+                f"--no-{option}",
+                dest=f"include_{option.replace('-', '_')}",
+                action="store_false",
+                default=None,
+            )
+    parsed = vars(parser.parse_args(words))
+    return {key: value for key, value in parsed.items() if value is not None}
 
 
 def _firmware_suggestion_prompt(
@@ -1253,7 +1351,7 @@ class SilicoreDashboardApp(App[None]):
                 }:
                     await self._audit_checkpoint()
                 return
-            elf = self._execute_elf_command(command)
+            elf = await self._execute_elf_command(command)
             if elf is not None:
                 self._finish_manual(operation, "ok", elf)
                 return
@@ -1728,15 +1826,15 @@ class SilicoreDashboardApp(App[None]):
         finally:
             self._audit_transition = False
 
-    def _execute_elf_command(self, command: str) -> JsonObject | None:
-        """List or select transferred ELF executables for local and agent ELF tools."""
+    async def _execute_elf_command(self, command: str) -> JsonObject | None:
+        """Run local ELF commands on the transferred project artifacts."""
         words = shlex.split(command)
         if not words or words[0].lower() != "elf":
             return None
         arguments = words[1:]
-        if not arguments or arguments[0].lower() == "help":
-            self._append_output("elf list")
-            self._append_output("elf select PROJECT_RELATIVE_ELF_PATH")
+        if not arguments or (len(arguments) == 1 and arguments[0].lower() == "help"):
+            for line in _ELF_HELP:
+                self._append_output(line)
             return {"command": "elf.help"}
 
         project = self._audit.project
@@ -1774,7 +1872,22 @@ class SilicoreDashboardApp(App[None]):
             self._append_output(f"Selected ELF: {selected}")
             return {"selected": selected}
 
-        raise ValueError("Usage: elf list | elf select PROJECT_RELATIVE_ELF_PATH")
+        tool = _ELF_COMMAND_TOOLS.get(action)
+        if tool is None:
+            raise ValueError("Unknown ELF command; use 'elf help'")
+        params = _elf_arguments(action, arguments[1:])
+        if self._selected_elf is not None:
+            inspector.select(self._selected_elf)
+        prepared = ToolCatalogue().prepare(ToolCall("manual-elf", tool, params))
+        result = await asyncio.to_thread(inspector.execute, tool, json.loads(prepared.params_json))
+        if self._audit.project is not project:
+            raise ValueError("loaded project changed during ELF analysis")
+        if action == "investigate-function" and params.get("include_source", True):
+            result["source"] = {
+                "unavailable_reason": "source text is not included in the manual ELF command"
+            }
+        self._append_rendered_output([json.dumps(result, ensure_ascii=True)])
+        return result
 
     async def _execute_firmware_command(self, command: str) -> JsonObject | None:
         """Import, list or explicitly acquire a firmware image."""
@@ -2693,9 +2806,7 @@ def _help_text(
                 "  Import ELF or address-based BIN images and inspect or dump declared Flash regions.",
             ),
             "elf": (
-                "  elf list",
-                "  List the transferred ELF executables of the loaded RTOS project.",
-                "  elf select PROJECT_RELATIVE_ELF_PATH",
+                *(f"  {line}" for line in _ELF_HELP),
                 "  Select the ELF used by subsequent elf_* agent tools when file is omitted.",
             ),
             "upload": (

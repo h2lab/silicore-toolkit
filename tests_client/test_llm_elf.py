@@ -10,9 +10,11 @@ import json
 from pathlib import Path
 import struct
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
+from silicore_dashboard.app import SilicoreDashboardApp
 from silicore_dashboard.audit import ProjectContext
 from silicore_dashboard.llm.contracts import ActionPlan, PlannedAction, PolicyOutcome, ToolCall
 from silicore_dashboard.llm.gateway import GatewayError, ToolGateway
@@ -214,6 +216,76 @@ def test_elf_selection_is_used_when_file_is_omitted(tmp_path: Path) -> None:
 
     result = _call(inspector, "elf_inspect")
     assert result["file"] == "kernel/kernel.elf"
+
+
+def test_manual_elf_commands_use_selected_project_executable(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"app.elf": _elf_bytes(), "kernel.elf": _elf_bytes()})
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._audit._project = project
+    app._append_output = Mock()
+    app._append_rendered_output = Mock()
+    app._finish_manual = Mock()
+
+    async def exercise() -> None:
+        await app.execute_command("elf list")
+        await app.execute_command("elf select kernel.elf")
+        for command in (
+            "elf inspect",
+            "elf sections --offset 1 --limit 1",
+            "elf symbols --table .symtab --limit 2",
+            "elf symbol-lookup main",
+            "elf address-lookup 0x08000100",
+            "elf relocations --section .rel.text",
+            "elf memory-map --limit 1",
+            "elf function-disassemble main --max-bytes 4",
+            "elf investigate-function main --caller-depth 0 --callee-depth 0",
+        ):
+            await app.execute_command(command)
+            output = app._append_rendered_output.call_args.args[0]
+            result = json.loads(output[0])
+            file = result.get("file") or result["identity"]["file"]
+            assert file == "kernel.elf", command
+            assert app._finish_manual.call_args.args[1] == "ok", command
+            if command.startswith("elf sections"):
+                assert result["offset"] == 1
+                assert [section["name"] for section in result["sections"]] == [".text"]
+            if command.startswith("elf function-disassemble"):
+                assert result["instructions"][0]["mnemonic"] == "movs"
+        assert result["source"]["unavailable_reason"]
+
+        await app.execute_command("elf sections --limit 101")
+        assert app._finish_manual.call_args.args[1] == "error"
+        assert "limit" in app._append_output.call_args.args[0]
+        await app.execute_command("elf select missing.elf")
+        assert app._selected_elf == "kernel.elf"
+        await app.execute_command("elf address-lookup invalid")
+        assert app._finish_manual.call_args.args[1] == "error"
+        await app.execute_command("elf symbols --offset nope")
+        assert app._finish_manual.call_args.args[1] == "error"
+        (tmp_path / "kernel.elf").write_bytes(b"changed")
+        await app.execute_command("elf inspect")
+        assert app._finish_manual.call_args.args[1] == "error"
+
+    asyncio.run(exercise())
+
+
+def test_manual_elf_requires_selection_for_multiple_executables(tmp_path: Path) -> None:
+    project = _project(tmp_path, {"app.elf": _elf_bytes(), "kernel.elf": _elf_bytes()})
+    app = SilicoreDashboardApp("ws://127.0.0.1:1")
+    app._append_output = Mock()
+    app._append_rendered_output = Mock()
+    app._finish_manual = Mock()
+
+    async def exercise() -> None:
+        await app.execute_command("elf inspect")
+        assert "load an RTOS project" in app._append_output.call_args.args[0]
+        app._audit._project = project
+        await app.execute_command("elf inspect")
+        assert app._finish_manual.call_args.args[1] == "error"
+        assert "several executables" in app._append_output.call_args.args[0]
+        app._append_rendered_output.assert_not_called()
+
+    asyncio.run(exercise())
 
 
 def test_elf_sections_reports_flags_and_paginates(tmp_path: Path) -> None:
