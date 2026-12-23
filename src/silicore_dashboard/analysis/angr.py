@@ -5,6 +5,7 @@
 
 import hashlib
 import importlib
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -43,6 +44,7 @@ def verified_angr_project(image: FirmwareImage) -> Iterator[tuple[Any, Any, str,
             engine_errors = (
                 angr.errors.AngrError,
                 angr.errors.SimError,
+                angr.claripy.errors.ClaripyError,
                 importlib.import_module("cle.errors").CLEError,
                 importlib.import_module("pyvex.errors").PyVEXError,
                 importlib.import_module("archinfo.archerror").ArchError,
@@ -114,6 +116,7 @@ class AngrProvider:
         verify_analysis_input(image, analysis, self.provider_id)
         references: set[tuple[int, int, int, str]] = set()
         failures: list[str] = []
+        failure_types: Counter[str] = Counter()
         truncated_references = False
         scanned = 0
         total = sum(len(function.basic_blocks) for function in analysis.functions)
@@ -176,7 +179,12 @@ class AngrProvider:
                     )
                     try:
                         project.factory.successors(state, size=block.end - block.start)
-                    except (angr.errors.AngrError, angr.errors.SimError) as error:
+                    except (
+                        angr.errors.AngrError,
+                        angr.errors.SimError,
+                        angr.claripy.errors.ClaripyError,
+                    ) as error:
+                        failure_types[type(error).__name__] += 1
                         failures.append(f"{block.start:#x}: {type(error).__name__}: {error}")
                 if scanned >= limit:
                     break
@@ -191,6 +199,11 @@ class AngrProvider:
             limitations.append("Thumb blocks are analyzed with an empty initial IT state.")
         if failures:
             limitations.append("Scan failures (first 5): " + "; ".join(failures[:5]))
+        if failure_types:
+            limitations.append(
+                "Scan failure types: "
+                + ", ".join(f"{name}: {count}" for name, count in sorted(failure_types.items()))
+            )
         if truncated_references:
             limitations.append(
                 "Memory-reference limit reached (50000); additional references omitted."

@@ -215,6 +215,7 @@ def test_angr_rejects_ambiguous_raw_binary(tmp_path: Path, monkeypatch: pytest.M
 
     module = SimpleNamespace(
         errors=SimpleNamespace(AngrError=EngineError, SimError=EngineError),
+        claripy=SimpleNamespace(errors=SimpleNamespace(ClaripyError=EngineError)),
         CLEError=EngineError,
         PyVEXError=EngineError,
         ArchError=EngineError,
@@ -425,6 +426,87 @@ def test_memory_scan_reports_simulation_errors_as_partial_results(
         "block(s) could not be scanned" in item for item in scan.limitations
     ), scan.limitations
     assert any("SimError: unsupported operation" in item for item in scan.limitations)
+
+
+def test_angr_reports_claripy_error_outside_memory_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(struct.pack("<II", 0x20002000, 0x08000009) + bytes.fromhex("00207047"))
+    image = FirmwareWorkspace(tmp_path / "images").import_image(source, 0x08000000)
+    select_raw_architecture(image, "cortex-m", 0x08000009)
+    angr = importlib.import_module("angr")
+
+    def fail_project(*args: Any, **kwargs: Any) -> None:
+        raise angr.claripy.errors.ClaripyTypeError("invalid symbolic expression")
+
+    monkeypatch.setattr(angr, "Project", fail_project)
+    with pytest.raises(AnalysisError, match="invalid symbolic expression"):
+        AngrProvider().analyze(image)
+
+
+def test_offline_reverse_continues_after_claripy_type_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(
+        struct.pack("<II", 0x20002000, 0x08000009)
+        + bytes.fromhex("00f001f87047000002480121016041607047000000000048")
+    )
+    svd = tmp_path / "device.svd"
+    svd.write_text(
+        "<device><name>STM32Test</name><peripherals><peripheral><name>GPIOA</name>"
+        "<baseAddress>0x48000000</baseAddress><registers><register><name>MODER</name>"
+        "<addressOffset>0</addressOffset><size>32</size></register>"
+        "</registers></peripheral></peripherals></device>"
+    )
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(source, 0x08000000)
+    select_raw_architecture(image, "cortex-m", 0x08000009)
+    provider = AngrProvider()
+    save_analysis_result(image, provider.provider_id, provider.analyze(image))
+    original = angr_module.verified_angr_project
+    scanned = 0
+
+    @contextmanager
+    def project_with_failing_block(image: FirmwareImage) -> Iterator[tuple[Any, Any, str, Any]]:
+        nonlocal scanned
+        with original(image) as (angr, project, digest, model):
+            successors = project.factory.successors
+
+            def fail_first(*args: Any, **kwargs: Any) -> Any:
+                nonlocal scanned
+                scanned += 1
+                if scanned == 1:
+                    claripy = angr.claripy
+                    return claripy.If(
+                        claripy.BoolS("condition"), claripy.BVV(0, 24), claripy.BVV(0, 32)
+                    )
+                return successors(*args, **kwargs)
+
+            monkeypatch.setattr(project.factory, "successors", fail_first)
+            yield angr, project, digest, model
+
+    monkeypatch.setattr(angr_module, "verified_angr_project", project_with_failing_block)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=provider
+    )
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+
+    async def run() -> None:
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            await app.execute_command(f'svd read "{svd}"')
+            result = await app._execute_firmware_command(f"firmware reverse {image.image_id}")
+            assert result is not None
+            assert scanned > 1
+            assert result["mmio_mappings"] >= 1
+            assert any("1 block(s) could not be scanned" in item for item in result["limitations"])
+            assert any("ClaripyTypeError: 1" in item for item in result["limitations"])
+            assert any("ClaripyTypeError" in item for item in result["limitations"])
+            assert app.query_one(ReversePanel)._snapshot is not None
+
+    asyncio.run(run())
 
 
 def test_selected_firmware_path_commands_and_explicit_override(tmp_path: Path) -> None:

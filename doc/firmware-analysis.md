@@ -381,7 +381,10 @@ them. Ghidra also reconstructs indirect references when supported. Angr independ
 scans up to 5,000 recovered blocks for concrete memory addresses, with a
 maximum of 4,096 bytes per block and 50,000 references. It assumes unknown
 initial registers and memory and an empty Thumb IT state; it does not follow
-state between blocks. Scan failures, limits and assumptions are reported.
+state between blocks. A simulation or Claripy error makes the affected block
+incomplete; scanning continues with the remaining blocks. Failure counts and
+types, limits and assumptions are reported, so the resulting MMIO evidence
+must be treated as partial.
 The additional references are recomputed for the review, not added to the
 saved analysis.
 
