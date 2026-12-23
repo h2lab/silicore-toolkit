@@ -73,6 +73,7 @@ from .llm.approval import ApprovalRequest, ApprovalResponse
 from .llm.approval_panel import ApprovalPanel
 from .llm.contracts import JsonObject, JsonValue
 from .llm.controller import AgentController, AgentSettings, OpenedSession
+from .llm.project.elf import ElfError, ElfInspector
 from .llm.firmware_evidence import load_firmware_analysis
 from .llm.orchestrator import (
     AgentEvent,
@@ -501,6 +502,7 @@ class SilicoreDashboardApp(App[None]):
         self._product = ProductSession()
         self._projects = Projects()
         self._saved_project: SavedProject | None = None
+        self._selected_elf: str | None = None
         self._agent_settings = agent
         self._audit_journal: ContextStore | None = None
         self._audit_transition = False
@@ -518,6 +520,7 @@ class SilicoreDashboardApp(App[None]):
                 firmware_workspace=self._firmware_workspace,
                 analysis_provider=self._analysis_provider,
                 saved_project=lambda: self._saved_project,
+                elf_selected=lambda: self._selected_elf,
             )
         )
         self._connected = False
@@ -1194,7 +1197,9 @@ class SilicoreDashboardApp(App[None]):
                 "suggest",
             }
         )
+        local_elf = bool(words) and words[0].lower() == "elf"
         local = local or local_firmware
+        local = local or local_elf
         local = local or (
             len(words) > 1 and words[0].lower() == "project" and words[1].startswith("--")
         )
@@ -1247,6 +1252,10 @@ class SilicoreDashboardApp(App[None]):
                     ("--firmware-review",),
                 }:
                     await self._audit_checkpoint()
+                return
+            elf = self._execute_elf_command(command)
+            if elf is not None:
+                self._finish_manual(operation, "ok", elf)
                 return
             firmware = await self._execute_firmware_command(command)
             if firmware is not None:
@@ -1389,6 +1398,7 @@ class SilicoreDashboardApp(App[None]):
             workspace=Path(arguments[3]) if len(arguments) == 4 else None,
         )
         context = self._audit.set_project(result)
+        self._selected_elf = None
         if self._saved_project is not None:
             self._saved_project = await asyncio.to_thread(
                 self._projects.update, self._saved_project, context
@@ -1694,6 +1704,7 @@ class SilicoreDashboardApp(App[None]):
             self._firmware_candidates.clear()
             if args[0] in {"--load", "--reload"}:
                 self._audit.clear_project()
+                self._selected_elf = None
             if self.is_running:
                 panel = self.query_one(ReversePanel)
                 await panel.project_changed()
@@ -1716,6 +1727,54 @@ class SilicoreDashboardApp(App[None]):
             )
         finally:
             self._audit_transition = False
+
+    def _execute_elf_command(self, command: str) -> JsonObject | None:
+        """List or select transferred ELF executables for local and agent ELF tools."""
+        words = shlex.split(command)
+        if not words or words[0].lower() != "elf":
+            return None
+        arguments = words[1:]
+        if not arguments or arguments[0].lower() == "help":
+            self._append_output("elf list")
+            self._append_output("elf select PROJECT_RELATIVE_ELF_PATH")
+            return {"command": "elf.help"}
+
+        project = self._audit.project
+        if project is None:
+            raise ValueError("load an RTOS project before using elf commands")
+        try:
+            inspector = ElfInspector(project)
+        except ElfError as error:
+            raise ValueError(str(error)) from error
+
+        action = arguments[0].lower()
+        if action == "list":
+            if len(arguments) != 1:
+                raise ValueError("Usage: elf list")
+            items: list[JsonValue] = []
+            for path in inspector.executables:
+                is_selected = path == self._selected_elf
+                items.append({"file": path, "selected": is_selected})
+                marker = "*" if is_selected else " "
+                self._append_output(f"{marker} {path}")
+            if not items:
+                self._append_output("No transferred ELF executable is available.")
+            if self._selected_elf is None:
+                self._append_output("No ELF selected; elf list/elf select to choose one.")
+            return {"executables": items, "selected": self._selected_elf}
+
+        if action == "select":
+            if len(arguments) != 2:
+                raise ValueError("Usage: elf select PROJECT_RELATIVE_ELF_PATH")
+            try:
+                selected = inspector.select(arguments[1])
+            except ElfError as error:
+                raise ValueError(str(error)) from error
+            self._selected_elf = selected
+            self._append_output(f"Selected ELF: {selected}")
+            return {"selected": selected}
+
+        raise ValueError("Usage: elf list | elf select PROJECT_RELATIVE_ELF_PATH")
 
     async def _execute_firmware_command(self, command: str) -> JsonObject | None:
         """Import, list or explicitly acquire a firmware image."""
@@ -2633,6 +2692,12 @@ def _help_text(
                 "  firmware dump INDEX",
                 "  Import ELF or address-based BIN images and inspect or dump declared Flash regions.",
             ),
+            "elf": (
+                "  elf list",
+                "  List the transferred ELF executables of the loaded RTOS project.",
+                "  elf select PROJECT_RELATIVE_ELF_PATH",
+                "  Select the ELF used by subsequent elf_* agent tools when file is omitted.",
+            ),
             "upload": (
                 "  upload FILE",
                 "  Copy a local file into the server workspace.",
@@ -2714,6 +2779,7 @@ def _help_text(
         Text("  help"),
         Text("  history"),
         Text("  firmware"),
+        Text("  elf"),
         Text("  upload"),
         Text("  download"),
         Text("  ls"),

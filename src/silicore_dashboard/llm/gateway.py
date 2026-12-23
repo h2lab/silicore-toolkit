@@ -376,6 +376,7 @@ class ToolGateway:
         project_current: Callable[[], bool] | None = None,
         elf: ElfInspector | None = None,
         elf_current: Callable[[], bool] | None = None,
+        elf_selected: Callable[[], str | None] | None = None,
         knowledge: KnowledgeClient | None = None,
         skills: SkillBrowser | None = None,
         metrics: MetricsRecorder | None = None,
@@ -408,6 +409,7 @@ class ToolGateway:
         self._project_current = project_current
         self._elf = elf
         self._elf_current = elf_current
+        self._elf_selected = elf_selected
         self._knowledge = knowledge
         self._skills = skills
         self._firmware_workspace = firmware_workspace
@@ -1207,6 +1209,10 @@ class ToolGateway:
                             )
                         try:
                             with trace.span("gateway.call", kind="elf", **labels):
+                                if self._elf_selected is not None:
+                                    selected = self._elf_selected()
+                                    if selected is not None:
+                                        self._elf.select(selected)
                                 elf_result = await asyncio.wait_for(
                                     asyncio.to_thread(
                                         self._elf.execute,

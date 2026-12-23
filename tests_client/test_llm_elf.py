@@ -201,6 +201,21 @@ def test_elf_inspect_reports_verified_header_information(tmp_path: Path) -> None
     assert "not evidence" in result["note"]
 
 
+def test_elf_selection_is_used_when_file_is_omitted(tmp_path: Path) -> None:
+    files = {
+        "kernel/kernel.elf": _elf_bytes(),
+        "app/app.elf": _elf_bytes(),
+    }
+    inspector = ElfInspector(_project(tmp_path, files))
+
+    assert inspector.executables == ("app/app.elf", "kernel/kernel.elf")
+    assert inspector.selected is None
+    assert inspector.select("kernel/kernel.elf") == "kernel/kernel.elf"
+
+    result = _call(inspector, "elf_inspect")
+    assert result["file"] == "kernel/kernel.elf"
+
+
 def test_elf_sections_reports_flags_and_paginates(tmp_path: Path) -> None:
     inspector = ElfInspector(_project(tmp_path))
     result = _call(inspector, "elf_sections", offset=1, limit=1)

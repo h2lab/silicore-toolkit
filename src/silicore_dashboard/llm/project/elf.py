@@ -110,11 +110,25 @@ class ElfInspector:
         if not self._artifacts:
             raise ElfError("the loaded project declares no transferred executable")
         self._cache: dict[str, ELFFile] = {}
+        self._selected: str | None = None
 
     @property
     def executables(self) -> tuple[str, ...]:
         """Return the project-relative paths of the analyzable executables."""
         return tuple(self._artifacts)
+
+    @property
+    def selected(self) -> str | None:
+        """Return the explicitly selected executable, if one has been set."""
+        return self._selected
+
+    def select(self, file: str) -> str:
+        """Select one transferred executable for subsequent ELF operations."""
+        if file not in self._artifacts:
+            available = ", ".join(self._artifacts)
+            raise ElfError(f"file must be one of the transferred executables: {available}")
+        self._selected = file
+        return file
 
     def execute(self, name: str, arguments: JsonObject) -> JsonObject:
         """Execute one validated ELF call and return bounded JSON data.
@@ -241,6 +255,8 @@ class ElfInspector:
     def _select(self, file: JsonValue) -> str:
         available = ", ".join(self._artifacts)
         if file is None:
+            if self._selected is not None:
+                return self._selected
             if len(self._artifacts) == 1:
                 return next(iter(self._artifacts))
             raise ElfError(f"several executables were transferred; set file to one of: {available}")

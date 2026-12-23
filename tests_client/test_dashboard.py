@@ -341,6 +341,7 @@ def test_help_lists_client_toolkit_gdb_and_selected_ocd_manual() -> None:
         "ls",
         "erase",
         "project",
+        "elf",
         "audit",
         "quit",
         "lscpu",
@@ -366,11 +367,16 @@ def test_help_command_name_shows_full_details() -> None:
     project_help = "\n".join(
         paragraph.plain for paragraph in _help_text("pyocd", _TOOLKIT_HELP, "project")
     )
+    elf_help = "\n".join(
+        paragraph.plain for paragraph in _help_text("pyocd", _TOOLKIT_HELP, "elf")
+    )
 
     assert "memmap discover --verify" in memmap_help
     assert "Candidates are not physical capacities." in memmap_help
     assert "project --firmware-import KIND COMPONENT ARTIFACT" in project_help
     assert "project --reload NAME" in project_help
+    assert "elf select PROJECT_RELATIVE_ELF_PATH" in elf_help
+    assert "subsequent elf_* agent tools" in elf_help
 
 
 def test_client_upload_uses_a_dedicated_rpc(tmp_path: Path) -> None:
