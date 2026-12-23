@@ -84,9 +84,34 @@ more room while keeping the target panel fixed. Compact layouts reduce the logs
 panel to a short row.
 
 Enter `help` in the dashboard prompt for the client commands, the available
-pyGdbToolkit commands and subcommands, and links to the GDB and configured OCD
-manuals. GDB CLI commands use `gdb <command>`; commands for the selected OCD use
+pyGdbToolkit commands, and links to the GDB and configured OCD manuals. Use
+`help <COMMAND_NAME>` for command details. GDB CLI commands use `gdb <command>`; commands for the selected OCD use
 `monitor <command>`.
+
+After loading an RTOS project, `elf list` lists its transferred executables and
+`elf select PROJECT_RELATIVE_ELF_PATH` selects one. Use `elf help` or `help elf`
+for all arguments. For example:
+
+```text
+elf list
+elf select output/build/camelot_private/hello.elf
+elf inspect
+elf sections --offset 0 --limit 20
+elf symbols --table .symtab
+elf symbol-lookup main
+elf address-lookup 0x08000100
+elf relocations
+elf memory-map
+elf function-disassemble main --max-bytes 128
+elf investigate-function main
+```
+
+These are bounded, local analyses of the transferred build artifact; its digest
+is rechecked and the result does not establish what is running on the target.
+The function investigation includes available DWARF locations but not source
+text or live target observations. When multiple ELFs are present, select one
+first; a single executable is used automatically. ELF selections are reset
+when the RTOS project changes.
 
 The command prompt retains the last 40 submitted commands. Use `Up` and `Down`
 to browse them; enter `history` to list the retained commands in the output

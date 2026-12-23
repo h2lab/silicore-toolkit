@@ -245,6 +245,7 @@ class AgentController:
         firmware_workspace: FirmwareWorkspace | None = None,
         analysis_provider: AnalysisProvider | None = None,
         saved_project: Callable[[], SavedProject | None] | None = None,
+        elf_selected: Callable[[], str | None] | None = None,
     ) -> None:
         """Bind the provider to the server transport and the auditor interface."""
         self._settings = settings
@@ -253,6 +254,7 @@ class AgentController:
         self._firmware_workspace = firmware_workspace
         self._analysis_provider = analysis_provider
         self._saved_project = saved_project
+        self._elf_selected = elf_selected
         self._approver = approver
         self._sink = sink
         self._session_ids = session_ids
@@ -605,6 +607,10 @@ class AgentController:
         if project is not None:
             try:
                 elf = ElfInspector(project)
+                if self._elf_selected is not None:
+                    selected = self._elf_selected()
+                    if selected is not None:
+                        elf.select(selected)
             except ElfError:
                 elf = None
         active_id = store.active_audit
@@ -682,6 +688,7 @@ class AgentController:
                 ),
                 elf=elf,
                 elf_current=lambda: self._audit is not None and self._audit.project is project,
+                elf_selected=self._elf_selected,
                 knowledge=self._settings.knowledge,
                 skills=skills,
                 metrics=metrics,
