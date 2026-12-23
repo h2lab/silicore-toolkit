@@ -67,6 +67,15 @@ class ReversePanel(Vertical):
     ReversePanel #reverse-link-context { height: 1; display: none; overflow: hidden; }
     ReversePanel #reverse-settings { height: auto; }
     ReversePanel #reverse-symbol-editor { height: auto; }
+    ReversePanel #reverse-call-tree { height: 1fr; min-height: 5; }
+    ReversePanel #reverse-image-view { height: 5; }
+    ReversePanel #reverse-tree-help { height: auto; }
+    ReversePanel #reverse-empty { height: auto; display: none; }
+    ReversePanel.reverse-empty #reverse-empty { display: block; }
+    ReversePanel.reverse-empty #reverse-call-tree,
+    ReversePanel.reverse-empty #reverse-tree-help,
+    ReversePanel.reverse-empty #reverse-settings,
+    ReversePanel.reverse-empty #reverse-image-view { display: none; }
     """
 
     def __init__(
@@ -86,6 +95,7 @@ class ReversePanel(Vertical):
         project_changing: Callable[[], bool],
     ) -> None:
         super().__init__()
+        self.add_class("reverse-empty")
         self._workspace = workspace
         self._skills_directory = skills_directory
         self._client = client
@@ -118,6 +128,20 @@ class ReversePanel(Vertical):
                 yield Static("", id="agent-activity", markup=False)
                 yield RichLog(id="command-output", wrap=True, markup=False, highlight=False)
             with TabPane("Firmware", id="reverse-tab-image"):
+                yield Static(
+                    "No firmware reverse loaded.\n\n"
+                    "Acquire a firmware while connected: firmware candidates, firmware dump INDEX\n"
+                    "Or select an existing image: firmware list, firmware select IMAGE_ID\n"
+                    "Load the SVD: svd read FILE (or svd load while connected)\n"
+                    "Reconstruct the call tree: firmware reverse",
+                    id="reverse-empty",
+                    markup=False,
+                )
+                yield Static(
+                    "Tab: focus  |  Up/Down: move  |  Space: expand/collapse",
+                    id="reverse-tree-help",
+                    markup=False,
+                )
                 yield Tree("Run firmware reverse IMAGE_ID", id="reverse-call-tree")
                 with Collapsible(title="Image and sources", id="reverse-settings", collapsed=False):
                     yield Select[str]([], prompt="Select an image", id="reverse-image")
@@ -206,7 +230,6 @@ class ReversePanel(Vertical):
 
     async def _refresh_images(self) -> bool:
         selector = self.query_one("#reverse-image", Select)
-        selected = selector.value
         generation = self._image_generation
         try:
             if self._project_link is not None:
@@ -220,6 +243,7 @@ class ReversePanel(Vertical):
             return False
         if generation != self._image_generation:
             return False
+        selected = selector.value
         self._images = images
         selector.set_options([(item.image_id, item.image_id) for item in images])
         if any(item.image_id == selected for item in images):
@@ -253,19 +277,7 @@ class ReversePanel(Vertical):
             if self._snapshot is not None:
                 self._status("Analysis updated; reload the review to use the new result.")
             else:
-                try:
-                    await self._load()
-                except (
-                    OSError,
-                    ValueError,
-                    AnalysisError,
-                    RpcError,
-                    ConnectionError,
-                    TimeoutError,
-                    StoreError,
-                    sqlite3.Error,
-                ) as error:
-                    self._status(f"Cannot load completed analysis: {error}")
+                self._status("Analysis available; run firmware reverse to load the call tree.")
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle explicit local review actions."""
@@ -500,6 +512,7 @@ class ReversePanel(Vertical):
         self._clear_views()
 
     def _clear_views(self) -> None:
+        self.add_class("reverse-empty")
         self.query_one("#reverse-call-tree", Tree).reset("No firmware analysis loaded")
         for view in (
             "image",
@@ -538,6 +551,7 @@ class ReversePanel(Vertical):
         self._render_call_tree()
         self._update_functions()
         self._render_peripherals()
+        self.remove_class("reverse-empty")
 
     def show_reverse(
         self, snapshot: ReverseSnapshot, entrypoint: int | None, description: str
@@ -545,9 +559,15 @@ class ReversePanel(Vertical):
         """Display a verified offline reverse snapshot and its bounded call graph."""
         if self._busy or self._project_changing():
             raise ValueError("wait for the current project or review operation")
+        self._image_generation += 1
         self._clear_review()
         self._image = snapshot.image
         self._snapshot = snapshot
+        if not any(image.image_id == snapshot.image.image_id for image in self._images):
+            self._images = (*self._images, snapshot.image)
+        selector = self.query_one("#reverse-image", Select)
+        selector.set_options([(image.image_id, image.image_id) for image in self._images])
+        selector.value = snapshot.image.image_id
         self._entrypoint = entrypoint
         self._entrypoint_description = description
         self._refresh_symbols()

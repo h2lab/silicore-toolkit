@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, Mock
 from jsonschema import Draft202012Validator
 from google.protobuf.runtime_version import VersionError
 import pytest
-from textual.widgets import Input, RichLog, Tree
+from textual.widgets import Input, RichLog, TabbedContent, Tree
 
 from silicore_analysis import AnalysisImportError, import_provider_result
 from silicore_audit.model import Evidence
@@ -342,7 +342,10 @@ def test_offline_reverse_recovers_concrete_cortex_m_mmio(tmp_path: Path) -> None
             assert result["mmio_mappings"] >= 2
             assert result["reference_sha256"] is not None
             assert "operator-selected entry" in result["entrypoint"]
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            await pilot.pause(0.3)
             tree = app.query_one("#reverse-call-tree", Tree)
+            assert tree.display and tree.region.height >= 5
             assert any(
                 "configure_gpioa" in str(node.label) and "[proposal" in str(node.label)
                 for node in tree.root.children

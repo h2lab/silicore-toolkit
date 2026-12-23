@@ -9,6 +9,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -128,8 +129,39 @@ def test_review_without_skill_or_svd_and_rejects_stale_svd(
         approve_proposal(snapshot, snapshot.assessments[0], 0)
 
 
+def test_firmware_tab_shows_commands_until_reverse_is_loaded(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+) -> None:
+    workspace, image, _, _ = review
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            await pilot.pause()
+            empty = app.query_one("#reverse-empty", Static)
+            assert empty.display
+            assert "firmware dump" in str(empty.render())
+            assert "firmware select" in str(empty.render())
+            assert "svd read" in str(empty.render())
+            assert "firmware reverse" in str(empty.render())
+            assert not app.query_one("#reverse-call-tree", Tree).display
+            assert not app.query_one("#reverse-settings", Collapsible).display
+            assert not app.query_one("#reverse-image-view", RichLog).display
+            await app.execute_command(f"firmware select {image.image_id}")
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            await pilot.pause()
+            assert empty.display
+            assert not app.query_one("#reverse-call-tree", Tree).display
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("size", [(160, 55), (80, 24)])
 def test_offline_firmware_reverse_uses_loaded_svd_and_renders_call_tree(
     review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+    size: tuple[int, int],
 ) -> None:
     workspace, image, svd, _ = review
     provider = Mock(spec_set=["provider_id", "analyze"])
@@ -142,14 +174,17 @@ def test_offline_firmware_reverse_uses_loaded_svd_and_renders_call_tree(
     app.client.request = AsyncMock()
 
     async def exercise() -> None:
-        async with app.run_test(size=(160, 55)) as pilot:
+        async with app.run_test(size=size) as pilot:
             await pilot.pause()
             await app.execute_command(f'svd read "{svd}"')
             await app.execute_command("firmware list")
             await app.execute_command("firmware reverse 1")
             await pilot.pause()
             panel = app.query_one(ReversePanel)
+            app.query_one("#central-tabs", TabbedContent).active = "reverse-tab-image"
+            await pilot.pause(0.3)
             assert panel._snapshot is not None
+            assert not app.query_one("#reverse-empty", Static).display
             assert panel._snapshot.profile is not None
             assert panel._snapshot.profile.functions[0].accesses
             tree = app.query_one("#reverse-call-tree", Tree)
@@ -159,9 +194,19 @@ def test_offline_firmware_reverse_uses_loaded_svd_and_renders_call_tree(
                 panel._snapshot.assessments,
             )
             root = tree.root.children[0]
-            root.expand()
+            assert tree.region.height >= 5
+            assert tree.region.intersection(app.query_one("#panels").region).height >= 3
+            app.query_one("#central-tabs", TabbedContent).query_one("ContentTabs").focus()
+            await pilot.press("tab")
+            assert app.focused is tree
+            tree.move_cursor(tree.root)
+            await pilot.press("down", "space")
             await pilot.pause()
             assert any("other_helper" in str(node.label) for node in root.children)
+            await pilot.press("down")
+            assert tree.cursor_node is root.children[0]
+            await pilot.press("up", "space")
+            assert not root.is_expanded
             assert not app.query("#reverse-load")
             assert not app.query("#reverse-refresh")
             assert (
@@ -170,6 +215,39 @@ def test_offline_firmware_reverse_uses_loaded_svd_and_renders_call_tree(
             )
             provider.analyze.assert_not_called()
             app.client.request.assert_not_called()
+
+    asyncio.run(exercise())
+
+
+def test_stale_image_refresh_does_not_clear_new_reverse(
+    review: tuple[FirmwareWorkspace, FirmwareImage, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace, image, svd, skills = review
+    snapshot = load_reverse_snapshot(image, "fixture", svd, skills)
+    started, release = Event(), Event()
+
+    def stale_listing() -> tuple[FirmwareImage, ...]:
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("test did not release image listing")
+        return ()
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://127.0.0.1:1", firmware_workspace=workspace.root)
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            panel = app.query_one(ReversePanel)
+            monkeypatch.setattr(panel._workspace, "list_images", stale_listing)
+            refresh = asyncio.create_task(panel._refresh_images())
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                panel.show_reverse(snapshot, None, "test entry")
+            finally:
+                release.set()
+            assert not await refresh
+            assert panel._snapshot is snapshot
+            assert not app.query_one("#reverse-empty", Static).display
 
     asyncio.run(exercise())
 
@@ -356,12 +434,7 @@ def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
             await app.query_one(ReversePanel)._load()
             await pilot.pause()
             assert "no analysis yet" in str(app.query_one("#reverse-status", Static).render())
-            text = "\n".join(
-                line.text for line in app.query_one("#reverse-image-view", RichLog).lines
-            )
-            assert image.image_id in text
-            assert f"image_id: {image.image_id}" in text
-            assert '"image_id"' not in text
+            assert app.query_one("#reverse-empty", Static).display
             result = _analysis_result(image, firmware_input_digest(image))
             result["provider"] = "fixture"
             result["limitations"] = ["Memory references were not collected."]
@@ -377,12 +450,8 @@ def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:
                 )
             )
             await pilot.pause(0.3)
-            assert "Loaded" in str(app.query_one("#reverse-status", Static).render())
-            assert "limitations" in str(app.query_one("#reverse-status", Static).render())
-            text = "\n".join(
-                line.text for line in app.query_one("#reverse-image-view", RichLog).lines
-            )
-            assert "Memory references were not collected." in text
+            assert "run firmware reverse" in str(app.query_one("#reverse-status", Static).render())
+            assert app.query_one("#reverse-empty", Static).display
 
     asyncio.run(exercise())
 

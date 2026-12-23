@@ -257,6 +257,10 @@ not overwrite approved names. Recognition uses bundled hardware rules, or the
 configured skills directory. If bundled rules are unavailable, the dashboard
 reports this and still performs MMIO correlation.
 
+Before a reverse is loaded, the tab instead displays the acquisition,
+selection, SVD loading and reverse commands. To navigate the tree, press Tab
+to focus it, Up/Down to move, and Space to expand or collapse a call.
+
 The tabs show:
 
 - **Firmware**: reconstructed call tree, manifest, artifacts, regions, unreadable
