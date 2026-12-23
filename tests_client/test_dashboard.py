@@ -15,6 +15,7 @@ from textual.widgets import Button, Input, RichLog, Select, Static, Tree
 from websockets.asyncio.server import ServerConnection, serve
 
 from silicore_dashboard.app import SilicoreDashboardApp, _help_text
+from silicore_dashboard.firmware import FirmwareWorkspace
 from silicore_dashboard.rpc import JsonRpcClient, RpcError
 
 _TOOLKIT_HELP: list[dict[str, Any]] = [
@@ -177,6 +178,36 @@ def test_rpc_client_correlates_responses_and_notifications() -> None:
     assert result["ready"] is True
     assert notification["params"]["message"] == "probe ready"
     assert failed
+
+
+def test_firmware_selection_survives_server_disconnect(tmp_path: Path) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(b"firmware")
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(source, 0x08000000)
+
+    async def exercise() -> None:
+        connections: list[ServerConnection] = []
+
+        async def handler(websocket: ServerConnection) -> None:
+            connections.append(websocket)
+            async for payload in websocket:
+                await _respond(websocket, json.loads(payload))
+
+        async with serve(handler, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            app = SilicoreDashboardApp(f"ws://127.0.0.1:{port}", firmware_workspace=workspace.root)
+            async with app.run_test(size=(160, 55)) as pilot:
+                await pilot.pause(0.5)
+                assert app._connected and connections
+                await connections[0].close()
+                await pilot.pause(2.5)
+                assert not app._connected
+                await app.execute_command("firmware list")
+                await app.execute_command("firmware select 1")
+                assert app._selected_firmware == image.image_id
+
+    asyncio.run(exercise())
 
 
 def test_async_gdb_console_notification_is_shown_in_command_output() -> None:

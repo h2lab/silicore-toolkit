@@ -245,14 +245,21 @@ def test_firmware_selection_uses_stable_identity_and_preserves_explicit_override
     app._append_output = Mock()
 
     async def run() -> None:
-        await app._execute_firmware_command("firmware list")
-        selected = await app._execute_firmware_command("firmware select 1")
+        listing = await app._execute_firmware_command("firmware list")
+        assert listing is not None
+        indexes = {item["image_id"]: item["index"] for item in listing["images"]}
+        selected = await app._execute_firmware_command(f"firmware select {indexes[first.image_id]}")
         assert selected == {"image_id": first.image_id}
         listing = await app._execute_firmware_command("firmware list")
         assert listing is not None
-        assert [image["selected"] for image in listing["images"]] == [True, False]
+        assert {image["image_id"]: image["selected"] for image in listing["images"]} == {
+            first.image_id: True,
+            second.image_id: False,
+        }
         implicit = await app._execute_firmware_command("firmware architecture")
-        explicit = await app._execute_firmware_command("firmware architecture 2")
+        explicit = await app._execute_firmware_command(
+            f"firmware architecture {indexes[second.image_id]}"
+        )
         assert implicit is not None and implicit["image_id"] == first.image_id
         assert explicit is not None and explicit["image_id"] == second.image_id
         with pytest.raises(ValueError, match="not found"):

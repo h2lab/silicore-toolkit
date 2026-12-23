@@ -12,11 +12,12 @@ import shutil
 import struct
 import subprocess
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from jsonschema import Draft202012Validator
 from google.protobuf.runtime_version import VersionError
 import pytest
+from textual.widgets import Input, RichLog
 
 from silicore_analysis import AnalysisImportError, import_provider_result
 from silicore_audit.model import Evidence
@@ -260,6 +261,52 @@ def test_dashboard_cfg_detects_and_analyzes_raw_cortex_m(tmp_path: Path) -> None
     assert "cortex-m" in paths["assumptions"]["raw_model"]
 
 
+def test_dashboard_firmware_commands_work_without_server(tmp_path: Path) -> None:
+    source = tmp_path / "firmware.bin"
+    source.write_bytes(
+        struct.pack("<II", 0x20002000, 0x08000009) + bytes.fromhex("0120002800d002217047") * 16
+    )
+    workspace = FirmwareWorkspace(tmp_path / "images")
+    image = workspace.import_image(source, 0x08000000)
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1234", firmware_workspace=workspace.root, analysis_provider=AngrProvider()
+    )
+    app.client.connect = AsyncMock(side_effect=ConnectionRefusedError("offline"))
+    app.client.request = AsyncMock()
+
+    async def exercise() -> None:
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            command = app.query_one("#command", Input)
+            for value in ("firmware", "firmware list", "firmware select 1", "firmware cfg"):
+                command.value = value
+                command.focus()
+                await pilot.press("enter")
+                await pilot.pause()
+            for _ in range(100):
+                if (image.directory / "analysis" / "angr-v1.json").is_file():
+                    break
+                await pilot.pause(0.1)
+            output = "\n".join(
+                line.text for line in app.query_one("#command-output", RichLog).lines
+            )
+            assert f"Selected firmware {image.image_id}" in output
+            assert (image.directory / "analysis" / "angr-v1.json").is_file()
+            assert "Not connected to pyGdbServer" not in output
+            for value in ("firmware candidates", "firmware dump 1"):
+                command.value = value
+                command.focus()
+                await pilot.press("enter")
+                await pilot.pause()
+            output = "\n".join(
+                line.text for line in app.query_one("#command-output", RichLog).lines
+            )
+            assert output.count("Not connected to pyGdbServer") == 2
+            app.client.request.assert_not_called()
+
+    asyncio.run(exercise())
+
+
 def test_selected_firmware_path_commands_and_explicit_override(tmp_path: Path) -> None:
     source = tmp_path / "firmware.bin"
     source.write_bytes(b"\x00\xbf" * 16)
@@ -274,13 +321,17 @@ def test_selected_firmware_path_commands_and_explicit_override(tmp_path: Path) -
     app._append_output = Mock()
 
     async def run() -> None:
-        await app._execute_firmware_command("firmware list")
-        await app._execute_firmware_command("firmware select 1")
+        listing = await app._execute_firmware_command("firmware list")
+        assert listing is not None
+        indexes = {item["image_id"]: item["index"] for item in listing["images"]}
+        await app._execute_firmware_command(f"firmware select {indexes[first.image_id]}")
         await app._execute_firmware_command(
             "firmware paths --register r0=0 0x1000 0x1002 --max-steps 4"
         )
         await app._execute_firmware_command("firmware check-path 0x1000 0x1002 0x1004")
-        await app._execute_firmware_command("firmware reachability 2 0x2000 0x2002")
+        await app._execute_firmware_command(
+            f"firmware reachability {indexes[second.image_id]} 0x2000 0x2002"
+        )
         calls = provider.explore_paths.call_args_list
         assert [call.args[0].image_id for call in calls] == [
             first.image_id,

@@ -941,6 +941,8 @@ class SilicoreDashboardApp(App[None]):
             await self.execute_command("lscpu", show_command=False)
             self.run_worker(self._load_svd(), group="svd", exclusive=True)
         except Exception as error:
+            self._connected = False
+            self._firmware_candidates.clear()
             self._append_output(f"Connection failed: {error}", error=True)
             self.query_one("#target-state", Static).update("Disconnected")
 
@@ -1328,26 +1330,30 @@ class SilicoreDashboardApp(App[None]):
         is_audit = bool(words) and words[0].lower() == "audit"
         local = is_audit and len(words) > 1 and words[1] in _AUDIT_LOCAL
         local_firmware = (
-            len(words) > 1
+            bool(words)
             and words[0].lower() == "firmware"
-            and words[1].lower()
-            in {
-                "help",
-                "import",
-                "read",
-                "architecture",
-                "list",
-                "analyze",
-                "cfg",
-                "paths",
-                "check-path",
-                "reachability",
-                "resolve-indirect",
-                "functions",
-                "decompile",
-                "correlate",
-                "suggest",
-            }
+            and (
+                len(words) == 1
+                or words[1].lower()
+                in {
+                    "help",
+                    "import",
+                    "read",
+                    "architecture",
+                    "list",
+                    "select",
+                    "analyze",
+                    "cfg",
+                    "paths",
+                    "check-path",
+                    "reachability",
+                    "resolve-indirect",
+                    "functions",
+                    "decompile",
+                    "correlate",
+                    "suggest",
+                }
+            )
         )
         local_elf = bool(words) and words[0].lower() == "elf"
         local = local or local_firmware
@@ -1481,7 +1487,10 @@ class SilicoreDashboardApp(App[None]):
             return
         try:
             response = await self.client.request("target.cores", timeout=5)
-        except (RpcError, ConnectionError, TimeoutError):
+        except ConnectionError as error:
+            self._mark_disconnected(error)
+            return
+        except (RpcError, TimeoutError):
             self._core_refresh_failed = True
             selector.disabled = True
             current.update("Active core: unavailable")
@@ -1504,6 +1513,14 @@ class SilicoreDashboardApp(App[None]):
                     (str(selected["endpoint"]), "dim"),
                 )
             )
+
+    def _mark_disconnected(self, error: ConnectionError) -> None:
+        self._connected = False
+        self._firmware_candidates.clear()
+        self._append_output(f"Connection lost: {error}", error=True)
+        self.query_one("#target-state", Static).update("Disconnected")
+        self.query_one("#core-select", Select).disabled = True
+        self.query_one("#core-current", Static).update("Active core: unavailable")
 
     async def _execute_project_command(self, command: str) -> bool:
         """Load a local RTOS source project into the remote GDB session."""
@@ -2921,11 +2938,16 @@ class SilicoreDashboardApp(App[None]):
             return
         async with self._target_refresh_lock:
             await self._refresh_cores()
+            if not self._connected:
+                return
             if self._target_status_refresh_failed:
                 return
             try:
                 data = await self.client.request("target.status", timeout=5)
-            except (RpcError, ConnectionError, TimeoutError):
+            except ConnectionError as error:
+                self._mark_disconnected(error)
+                return
+            except (RpcError, TimeoutError):
                 self._target_status_refresh_failed = True
                 return
             state = str(data.get("state", "unknown")).lower()

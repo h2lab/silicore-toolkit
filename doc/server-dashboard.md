@@ -132,7 +132,13 @@ list, even when the server is disconnected. The central panel retains the
 available. On a narrow terminal the panels stack vertically. Focus the tab bar
 and use the left and right arrow keys to reach tabs outside the visible width.
 The dashboard reports a connection failure when offline, but local operations
-remain available. Submitting a command or agent request selects **Output** so
+remain available. `firmware list`, `firmware select`, `firmware architecture`,
+`firmware cfg` and the local path-analysis commands work without pyGdbServer.
+If the server disconnects, the dashboard reports the loss and remains available
+for local analysis.
+`firmware candidates` and `firmware dump` still require a connected target;
+`firmware suggest` requires a server connection for agent context. Submitting
+a command or agent request selects **Output** so
 its response remains visible. `--firmware-workspace DIR` selects the local
 workspace until a named project is selected; a selected project uses its own
 `firmware/` directory.
