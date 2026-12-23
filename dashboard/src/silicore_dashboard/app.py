@@ -1693,12 +1693,17 @@ class SilicoreDashboardApp(App[None]):
         try:
             response = await self.client.request("target.cores", timeout=5)
         except ConnectionError as error:
-            self._mark_disconnected(error)
+            if self.is_running:
+                self._mark_disconnected(error)
             return
         except (RpcError, TimeoutError):
+            if not self.is_running:
+                return
             self._core_refresh_failed = True
             selector.disabled = True
             current.update("Active core: unavailable")
+            return
+        if not self.is_running:
             return
         cores = response.get("cores", [])
         options = [(f"Core {core['id']} | {core['name']}", core["id"]) for core in cores]
@@ -3662,21 +3667,24 @@ class SilicoreDashboardApp(App[None]):
 
     async def _refresh_target_status(self) -> None:
         """Refresh target execution state and the selected debug AP/core."""
-        if not self._connected or self._target_refresh_lock.locked():
+        if not self.is_running or not self._connected or self._target_refresh_lock.locked():
             return
         async with self._target_refresh_lock:
             await self._refresh_cores()
-            if not self._connected:
+            if not self.is_running or not self._connected:
                 return
             if self._target_status_refresh_failed:
                 return
             try:
                 data = await self.client.request("target.status", timeout=5)
             except ConnectionError as error:
-                self._mark_disconnected(error)
+                if self.is_running:
+                    self._mark_disconnected(error)
                 return
             except (RpcError, TimeoutError):
                 self._target_status_refresh_failed = True
+                return
+            if not self.is_running:
                 return
             state = str(data.get("state", "unknown")).lower()
             if state in {"stopped", "break"}:

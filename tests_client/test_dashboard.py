@@ -873,3 +873,42 @@ def test_target_status_error_after_svd_read_stops_background_retries() -> None:
                 assert "svd.peripherals" in requests
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("delayed_method", ["target.cores", "target.status"])
+@pytest.mark.parametrize("fails", [False, True])
+def test_target_refresh_response_after_dashboard_shutdown(delayed_method: str, fails: bool) -> None:
+    """Pending target responses must not update widgets after shutdown."""
+
+    async def exercise() -> None:
+        requested = asyncio.Event()
+        release = asyncio.Event()
+        app = SilicoreDashboardApp("ws://127.0.0.1:1")
+        app._connect_and_initialize = AsyncMock()
+
+        async def request(method: str, **kwargs: Any) -> dict[str, Any]:
+            if method == delayed_method:
+                requested.set()
+                await release.wait()
+                if fails:
+                    raise ConnectionError("connection closed")
+            if method == "target.cores":
+                return {
+                    "cores": [
+                        {"id": 0, "name": "core", "selected": True, "endpoint": "localhost:3333"}
+                    ]
+                }
+            assert method == "target.status"
+            return {"state": "stopped"}
+
+        app.client.request = AsyncMock(side_effect=request)
+        async with app.run_test(size=(150, 48)):
+            app._connected = True
+            refresh = asyncio.create_task(app._refresh_target_status())
+            await asyncio.wait_for(requested.wait(), timeout=2)
+        release.set()
+        await asyncio.wait_for(refresh, timeout=2)
+        if delayed_method == "target.cores":
+            assert app.client.request.await_count == 1
+
+    asyncio.run(exercise())
