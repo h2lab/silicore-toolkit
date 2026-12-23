@@ -246,7 +246,7 @@ The three threat sections expose the selected model's latest revision as
 assumptions, not verified target facts. Each page carries `model_id` and
 `model_version`: restart the inspection if they change between pages. Without
 a selected model, the sections report its absence. Selecting a model does not
-bind a revision to a dossier. After `project --load`, project details are
+bind a revision to a dossier. After `project select`, project details are
 historical and saved source access is not restored.
 
 The tool is offered to every provider with a loaded or selected project, independently of

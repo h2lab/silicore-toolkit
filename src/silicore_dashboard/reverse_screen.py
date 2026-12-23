@@ -233,6 +233,25 @@ class ReversePanel(Vertical):
         """Return whether the current review retains project-link provenance."""
         return self._project_link is not None
 
+    def current_review(self) -> tuple[ReverseSnapshot, int | None, str] | None:
+        """Return the displayed independent review for a context switch."""
+        if self._snapshot is None or self._project_link is not None:
+            return None
+        return self._snapshot, self._entrypoint, self._entrypoint_description
+
+    def select_firmware(self, image: FirmwareImage) -> None:
+        """Clear a review that belongs to a different selected image."""
+        if self._busy or self._project_changing():
+            raise ValueError("wait for the current project or review operation")
+        self._image_generation += 1
+        if self._snapshot is not None and self._snapshot.image.image_id != image.image_id:
+            self._clear_review()
+        if not any(item.image_id == image.image_id for item in self._images):
+            self._images = (*self._images, image)
+        selector = self.query_one("#reverse-image", Select)
+        selector.set_options([(item.image_id, item.image_id) for item in self._images])
+        selector.value = image.image_id
+
     async def project_changed(self) -> None:
         """Discard UI selections from the previous project and reload its workspace."""
         self._image_generation += 1
@@ -604,10 +623,15 @@ class ReversePanel(Vertical):
             self._status("CFG candidates merged; reverse names and MMIO evidence are preserved.")
 
     def show_reverse(
-        self, snapshot: ReverseSnapshot, entrypoint: int | None, description: str
+        self,
+        snapshot: ReverseSnapshot,
+        entrypoint: int | None,
+        description: str,
+        *,
+        project_restore: bool = False,
     ) -> None:
         """Display a verified offline reverse snapshot and its bounded call graph."""
-        if self._busy or self._project_changing():
+        if self._busy or (self._project_changing() and not project_restore):
             raise ValueError("wait for the current project or review operation")
         self._image_generation += 1
         self._clear_review()

@@ -7,6 +7,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 
 from websockets.exceptions import ConnectionClosed
 
+from silicore_analysis import import_provider_result
 from silicore_dashboard.analysis import (
     AnalysisError,
     AnalysisIndirectProvider,
@@ -26,9 +28,11 @@ from silicore_dashboard.analysis import (
     AnalysisProvider,
     save_analysis_result,
 )
+from silicore_dashboard.analysis.provider import save_cfg_result
 from silicore_dashboard.metrics import MetricSpan, MetricsRecorder, MetricValue
 from silicore_dashboard.firmware import FirmwareWorkspace, decode_dump_candidates
 from silicore_dashboard.rpc import RpcError
+from silicore_dashboard.reverse import validate_cfg_results
 from silicore_dashboard.workspace import AGENT_DOWNLOAD_MAX_BYTES, download_workspace_file
 
 from .approval import AuditorApprover, create_approval_request
@@ -1782,15 +1786,44 @@ class ToolGateway:
             functions = result.get("functions")
             if not isinstance(functions, list):
                 raise AnalysisError("analysis provider returned a result without functions")
-            await asyncio.to_thread(save_analysis_result, image, provider.provider_id, result)
+            if call.name == "firmware_cfg":
+                cfg = import_provider_result(result)
+                base_path = image.directory / "analysis" / f"{provider.provider_id}-v1.json"
+                if base_path.is_symlink():
+                    raise AnalysisError("analysis result path must not be a symbolic link")
+                if base_path.exists():
+                    base, _ = await asyncio.to_thread(
+                        load_firmware_analysis, image, provider.provider_id
+                    )
+                    validate_cfg_results(base, ((cfg, ""),))
+                result_file = await asyncio.to_thread(
+                    save_cfg_result, image, provider.provider_id, result
+                )
+                if not base_path.exists():
+                    await asyncio.to_thread(
+                        save_analysis_result, image, provider.provider_id, result
+                    )
+            else:
+                result_file = await asyncio.to_thread(
+                    save_analysis_result, image, provider.provider_id, result
+                )
             program = result.get("program")
             language = program.get("language_id") if isinstance(program, dict) else None
+            result_sha256 = await asyncio.to_thread(
+                lambda: hashlib.sha256(result_file.read_bytes()).hexdigest()
+            )
             return {
                 "image_id": image.image_id,
                 "provider": provider.provider_id,
                 "functions": len(functions),
                 "language_id": language if isinstance(language, str) else None,
-                "result_file": f"{provider.provider_id}-v1.json",
+                "result_file": result_file.name,
+                "result_sha256": result_sha256,
+                "snapshot_file": (
+                    result_file.name
+                    if call.name == "firmware_cfg"
+                    else f"{provider.provider_id}-snapshot-{result_sha256}.json"
+                ),
                 "limitations": result.get("limitations", []),
             }
         if call.name in {"firmware_paths", "firmware_check_path", "firmware_reachability"}:
@@ -1818,12 +1851,17 @@ class ToolGateway:
                 asyncio.to_thread(provider.resolve_indirect, image), timeout=call.timeout
             )
             await asyncio.to_thread(save_indirect_result, image, analysis, digest, scan)
+            _, indirect_sha256 = await asyncio.to_thread(
+                load_indirect_result, image, analysis, digest
+            )
             references, failures = scan["references"], scan["failures"]
             if not isinstance(references, list) or not isinstance(failures, list):
                 raise AnalysisError("indirect analysis returned an invalid scan summary")
             return {
                 "image_id": image.image_id,
                 "provider": provider.provider_id,
+                "indirect_sha256": indirect_sha256,
+                "snapshot_file": f"{provider.provider_id}-indirect-snapshot-{indirect_sha256}.json",
                 "references": len(references),
                 "functions_total": scan["functions_total"],
                 "functions_scanned": scan["functions_scanned"],

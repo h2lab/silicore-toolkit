@@ -315,6 +315,14 @@ class AgentController:
         self._store = replacement
         self._store_path = path
 
+    def deselect_project_store(self) -> None:
+        """Return to the configured standalone conversation journal."""
+        self.check_project_switch()
+        if self._store is not None:
+            self._store.close()
+        self._store = None
+        self._store_path = self._settings.store_path
+
     def conversation_store(self) -> ContextStore:
         """Return the conversation journal, persistent only when configured."""
         return self._open_store()

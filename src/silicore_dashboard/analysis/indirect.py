@@ -22,7 +22,7 @@ from silicore_analysis import (
 
 from ..firmware import FirmwareImage
 from ..llm.contracts import JsonObject
-from .provider import AnalysisError, verify_analysis_input
+from .provider import AnalysisError, _write_immutable_result, verify_analysis_input
 
 _MAX_RESULT_BYTES = 16 * 1024 * 1024
 
@@ -201,6 +201,10 @@ def save_indirect_result(
         encoded = json.dumps(document, indent=2, ensure_ascii=True).encode("ascii") + b"\n"
         if len(encoded) > _MAX_RESULT_BYTES:
             raise AnalysisError("indirect analysis result exceeds the 16 MiB limit")
+        digest = hashlib.sha256(encoded).hexdigest()
+        _write_immutable_result(
+            destination.with_name(f"{analysis.provider}-indirect-snapshot-{digest}.json"), encoded
+        )
         temporary = destination.parent / f".{analysis.provider}-indirect-{uuid4().hex}.tmp"
         try:
             with temporary.open("xb") as output:
@@ -216,10 +220,18 @@ def save_indirect_result(
 
 
 def load_indirect_result(
-    image: FirmwareImage, analysis: FirmwareAnalysis, analysis_digest: str
+    image: FirmwareImage,
+    analysis: FirmwareAnalysis,
+    analysis_digest: str,
+    *,
+    snapshot_sha256: str | None = None,
 ) -> tuple[JsonObject, str]:
     """Load a verified indirect result and return it with its content digest."""
     path = _result_path(image, analysis.provider)
+    if snapshot_sha256 is not None:
+        if re.fullmatch(r"[0-9a-f]{64}", snapshot_sha256) is None:
+            raise AnalysisError("invalid archived indirect analysis digest")
+        path = path.with_name(f"{analysis.provider}-indirect-snapshot-{snapshot_sha256}.json")
     try:
         resolved = path.resolve(strict=True)
         resolved.relative_to(path.parent)
@@ -233,4 +245,7 @@ def load_indirect_result(
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RuntimeError) as error:
         raise AnalysisError(f"cannot load indirect analysis result: {error}") from error
     verify_analysis_input(image, analysis, analysis.provider)
-    return _validate(result, analysis, analysis_digest), hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256(data).hexdigest()
+    if snapshot_sha256 is not None and digest != snapshot_sha256:
+        raise AnalysisError("archived indirect analysis digest mismatch")
+    return _validate(result, analysis, analysis_digest), digest

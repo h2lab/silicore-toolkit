@@ -104,11 +104,11 @@ def test_standalone_product_commands_are_rejected(tmp_path: Path, action: str) -
     }[action]
 
     async def run() -> None:
-        with pytest.raises(ValueError, match="project --create or project --load"):
+        with pytest.raises(ValueError, match="project create or project select"):
             await app._execute_audit_command(f"audit product {command}")
         assert app._product.path is None
         await _select_product(app, tmp_path / "device" / "project.sqlite", create=True)
-        with pytest.raises(ValueError, match="project --create or project --load"):
+        with pytest.raises(ValueError, match="project create or project select"):
             await app._execute_audit_command(f"audit product {command}")
         assert app._product.path == tmp_path / "device" / "project.sqlite"
 

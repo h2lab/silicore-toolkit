@@ -484,6 +484,61 @@ def test_agent_path_tools_require_approval_and_dispatch(tmp_path: Path) -> None:
     asyncio.run(exercise())
 
 
+def test_agent_cfg_preserves_existing_reverse_analysis(tmp_path: Path) -> None:
+    class PathProvider(AnalysisRequester):
+        def analyze(self, image: FirmwareImage) -> JsonObject:
+            result = super().analyze(image)
+            result["functions"][0]["name"] = f"revision_{len(self.calls)}"
+            return result
+
+        def explore_paths(
+            self, image: FirmwareImage, operation: str, arguments: JsonObject
+        ) -> JsonObject:
+            return {"operation": operation}
+
+    async def exercise() -> None:
+        source = tmp_path / "firmware.bin"
+        source.write_bytes(b"CODE")
+        workspace = FirmwareWorkspace(tmp_path / "workspace")
+        image = workspace.import_image(source, 0x08000000)
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=True)
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(firmware_enabled=True, firmware_analysis_enabled=True),
+            approver=approve,
+            firmware_workspace=workspace,
+            analysis_provider=PathProvider(),
+        )
+        args = {"image_id": image.image_id}
+        (analyzed,) = await gateway.execute(
+            _plan(ToolCall("a", "firmware_analyze", args)), _context()
+        )
+        assert not analyzed.is_error
+        base = image.directory / "analysis" / "ghidra-v1.json"
+        original = base.read_bytes()
+        first_snapshot = (
+            image.directory / "analysis" / json.loads(analyzed.content)["result"]["snapshot_file"]
+        )
+        assert first_snapshot.read_bytes() == original
+        (cfg,) = await gateway.execute(_plan(ToolCall("b", "firmware_cfg", args)), _context())
+        assert not cfg.is_error, cfg.content
+        assert base.read_bytes() == original
+        saved = list((image.directory / "analysis").glob("ghidra-cfg-*.json"))
+        assert len(saved) == 1
+        assert json.loads(saved[0].read_bytes())["functions"][0]["name"] == "revision_2"
+        (updated,) = await gateway.execute(
+            _plan(ToolCall("c", "firmware_analyze", args)), _context()
+        )
+        assert not updated.is_error
+        assert base.read_bytes() != original
+        assert first_snapshot.read_bytes() == original
+
+    asyncio.run(exercise())
+
+
 def test_agent_can_analyze_and_browse_an_approved_local_image(tmp_path: Path) -> None:
     async def exercise() -> None:
         source = tmp_path / "firmware.bin"

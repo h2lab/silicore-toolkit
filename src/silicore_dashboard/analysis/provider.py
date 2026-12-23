@@ -180,6 +180,23 @@ def save_cfg_result(image: FirmwareImage, provider_id: str, result: JsonObject) 
     return _save_analysis_result(image, provider_id, result, cfg=True)
 
 
+def _write_immutable_result(destination: Path, data: bytes) -> None:
+    if destination.is_symlink():
+        raise AnalysisError("immutable analysis result path must not be a symbolic link")
+    if destination.exists():
+        if destination.read_bytes() != data:
+            raise AnalysisError("existing immutable analysis result does not match its digest")
+        return
+    temporary = destination.with_name(f".{uuid4().hex}.tmp")
+    try:
+        with temporary.open("xb") as output:
+            output.write(data)
+        temporary.replace(destination)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def _save_analysis_result(
     image: FirmwareImage, provider_id: str, result: JsonObject, *, cfg: bool
 ) -> Path:
@@ -195,16 +212,14 @@ def _save_analysis_result(
         raise AnalysisError("analysis directory must not be a symbolic link")
     analysis_directory.mkdir(exist_ok=True)
     encoded = (json.dumps(result, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
     if cfg:
-        digest = hashlib.sha256(encoded).hexdigest()
         destination = analysis_directory / f"{provider_id}-cfg-{digest}.json"
-        if destination.is_symlink():
-            raise AnalysisError("CFG result path must not be a symbolic link")
-        if destination.exists():
-            if destination.read_bytes() != encoded:
-                raise AnalysisError("existing CFG result does not match its content digest")
-            return destination
+        _write_immutable_result(destination, encoded)
+        return destination
     else:
+        snapshot = analysis_directory / f"{provider_id}-snapshot-{digest}.json"
+        _write_immutable_result(snapshot, encoded)
         destination = analysis_directory / f"{provider_id}-v1.json"
     temporary = analysis_directory / f".{provider_id}-{uuid4().hex}.tmp"
     try:
