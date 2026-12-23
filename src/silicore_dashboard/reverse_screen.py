@@ -22,7 +22,10 @@ from textual.widgets import (
     Static,
     TabbedContent,
     TabPane,
+    Tree,
 )
+
+from silicore_analysis.model import FirmwareAnalysis, FunctionAnalysis
 
 from .analysis import AnalysisError
 from .audit import ProjectContext
@@ -41,13 +44,25 @@ from .llm.store import (
 from .reverse import (
     ReverseSnapshot,
     TargetSvd,
+    attach_cfg_results,
     load_reverse_snapshot,
+    merged_call_graph,
+    read_annotations,
+    verify_reverse_sources,
     verify_reverse_snapshot,
 )
 from .rpc import RpcError
 from .project_firmware import current_project_firmware_link
 from .project_screen import ProductCommand, ProjectCommand, ProjectPanel
 from .projects import SavedProject
+
+_REVERSE_EMPTY_MESSAGE = (
+    "No firmware reverse loaded.\n\n"
+    "Acquire a firmware while connected: firmware candidates, firmware dump INDEX\n"
+    "Or select an existing image: firmware list, firmware select IMAGE_ID\n"
+    "Optional MMIO names: svd read FILE (or svd load while connected)\n"
+    "Reconstruct the call tree: firmware reverse"
+)
 
 
 class ReversePanel(Vertical):
@@ -65,6 +80,16 @@ class ReversePanel(Vertical):
     ReversePanel #reverse-link-context { height: 1; display: none; overflow: hidden; }
     ReversePanel #reverse-settings { height: auto; }
     ReversePanel #reverse-symbol-editor { height: auto; }
+    ReversePanel #reverse-call-tree { height: 1fr; min-height: 5; }
+    ReversePanel #reverse-image-view { height: 5; }
+    ReversePanel #reverse-tree-help { height: auto; }
+    ReversePanel #reverse-stale-warning { height: auto; display: none; color: $warning; }
+    ReversePanel #reverse-empty { height: auto; display: none; }
+    ReversePanel.reverse-empty #reverse-empty { display: block; }
+    ReversePanel.reverse-empty #reverse-call-tree,
+    ReversePanel.reverse-empty #reverse-tree-help,
+    ReversePanel.reverse-empty #reverse-settings,
+    ReversePanel.reverse-empty #reverse-image-view { display: none; }
     """
 
     def __init__(
@@ -84,6 +109,7 @@ class ReversePanel(Vertical):
         project_changing: Callable[[], bool],
     ) -> None:
         super().__init__()
+        self.add_class("reverse-empty")
         self._workspace = workspace
         self._skills_directory = skills_directory
         self._client = client
@@ -102,8 +128,12 @@ class ReversePanel(Vertical):
         self._images: tuple[FirmwareImage, ...] = ()
         self._image: FirmwareImage | None = None
         self._snapshot: ReverseSnapshot | None = None
+        self._graph_functions: dict[int, FunctionAnalysis] = {}
         self._project_link: tuple[SavedProject, JsonObject] | None = None
         self._image_generation = 0
+        self._entrypoint: int | None = None
+        self._entrypoint_description = "Unknown entry point"
+        self._approved_names: dict[int, str] = {}
 
     def compose(self) -> ComposeResult:
         """Create central output and review tabs with explicit annotation actions."""
@@ -113,6 +143,22 @@ class ReversePanel(Vertical):
                 yield Static("", id="agent-activity", markup=False)
                 yield RichLog(id="command-output", wrap=True, markup=False, highlight=False)
             with TabPane("Firmware", id="reverse-tab-image"):
+                yield Static(
+                    _REVERSE_EMPTY_MESSAGE,
+                    id="reverse-empty",
+                    markup=False,
+                )
+                yield Static(
+                    "Tab: focus  |  Up/Down: move  |  Space: expand/collapse",
+                    id="reverse-tree-help",
+                    markup=False,
+                )
+                yield Static(
+                    "Analysis changed; displayed tree is historical. Run firmware reverse again.",
+                    id="reverse-stale-warning",
+                    markup=False,
+                )
+                yield Tree("Run firmware reverse IMAGE_ID", id="reverse-call-tree")
                 with Collapsible(title="Image and sources", id="reverse-settings", collapsed=False):
                     yield Select[str]([], prompt="Select an image", id="reverse-image")
                     yield Input(
@@ -128,9 +174,6 @@ class ReversePanel(Vertical):
                         id="reverse-skills",
                     )
                     yield Checkbox("Include indirect references", id="reverse-indirect")
-                    with Horizontal(classes="reverse-row"):
-                        yield Button("Refresh", id="reverse-refresh")
-                        yield Button("Load", id="reverse-load", variant="primary")
                 yield RichLog(
                     id="reverse-image-view", wrap=True, markup=False, min_width=1, auto_scroll=False
                 )
@@ -203,7 +246,6 @@ class ReversePanel(Vertical):
 
     async def _refresh_images(self) -> bool:
         selector = self.query_one("#reverse-image", Select)
-        selected = selector.value
         generation = self._image_generation
         try:
             if self._project_link is not None:
@@ -217,6 +259,7 @@ class ReversePanel(Vertical):
             return False
         if generation != self._image_generation:
             return False
+        selected = selector.value
         self._images = images
         selector.set_options([(item.image_id, item.image_id) for item in images])
         if any(item.image_id == selected for item in images):
@@ -250,25 +293,11 @@ class ReversePanel(Vertical):
             if self._snapshot is not None:
                 self._status("Analysis updated; reload the review to use the new result.")
             else:
-                try:
-                    await self._load()
-                except (
-                    OSError,
-                    ValueError,
-                    AnalysisError,
-                    RpcError,
-                    ConnectionError,
-                    TimeoutError,
-                    StoreError,
-                    sqlite3.Error,
-                ) as error:
-                    self._status(f"Cannot load completed analysis: {error}")
+                self._status("Analysis available; run firmware reverse to load the call tree.")
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         """Handle explicit local review actions."""
         if event.button.id not in {
-            "reverse-refresh",
-            "reverse-load",
             "reverse-symbol-save",
         }:
             return
@@ -278,11 +307,7 @@ class ReversePanel(Vertical):
             return
         self._busy = True
         try:
-            if event.button.id == "reverse-refresh":
-                await self._refresh_images()
-            elif event.button.id == "reverse-load":
-                await self._load()
-            elif event.button.id == "reverse-symbol-save":
+            if event.button.id == "reverse-symbol-save":
                 await self._save_symbol()
         except (
             OSError,
@@ -490,7 +515,12 @@ class ReversePanel(Vertical):
     def _clear_review(self) -> None:
         self._image = None
         self._snapshot = None
+        self._graph_functions = {}
         self._project_link = None
+        self._entrypoint = None
+        self._entrypoint_description = "Unknown entry point"
+        self._approved_names.clear()
+        self.query_one("#reverse-stale-warning", Static).display = False
         self.query_one("#reverse-link-context", Static).update("")
         self.query_one("#reverse-link-context", Static).display = False
         self._symbols.clear()
@@ -500,6 +530,9 @@ class ReversePanel(Vertical):
         self._clear_views()
 
     def _clear_views(self) -> None:
+        self.add_class("reverse-empty")
+        self.query_one("#reverse-empty", Static).update(_REVERSE_EMPTY_MESSAGE)
+        self.query_one("#reverse-call-tree", Tree).reset("No firmware analysis loaded")
         for view in (
             "image",
             "functions",
@@ -515,8 +548,217 @@ class ReversePanel(Vertical):
                 "#reverse-image-view",
                 "Analysis limitations:\n" + "\n".join(snapshot.analysis.limitations),
             )
+        if snapshot.reference_limitations:
+            self._write(
+                "#reverse-image-view",
+                "Reverse limitations:\n" + "\n".join(snapshot.reference_limitations),
+            )
+        for cfg, digest in snapshot.cfg_results:
+            self._write(
+                "#reverse-image-view",
+                f"CFG contribution: {cfg.provider}, SHA-256 {digest}\n"
+                + "\n".join(cfg.limitations),
+            )
+        try:
+            annotations = read_annotations(snapshot)["annotations"]
+            if isinstance(annotations, list):
+                for item in annotations:
+                    if isinstance(item, dict):
+                        address, name = item.get("function_address"), item.get("applied_name")
+                        if (
+                            isinstance(address, int)
+                            and not isinstance(address, bool)
+                            and isinstance(name, str)
+                        ):
+                            self._approved_names[address] = name
+        except ValueError as error:
+            self._write("#reverse-image-view", f"Approved names unavailable: {error}")
+        self._render_call_tree()
         self._update_functions()
         self._render_peripherals()
+        self.remove_class("reverse-empty")
+
+    def begin_reverse(self) -> None:
+        """Indicate an ongoing reverse until its call tree is available."""
+        if self._snapshot is None:
+            self.query_one("#reverse-empty", Static).update(
+                "Firmware reverse in progress. See Output for analysis and correlation progress."
+            )
+
+    def finish_reverse(self) -> None:
+        """Restore the empty-state guidance if the reverse did not produce a review."""
+        if self._snapshot is None:
+            self.query_one("#reverse-empty", Static).update(_REVERSE_EMPTY_MESSAGE)
+
+    async def merge_cfg(
+        self, image_id: str, cfg_results: tuple[tuple[FirmwareAnalysis, str], ...]
+    ) -> None:
+        """Consolidate verified CFG contributions into the current call tree."""
+        snapshot = self._snapshot
+        if snapshot is not None and snapshot.image.image_id == image_id:
+            await asyncio.to_thread(verify_reverse_sources, snapshot)
+            if self._snapshot is not snapshot:
+                raise ValueError("firmware review changed while merging CFG; retry")
+            self._snapshot = attach_cfg_results(snapshot, cfg_results)
+            self._render_review(self._snapshot)
+            self._status("CFG candidates merged; reverse names and MMIO evidence are preserved.")
+
+    def show_reverse(
+        self, snapshot: ReverseSnapshot, entrypoint: int | None, description: str
+    ) -> None:
+        """Display a verified offline reverse snapshot and its bounded call graph."""
+        if self._busy or self._project_changing():
+            raise ValueError("wait for the current project or review operation")
+        self._image_generation += 1
+        self._clear_review()
+        self._image = snapshot.image
+        self._snapshot = snapshot
+        if not any(image.image_id == snapshot.image.image_id for image in self._images):
+            self._images = (*self._images, snapshot.image)
+        selector = self.query_one("#reverse-image", Select)
+        selector.set_options([(image.image_id, image.image_id) for image in self._images])
+        selector.value = snapshot.image.image_id
+        self._entrypoint = entrypoint
+        self._entrypoint_description = description
+        self._refresh_symbols()
+        self._refresh_conclusions()
+        self._render_review(snapshot)
+        self.query_one("#reverse-settings", Collapsible).collapsed = True
+        self._status(
+            f"Loaded {snapshot.image.image_id}; {len(snapshot.analysis.functions)} function(s). "
+            "Call graph and MMIO mappings are static candidates, not proof of execution."
+            + (" No SVD; MMIO correlation unavailable." if snapshot.profile is None else "")
+        )
+
+    def _function_label(self, address: int, name: str) -> str:
+        symbol = self._symbols.get(f"0x{address:x}")
+        approved = self._approved_names.get(address)
+        if symbol is not None:
+            return f"{address:#x} {symbol.label} [auditor; {name}]"
+        if approved is not None:
+            return f"{address:#x} {approved} [approved; {name}]"
+        if self._snapshot is not None:
+            for assessment in self._snapshot.assessments:
+                if assessment.function_start == address and assessment.proposals:
+                    proposal = assessment.proposals[0]
+                    return (
+                        f"{address:#x} {proposal.suggested_name} "
+                        f"[proposal, {proposal.confidence}; {name}]"
+                    )
+        return f"{address:#x} {name}"
+
+    def _render_call_tree(self) -> None:
+        tree = self.query_one("#reverse-call-tree", Tree)
+        snapshot = self._snapshot
+        if snapshot is None:
+            tree.reset("No firmware analysis loaded")
+            return
+        functions = merged_call_graph(snapshot)
+        self._graph_functions = functions
+        suffix = " · CFG contributions merged" if snapshot.cfg_results else ""
+        tree.reset(f"Static call graph · {self._entrypoint_description}{suffix}")
+        incoming = {
+            call.target
+            for function in functions.values()
+            for call in function.calls
+            if call.target in functions
+        }
+        roots = [address for address in sorted(functions) if address not in incoming]
+        if self._entrypoint in functions:
+            assert self._entrypoint is not None
+            roots = [
+                self._entrypoint,
+                *(address for address in roots if address != self._entrypoint),
+            ]
+        reached: set[int] = set()
+        pending = list(roots)
+        while pending:
+            address = pending.pop()
+            if address in reached:
+                continue
+            reached.add(address)
+            pending.extend(
+                call.target for call in functions[address].calls if call.target in functions
+            )
+
+        original_entries = {item.start for item in snapshot.analysis.functions}
+
+        def add_root(address: int) -> None:
+            function = functions[address]
+            cfg_only = address not in original_entries
+            tree.root.add(
+                Text(self._function_label(address, function.name) + (" [CFG]" if cfg_only else "")),
+                data={
+                    "kind": "firmware-call",
+                    "address": address,
+                    "path": (address,),
+                    "loaded": False,
+                },
+                allow_expand=bool(function.calls),
+            )
+
+        for address in roots:
+            add_root(address)
+        for address in sorted(set(functions) - reached):
+            add_root(address)
+        tree.root.expand()
+
+    def on_tree_node_expanded(self, event: Tree.NodeExpanded[object]) -> None:
+        """Expand only one call level, stopping recursion and cycles explicitly."""
+        if event.node.tree.id != "reverse-call-tree":
+            return
+        data = event.node.data
+        snapshot = self._snapshot
+        if not isinstance(data, dict) or data.get("kind") != "firmware-call" or snapshot is None:
+            return
+        if data.get("loaded"):
+            return
+        data["loaded"] = True
+        functions = self._graph_functions
+        function = functions.get(data["address"])
+        if function is None:
+            return
+        path = data["path"]
+        original = next(
+            (item for item in snapshot.analysis.functions if item.start == function.start), None
+        )
+        original_calls = (
+            {(call.source, call.target) for call in original.calls}
+            if original is not None
+            else set()
+        )
+        for call in function.calls[:500]:
+            target = functions.get(call.target)
+            provenance = " [CFG]" if (call.source, call.target) not in original_calls else ""
+            if target is None:
+                event.node.add_leaf(
+                    Text(f"{call.target:#x} {call.target_name or '(unresolved)'}{provenance}")
+                )
+            elif call.target in path:
+                event.node.add_leaf(
+                    Text(self._function_label(call.target, target.name) + provenance + " [cycle]")
+                )
+            elif len(path) >= 32:
+                event.node.add_leaf(
+                    Text(
+                        self._function_label(call.target, target.name)
+                        + provenance
+                        + " [depth limit]"
+                    )
+                )
+            else:
+                event.node.add(
+                    Text(self._function_label(call.target, target.name) + provenance),
+                    data={
+                        "kind": "firmware-call",
+                        "address": call.target,
+                        "path": (*path, call.target),
+                        "loaded": False,
+                    },
+                    allow_expand=bool(target.calls),
+                )
+        if len(function.calls) > 500:
+            event.node.add_leaf(f"{len(function.calls) - 500} calls omitted")
 
     def _refresh_conclusions(self) -> None:
         snapshot = self._snapshot
@@ -647,6 +889,7 @@ class ReversePanel(Vertical):
             note,
         )
         self._refresh_symbols()
+        self._render_call_tree()
         self._update_functions()
         suffix = "" if self._journal_persistent else " Memory only; configure --llm-store."
         self._status(f"Local name saved; Ghidra was not modified.{suffix}")

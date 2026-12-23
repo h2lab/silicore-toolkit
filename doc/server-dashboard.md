@@ -133,7 +133,8 @@ available. On a narrow terminal the panels stack vertically. Focus the tab bar
 and use the left and right arrow keys to reach tabs outside the visible width.
 The dashboard reports a connection failure when offline, but local operations
 remain available. `firmware list`, `firmware select`, `firmware architecture`,
-`firmware cfg` and the local path-analysis commands work without pyGdbServer.
+`firmware cfg`, `firmware reverse`, local `svd read` and the local
+path-analysis commands work without pyGdbServer.
 If the server disconnects, the dashboard reports the loss and remains available
 for local analysis.
 `firmware candidates` and `firmware dump` still require a connected target;
@@ -208,7 +209,8 @@ firmware read ./firmware.bin --address 0x08000000
 firmware list
 firmware select 1
 firmware architecture
-firmware cfg
+svd read ./device.svd
+firmware reverse
 ```
 
 The inferred architecture and entry point are hypotheses, not proof. For
@@ -240,29 +242,39 @@ not establish that a connected target runs that image.
 
 ### Inspect firmware and name functions
 
-Select the central **Firmware** tab, expand **Image and sources** if necessary,
-select the image and check its provider identifier (`angr` by default, or
-`ghidra` when enabled). Enter a local SVD path or tick **Use connected target SVD**, then
-click **Load**. Do not select both SVD sources.
-The target SVD is retrieved from the server, not from its filesystem path.
-The settings collapse after a successful load; reopen them to change inputs.
-Successful agent dump and analysis operations also refresh the list. Select an
-image after the initial load; a selected image remains selected on refresh.
-If it has no saved analysis yet, **Load** displays its manifest and says that
-analysis is still needed.
-**Refresh** also lists images created outside this dashboard. The SVD and
-skills path are optional; leave them empty to inspect the image manifest
-and provider-exported functions without hardware correlation. To use the
-supplied STM32 recognition rules without enabling an LLM, enter the absolute
-path to the project's `skills` directory in **Skills directory**. With an
-installed package, use its installed
-`share/silicore-toolkit/skills` directory, or enable `--llm-skills` to
-prepopulate it. Tick **Indirect** only after `firmware resolve-indirect`
-completed for the same image and analysis.
+Run `firmware reverse IMAGE_ID` to reconstruct the call tree without a target.
+To also correlate MMIO accesses and suggest hardware names, first load an SVD
+using `svd read FILE` offline or `svd load` when connected. Without an SVD,
+the dashboard explicitly reports that correlation is unavailable. A valid
+saved analysis is reused; otherwise the selected provider analyzes the image.
+A selected firmware can omit the ID.
+Output reports when the reverse starts, its analysis and SVD/MMIO stages, and
+when it finishes. Firmware and SVD commands submitted while another such command
+is running are queued in submission order.
+`firmware cfg IMAGE_ID` merges angr call candidates into the existing tree
+without discarding its names or SVD/MMIO findings; CFG-only functions are not
+automatically rescanned for MMIO.
+The connected target SVD is obtained from the server, not its filesystem path;
+after disconnecting, load a local SVD to start another reverse.
+
+The **Firmware** tab shows the static call tree and the image manifest. Its
+root identifies an ELF entry, an operator-selected entry, an unverified
+Cortex-M vector-table candidate, or an unknown entry. Expanding nodes shows
+known calls, with explicit cycle and depth limits. Hardware-derived names are
+proposals marked with confidence and their original function names; they do
+not overwrite approved names. Recognition uses bundled hardware rules, or the
+configured skills directory, even without an LLM. Editable installations use
+the rules in their source tree. If rules are unavailable, the dashboard reports
+this and still performs MMIO correlation.
+
+Before a reverse is loaded, the tab instead displays the acquisition,
+selection, SVD loading and reverse commands. To navigate the tree, press Tab
+to focus it, Up/Down to move, and Space to expand or collapse a call.
 
 The tabs show:
 
-- **Firmware**: manifest, artifacts, regions, unreadable blocks and hashes.
+- **Firmware**: reconstructed call tree, manifest, artifacts, regions, unreadable
+  blocks and hashes.
 - **Symbols**: filter by name or hexadecimal entry address, select a function,
   inspect its instructions, calls, recovered CFG blocks and recorded LLM
   interpretations, and save an auditor-selected local name and note. The original

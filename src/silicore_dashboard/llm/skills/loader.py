@@ -8,6 +8,8 @@ from importlib.metadata import PackageNotFoundError, distribution
 import json
 import re
 from typing import Literal
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 import yaml
 
@@ -47,9 +49,30 @@ def bundled_skills_directory() -> Path:
             and parts[-1] == "SKILL.md"
         ):
             roots.add(Path(str(package.locate_file(file))).parent.parent.resolve())
-    if len(roots) != 1:
-        raise SkillError("installed skill data is unavailable; specify a skills directory")
-    return roots.pop()
+    if len(roots) == 1:
+        return roots.pop()
+    if not roots:
+        try:
+            metadata = package.read_text("direct_url.json")
+            source = json.loads(metadata) if metadata is not None else None
+            info = source.get("dir_info") if isinstance(source, dict) else None
+            url = source.get("url") if isinstance(source, dict) else None
+            if isinstance(info, dict) and info.get("editable") is True and isinstance(url, str):
+                parsed = urlsplit(url)
+                if (
+                    parsed.scheme == "file"
+                    and parsed.netloc in ("", "localhost")
+                    and not parsed.query
+                    and not parsed.fragment
+                ):
+                    root = Path(url2pathname(parsed.path)).resolve(strict=True)
+                    module = root / "src/silicore_dashboard/llm/skills/loader.py"
+                    skills = root / "skills"
+                    if module.resolve(strict=True) == Path(__file__).resolve() and skills.is_dir():
+                        return skills
+        except (OSError, RuntimeError, UnicodeError, ValueError) as error:
+            raise SkillError(f"cannot resolve editable skill data: {error}") from error
+    raise SkillError("installed skill data is unavailable; specify a skills directory")
 
 
 def validate_skill_arguments(name: str, arguments: JsonObject) -> None:

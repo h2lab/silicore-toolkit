@@ -3,7 +3,7 @@
 
 """Local, snapshot-bound firmware review and annotation persistence."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Mapping
 import hashlib
 import json
@@ -16,15 +16,17 @@ from silicore_analysis import (
     FirmwareHardwareProfile,
     FunctionHardwareAssessment,
     IndirectReference,
+    MemoryReference,
     correlate_mmio,
     load_svd_device,
     profile_hardware_functions,
 )
+from silicore_analysis.model import FunctionAnalysis
 
 from .analysis.indirect import indirect_references, load_indirect_result
 from .firmware import FirmwareImage
 from .llm.contracts import JsonObject, JsonValue
-from .llm.firmware_evidence import load_firmware_analysis
+from .llm.firmware_evidence import load_cfg_results, load_firmware_analysis
 from .llm.skills import SkillBrowser
 
 
@@ -43,6 +45,9 @@ class ReverseSnapshot:
     indirect_sha256: str | None
     target_context_id: str | None = None
     svd_model_sha256: str | None = None
+    reference_sha256: str | None = None
+    reference_limitations: tuple[str, ...] = ()
+    cfg_results: tuple[tuple[FirmwareAnalysis, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -61,15 +66,32 @@ def load_reverse_snapshot(
     skills_directory: Path | None,
     include_indirect: bool = False,
     target_svd: TargetSvd | None = None,
+    extra_references: tuple[tuple[int, MemoryReference], ...] = (),
+    reference_limitations: tuple[str, ...] = (),
 ) -> ReverseSnapshot:
     """Load verified analysis and, if requested, correlate a local SVD and rules."""
     analysis, result_digest = load_firmware_analysis(image, provider)
+    cfg_provider = "angr" if provider == "ghidra" else provider
+    cfg_results = load_cfg_results(image, cfg_provider)
+    validate_cfg_results(analysis, cfg_results)
     if svd_path is not None and target_svd is not None:
         raise ValueError("choose either a local SVD or the target SVD")
     if svd_path is None and target_svd is None:
         if include_indirect:
             raise ValueError("an SVD is required to include indirect correlations")
-        return ReverseSnapshot(image, analysis, result_digest, None, None, None, (), False, None)
+        return ReverseSnapshot(
+            image,
+            analysis,
+            result_digest,
+            None,
+            None,
+            None,
+            (),
+            False,
+            None,
+            reference_limitations=reference_limitations,
+            cfg_results=cfg_results,
+        )
     path: Path | None = None
     if target_svd is not None:
         device = target_svd.device
@@ -90,7 +112,36 @@ def load_reverse_snapshot(
     if include_indirect:
         document, indirect_digest = load_indirect_result(image, analysis, result_digest)
         indirect = indirect_references(document)
-    profile = correlate_mmio(analysis, device, indirect)
+    analysis_for_correlation = analysis
+    reference_digest: str | None = None
+    if extra_references:
+        entries = {function.start: function for function in analysis.functions}
+        grouped: dict[int, list[MemoryReference]] = {}
+        records: list[tuple[int, int, int, str]] = []
+        for address, reference in extra_references:
+            function = entries.get(address)
+            if function is None or not function.start <= reference.source < function.end:
+                raise ValueError("reconstructed reference does not belong to an analyzed function")
+            grouped.setdefault(address, []).append(reference)
+            records.append((address, reference.source, reference.target, reference.kind))
+        reference_digest = hashlib.sha256(
+            json.dumps(sorted(records), separators=(",", ":")).encode("ascii")
+        ).hexdigest()
+        analysis_for_correlation = replace(
+            analysis,
+            functions=tuple(
+                replace(
+                    function,
+                    memory_references=tuple(
+                        dict.fromkeys(
+                            (*function.memory_references, *grouped.get(function.start, ()))
+                        )
+                    ),
+                )
+                for function in analysis.functions
+            ),
+        )
+    profile = correlate_mmio(analysis_for_correlation, device, indirect)
     assessments: tuple[FunctionHardwareAssessment, ...] = ()
     if skills_directory is not None:
         browser = SkillBrowser(skills_directory)
@@ -111,7 +162,74 @@ def load_reverse_snapshot(
         indirect_digest,
         target_svd.context_id if target_svd is not None else None,
         model_digest,
+        reference_digest,
+        reference_limitations,
+        cfg_results,
     )
+
+
+def _architecture_family(language: str) -> str:
+    value = language.lower()
+    if value.startswith(("aarch64", "arm64")):
+        return "aarch64"
+    if value.startswith("arm"):
+        return "arm"
+    if value.startswith("riscv"):
+        if "64" in value:
+            return "riscv64"
+        if "32" in value:
+            return "riscv32"
+    if value.startswith(("x86", "amd64")):
+        return "x86-64" if "64" in value else "x86"
+    return value.split(":", 1)[0]
+
+
+def validate_cfg_results(
+    analysis: FirmwareAnalysis, cfg_results: tuple[tuple[FirmwareAnalysis, str], ...]
+) -> None:
+    """Reject CFG contributions with incompatible input or address-space metadata."""
+    for cfg, _ in cfg_results:
+        if (
+            cfg.image_id != analysis.image_id
+            or cfg.sha256 != analysis.sha256
+            or cfg.program.image_base != analysis.program.image_base
+            or cfg.program.endianness != analysis.program.endianness
+            or _architecture_family(cfg.program.language_id)
+            != _architecture_family(analysis.program.language_id)
+        ):
+            raise ValueError(
+                "CFG and reverse analysis describe incompatible firmware or architecture"
+            )
+        if len({item.start for item in cfg.functions}) != len(cfg.functions):
+            raise ValueError("CFG contains duplicate function entry addresses")
+
+
+def attach_cfg_results(
+    snapshot: ReverseSnapshot, cfg_results: tuple[tuple[FirmwareAnalysis, str], ...]
+) -> ReverseSnapshot:
+    """Attach separately attributed CFG evidence without changing the reverse identity."""
+    validate_cfg_results(snapshot.analysis, cfg_results)
+    return replace(snapshot, cfg_results=cfg_results)
+
+
+def merged_call_graph(snapshot: ReverseSnapshot) -> dict[int, FunctionAnalysis]:
+    """Union call candidates by exact entry and call-site addresses."""
+    functions = {item.start: item for item in snapshot.analysis.functions}
+    for cfg, _ in snapshot.cfg_results:
+        for item in cfg.functions:
+            original = functions.get(item.start)
+            if original is None:
+                functions[item.start] = item
+                continue
+            known = {(call.source, call.target) for call in original.calls}
+            added = []
+            for call in item.calls:
+                key = (call.source, call.target)
+                if key not in known:
+                    added.append(call)
+                    known.add(key)
+            functions[item.start] = replace(original, calls=(*original.calls, *added))
+    return functions
 
 
 def _annotation_path(snapshot: ReverseSnapshot) -> Path:
@@ -121,7 +239,7 @@ def _annotation_path(snapshot: ReverseSnapshot) -> Path:
 
 
 def _identity(snapshot: ReverseSnapshot) -> JsonObject:
-    return {
+    result: JsonObject = {
         "image_id": snapshot.analysis.image_id,
         "provider": snapshot.analysis.provider,
         "input_sha256": snapshot.analysis.sha256,
@@ -129,6 +247,9 @@ def _identity(snapshot: ReverseSnapshot) -> JsonObject:
         "svd_sha256": snapshot.svd_sha256,
         "indirect_sha256": snapshot.indirect_sha256,
     }
+    if snapshot.reference_sha256 is not None:
+        result["reference_sha256"] = snapshot.reference_sha256
+    return result
 
 
 def read_annotations(snapshot: ReverseSnapshot) -> JsonObject:
@@ -176,26 +297,36 @@ def read_annotations(snapshot: ReverseSnapshot) -> JsonObject:
     return cast(JsonObject, value)
 
 
-def verify_reverse_snapshot(snapshot: ReverseSnapshot, target_svd: TargetSvd | None = None) -> None:
-    """Reject changed firmware, analysis, SVD or indirect evidence."""
+def verify_reverse_sources(snapshot: ReverseSnapshot) -> None:
+    """Reject changed local analysis, CFG, SVD or indirect evidence."""
     current, digest = load_firmware_analysis(snapshot.image, snapshot.analysis.provider)
     if current != snapshot.analysis or digest != snapshot.result_sha256:
         raise ValueError("analysis changed; reload the review")
+    if snapshot.cfg_results:
+        provider = snapshot.cfg_results[0][0].provider
+        current_cfg = load_cfg_results(snapshot.image, provider)
+        if not all(item in current_cfg for item in snapshot.cfg_results):
+            raise ValueError("CFG analysis changed; reload the review")
     if (
         snapshot.svd_path is not None
         and hashlib.sha256(snapshot.svd_path.read_bytes()).hexdigest() != snapshot.svd_sha256
     ):
         raise ValueError("SVD changed; reload the review")
+    if snapshot.include_indirect:
+        _, digest = load_indirect_result(snapshot.image, snapshot.analysis, snapshot.result_sha256)
+        if digest != snapshot.indirect_sha256:
+            raise ValueError("indirect analysis changed; reload the review")
+
+
+def verify_reverse_snapshot(snapshot: ReverseSnapshot, target_svd: TargetSvd | None = None) -> None:
+    """Reject changed firmware, analysis, SVD or indirect evidence."""
+    verify_reverse_sources(snapshot)
     if snapshot.target_context_id is not None and (
         target_svd is None
         or target_svd.context_id != snapshot.target_context_id
         or target_svd.sha256 != snapshot.svd_sha256
     ):
         raise ValueError("target context or SVD changed; reload the review")
-    if snapshot.include_indirect:
-        _, digest = load_indirect_result(snapshot.image, snapshot.analysis, snapshot.result_sha256)
-        if digest != snapshot.indirect_sha256:
-            raise ValueError("indirect analysis changed; reload the review")
 
 
 def _write_annotations(snapshot: ReverseSnapshot, document: JsonObject) -> None:

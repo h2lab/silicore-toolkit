@@ -46,13 +46,42 @@ def _page_records(
 
 def load_firmware_analysis(image: FirmwareImage, provider: str) -> tuple[FirmwareAnalysis, str]:
     """Load a provider result contained within the selected image's analysis directory."""
+    return _load_firmware_result(image, provider, f"{provider}-v1.json")
+
+
+def load_cfg_results(
+    image: FirmwareImage, provider: str
+) -> tuple[tuple[FirmwareAnalysis, str], ...]:
+    """Load verified, content-addressed CFG contributions for an image."""
+    if _PROVIDER_ID.fullmatch(provider) is None:
+        raise ValueError("invalid analysis provider identifier")
+    root = image.directory / "analysis"
+    if root.is_symlink():
+        raise ValueError("analysis directory must not be a symbolic link")
+    if not root.exists():
+        return ()
+    results = []
+    for path in sorted(root.glob(f"{provider}-cfg-*.json")):
+        match = re.fullmatch(rf"{re.escape(provider)}-cfg-([0-9a-f]{{64}})\.json", path.name)
+        if match is None or path.is_symlink():
+            raise ValueError("invalid CFG result filename or symbolic link")
+        analysis, digest = _load_firmware_result(image, provider, path.name)
+        if digest != match.group(1):
+            raise ValueError("CFG result digest does not match its filename")
+        results.append((analysis, digest))
+    return tuple(results)
+
+
+def _load_firmware_result(
+    image: FirmwareImage, provider: str, filename: str
+) -> tuple[FirmwareAnalysis, str]:
     if _PROVIDER_ID.fullmatch(provider) is None:
         raise ValueError("invalid analysis provider identifier")
     try:
         image_root = image.directory.resolve(strict=True)
         root = (image.directory / "analysis").resolve(strict=True)
         root.relative_to(image_root)
-        path = (root / f"{provider}-v1.json").resolve(strict=True)
+        path = (root / filename).resolve(strict=True)
         path.relative_to(root)
         data = path.read_bytes()
         document = json.loads(data)

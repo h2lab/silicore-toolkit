@@ -28,6 +28,7 @@ from silicore_dashboard.llm.instructions import agent_instructions
 from silicore_dashboard.llm.policy import ProtectionPolicy
 from silicore_dashboard.llm.provider import ToolResults
 from silicore_dashboard.llm.skills import SkillBrowser, SkillError
+import silicore_dashboard.llm.skills.loader as skills_loader
 from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
 from rpc_fakes import FakeRpcServer
 from test_llm_agent_cli import Recorder, TrackedProvider, _answer, _calls, _controller, _responses
@@ -48,6 +49,44 @@ def _fixture(root: Path) -> None:
 def _call(browser: SkillBrowser, name: str, **arguments: Any) -> dict[str, Any]:
     call = ToolCatalogue(include_skills=True).prepare(ToolCall("id", name, arguments))
     return browser.execute(name, json.loads(call.params_json))
+
+
+def test_bundled_skills_use_editable_install_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "source with spaces"
+    loader = root / "src/silicore_dashboard/llm/skills/loader.py"
+    loader.parent.mkdir(parents=True)
+    loader.touch()
+    _fixture(root / "skills")
+    metadata = json.dumps({"url": root.as_uri(), "dir_info": {"editable": True}})
+    package = type(
+        "EditableDistribution", (), {"files": (), "read_text": lambda self, _: metadata}
+    )()
+    monkeypatch.setattr(skills_loader, "distribution", lambda _: package)
+    monkeypatch.setattr(skills_loader, "__file__", str(loader))
+
+    directory = skills_loader.bundled_skills_directory()
+    assert directory == root / "skills"
+    assert (
+        SkillBrowser(directory).execute("skill_list", {"offset": 0, "limit": 10})["skills"][0][
+            "name"
+        ]
+        == "arm-cortex-m"
+    )
+
+
+@pytest.mark.parametrize("editable", [False, True])
+def test_bundled_skills_reject_untrusted_or_noneditable_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, editable: bool
+) -> None:
+    metadata = json.dumps({"url": tmp_path.as_uri(), "dir_info": {"editable": editable}})
+    package = type(
+        "UntrustedDistribution", (), {"files": (), "read_text": lambda self, _: metadata}
+    )()
+    monkeypatch.setattr(skills_loader, "distribution", lambda _: package)
+    with pytest.raises(SkillError, match="skill data"):
+        skills_loader.bundled_skills_directory()
 
 
 def test_list_load_and_reference_are_progressive_and_paginated(tmp_path: Path) -> None:

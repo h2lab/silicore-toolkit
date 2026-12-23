@@ -3,14 +3,21 @@
 
 """Provider-neutral contracts and persistence for firmware analysis results."""
 
+import hashlib
 import json
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
-from silicore_analysis import AnalysisImportError, FirmwareAnalysis, import_provider_result
+from silicore_analysis import (
+    AnalysisImportError,
+    FirmwareAnalysis,
+    MemoryReference,
+    import_provider_result,
+)
 
 from ..firmware import FirmwareError, FirmwareImage, firmware_input_identity
 from ..llm.contracts import JsonObject
@@ -70,6 +77,25 @@ class AnalysisIndirectProvider(Protocol):
 
     def resolve_indirect(self, image: FirmwareImage) -> JsonObject:
         """Return static reconstructed references and explicit scan limitations."""
+        ...
+
+
+@dataclass(frozen=True)
+class StaticReferenceScan:
+    """Bounded additional memory references and their explicit limitations."""
+
+    references: tuple[tuple[int, MemoryReference], ...]
+    limitations: tuple[str, ...]
+
+
+@runtime_checkable
+class AnalysisMemoryProvider(Protocol):
+    """Optional local reconstruction of static memory references."""
+
+    def resolve_memory_references(
+        self, image: FirmwareImage, analysis: FirmwareAnalysis
+    ) -> StaticReferenceScan:
+        """Recover additional candidate memory references from a verified image."""
         ...
 
 
@@ -146,6 +172,17 @@ def save_analysis_result(image: FirmwareImage, provider_id: str, result: JsonObj
     OSError
         If the result cannot be written or atomically replaced.
     """
+    return _save_analysis_result(image, provider_id, result, cfg=False)
+
+
+def save_cfg_result(image: FirmwareImage, provider_id: str, result: JsonObject) -> Path:
+    """Persist an immutable, content-addressed CFG contribution."""
+    return _save_analysis_result(image, provider_id, result, cfg=True)
+
+
+def _save_analysis_result(
+    image: FirmwareImage, provider_id: str, result: JsonObject, *, cfg: bool
+) -> Path:
     if _PROVIDER_ID.fullmatch(provider_id) is None:
         raise AnalysisError(f"invalid analysis provider identifier: {provider_id!r}")
     try:
@@ -154,13 +191,25 @@ def save_analysis_result(image: FirmwareImage, provider_id: str, result: JsonObj
         raise AnalysisError(f"invalid provider analysis result: {error}") from error
     verify_analysis_input(image, analysis, provider_id)
     analysis_directory = image.directory / "analysis"
+    if analysis_directory.is_symlink():
+        raise AnalysisError("analysis directory must not be a symbolic link")
     analysis_directory.mkdir(exist_ok=True)
-    destination = analysis_directory / f"{provider_id}-v1.json"
+    encoded = (json.dumps(result, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if cfg:
+        digest = hashlib.sha256(encoded).hexdigest()
+        destination = analysis_directory / f"{provider_id}-cfg-{digest}.json"
+        if destination.is_symlink():
+            raise AnalysisError("CFG result path must not be a symbolic link")
+        if destination.exists():
+            if destination.read_bytes() != encoded:
+                raise AnalysisError("existing CFG result does not match its content digest")
+            return destination
+    else:
+        destination = analysis_directory / f"{provider_id}-v1.json"
     temporary = analysis_directory / f".{provider_id}-{uuid4().hex}.tmp"
     try:
-        with temporary.open("x", encoding="utf-8") as output:
-            json.dump(result, output, indent=2, ensure_ascii=False)
-            output.write("\n")
+        with temporary.open("xb") as output:
+            output.write(encoded)
         temporary.replace(destination)
     except OSError:
         temporary.unlink(missing_ok=True)
