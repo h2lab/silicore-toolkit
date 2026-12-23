@@ -5,6 +5,8 @@
 
 import hashlib
 import importlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -26,10 +28,64 @@ _LIMITATIONS = (
 )
 
 
+@contextmanager
+def verified_angr_project(image: FirmwareImage) -> Iterator[tuple[Any, Any, str]]:
+    """Stage an ELF, verify its digest and yield a lazily loaded angr project."""
+    try:
+        angr = importlib.import_module("angr")
+        engine_errors = (
+            angr.errors.AngrError,
+            importlib.import_module("cle.errors").CLEError,
+            importlib.import_module("pyvex.errors").PyVEXError,
+            importlib.import_module("archinfo.archerror").ArchError,
+            importlib.import_module("capstone").CsError,
+        )
+    except (ImportError, OSError) as error:
+        raise AnalysisError(
+            "angr or a required dependency cannot be imported; "
+            f"reinstall silicore-toolkit and its dependencies: {error}"
+        ) from error
+    try:
+        selected = FirmwareWorkspace(image.directory.parent).get_image(image.image_id)
+        if selected is None or selected.directory != image.directory:
+            raise AnalysisError("firmware image is missing or is not in its workspace")
+        digest, load_address = firmware_input_identity(selected)
+        artifacts = selected.manifest["artifacts"]
+        if load_address is not None or len(artifacts) != 1 or artifacts[0]["format"] != "elf":
+            raise AnalysisError("angr analysis currently supports one ELF artifact only")
+        source = selected.directory / artifacts[0]["path"]
+        with TemporaryDirectory(prefix="silicore-angr-") as directory:
+            staged = Path(directory) / "firmware.elf"
+            shutil.copyfile(source, staged)
+            with staged.open("rb") as stream:
+                staged_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if staged_digest != digest:
+                raise AnalysisError("firmware artifact changed while staging for angr")
+            project = angr.Project(str(staged), auto_load_libs=False)
+            yield angr, project, digest
+        current_digest, _ = firmware_input_identity(selected)
+        if current_digest != digest:
+            raise AnalysisError("firmware image changed during angr analysis")
+    except FirmwareError as error:
+        raise AnalysisError(f"cannot verify firmware image for angr: {error}") from error
+    except OSError as error:
+        raise AnalysisError(f"cannot read or stage firmware for angr: {error}") from error
+    except engine_errors as error:
+        raise AnalysisError(f"angr could not analyze the firmware: {error}") from error
+
+
 class AngrProvider:
     """Produce a bounded static ELF inventory without Ghidra or Java."""
 
     provider_id = "angr"
+
+    def explore_paths(
+        self, image: FirmwareImage, operation: str, arguments: JsonObject
+    ) -> JsonObject:
+        """Perform bounded symbolic exploration of a verified firmware image."""
+        from .angr_paths import explore_paths
+
+        return explore_paths(image, operation, arguments)
 
     def analyze(self, image: FirmwareImage) -> JsonObject:
         """Analyze a verified ELF and return a bounded, explicitly partial inventory.
@@ -49,51 +105,12 @@ class AngrProvider:
         AnalysisError
             If the image is invalid, unsupported, or analysis cannot be completed.
         """
-        try:
-            angr = importlib.import_module("angr")
-            engine_errors = (
-                angr.errors.AngrError,
-                importlib.import_module("cle.errors").CLEError,
-                importlib.import_module("pyvex.errors").PyVEXError,
-                importlib.import_module("archinfo.archerror").ArchError,
-                importlib.import_module("capstone").CsError,
+        with verified_angr_project(image) as (angr, project, digest):
+            cfg = project.analyses.CFGFast(
+                normalize=True, force_complete_scan=False, resolve_indirect_jumps=False
             )
-        except (ImportError, OSError) as error:
-            raise AnalysisError(
-                "angr or a required dependency cannot be imported; "
-                f"reinstall silicore-toolkit and its dependencies: {error}"
-            ) from error
-        try:
-            selected = FirmwareWorkspace(image.directory.parent).get_image(image.image_id)
-            if selected is None or selected.directory != image.directory:
-                raise AnalysisError("firmware image is missing or is not in its workspace")
-            digest, load_address = firmware_input_identity(selected)
-            artifacts = selected.manifest["artifacts"]
-            if load_address is not None or len(artifacts) != 1 or artifacts[0]["format"] != "elf":
-                raise AnalysisError("angr analysis currently supports one ELF artifact only")
-            source = selected.directory / artifacts[0]["path"]
-            with TemporaryDirectory(prefix="silicore-angr-") as directory:
-                staged = Path(directory) / "firmware.elf"
-                shutil.copyfile(source, staged)
-                with staged.open("rb") as stream:
-                    staged_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                if staged_digest != digest:
-                    raise AnalysisError("firmware artifact changed while staging for angr")
-                project = angr.Project(str(staged), auto_load_libs=False)
-                cfg = project.analyses.CFGFast(
-                    normalize=True, force_complete_scan=False, resolve_indirect_jumps=False
-                )
-                result = self._export(project, cfg, selected.image_id, digest, angr.__version__)
-            current_digest, _ = firmware_input_identity(selected)
-            if current_digest != digest:
-                raise AnalysisError("firmware image changed during angr analysis")
-            return result
-        except FirmwareError as error:
-            raise AnalysisError(f"cannot verify firmware image for angr: {error}") from error
-        except OSError as error:
-            raise AnalysisError(f"cannot read or stage firmware for angr: {error}") from error
-        except engine_errors as error:
-            raise AnalysisError(f"angr could not analyze the firmware: {error}") from error
+            result = self._export(project, cfg, image.image_id, digest, angr.__version__)
+        return result
 
     @staticmethod
     def _export(project: Any, cfg: Any, image_id: str, digest: str, version: str) -> JsonObject:

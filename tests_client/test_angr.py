@@ -5,6 +5,7 @@
 
 import asyncio
 import json
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ from silicore_dashboard.cli import _parser, analysis_provider
 from silicore_dashboard.firmware import FirmwareWorkspace
 from silicore_dashboard.llm.firmware_evidence import firmware_evidence_page, load_firmware_analysis
 from silicore_dashboard.llm.registry import default_registry
+from test_llm_elf import TEXT_ADDRESS, _elf_bytes
 
 
 def test_default_angr_loads_on_analysis_and_reports_missing_dependency(
@@ -179,3 +181,109 @@ def test_angr_rejects_raw_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     image = FirmwareWorkspace(tmp_path / "images").import_image(raw, 0x08000000)
     with pytest.raises(AnalysisError, match="ELF artifact only"):
         AngrProvider().analyze(image)
+
+
+def test_angr_bounded_paths_constraints_and_reachability(tmp_path: Path) -> None:
+    if shutil.which("gcc") is None or shutil.which("nm") is None:
+        pytest.skip("gcc and nm are required")
+    if platform.machine() != "x86_64":
+        pytest.skip("fixture uses x86-64 assembly")
+    assembly = tmp_path / "branch.s"
+    assembly.write_text(
+        ".text\n.global branch_test, branch_yes, branch_no\n"
+        "branch_test:\n test %edi,%edi\n je branch_yes\n"
+        "branch_no:\n mov $2,%eax\n ret\n"
+        "branch_yes:\n mov $1,%eax\n ret\n"
+        '.section .note.GNU-stack,"",@progbits\n',
+        encoding="utf-8",
+    )
+    source = tmp_path / "main.c"
+    source.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    binary = tmp_path / "branch.elf"
+    subprocess.run(["gcc", "-no-pie", str(source), str(assembly), "-o", str(binary)], check=True)
+    symbols = {
+        parts[2]: int(parts[0], 16)
+        for line in subprocess.check_output(["nm", str(binary)], text=True).splitlines()
+        if len(parts := line.split()) == 3 and parts[2].startswith("branch_")
+    }
+    image = FirmwareWorkspace(tmp_path / "images").import_image(binary)
+    provider = AngrProvider()
+    start, yes = f"0x{symbols['branch_test']:x}", f"0x{symbols['branch_yes']:x}"
+    args = {"start": start, "target": yes, "registers": ["edi=0"], "max_steps": 8}
+    found = provider.explore_paths(image, "paths", args)
+    assert found["status"] == "found"
+    paths = found["paths"]
+    assert isinstance(paths, list) and isinstance(paths[0], dict)
+    assert paths[0]["satisfiable"] is True
+    assert paths[0]["constraints"]
+    checked = provider.explore_paths(
+        image, "check-path", {"start": start, "path": paths[0]["path"], "registers": ["edi=0"]}
+    )
+    assert checked["status"] == "found"
+    rejected = provider.explore_paths(
+        image, "check-path", {"start": start, "path": paths[0]["path"], "registers": ["edi=1"]}
+    )
+    assert rejected["status"] == "unknown"
+    bounded = provider.explore_paths(
+        image, "reachability", {"start": start, "target": yes, "max_steps": 1}
+    )
+    assert bounded["status"] == "unknown" and bounded["truncated"] is True
+    missing = provider.explore_paths(
+        image, "reachability", {"start": start, "target": yes, "registers": ["edi=1"]}
+    )
+    assert missing["status"] == "unknown"
+    conflict = provider.explore_paths(
+        image, "reachability", {"start": start, "target": yes, "registers": ["edi=0", "edi=1"]}
+    )
+    assert conflict["status"] == "initial_unsatisfiable"
+    with pytest.raises(AnalysisError, match="unknown register"):
+        provider.explore_paths(
+            image, "paths", {"start": start, "target": yes, "registers": ["zz=1"]}
+        )
+    with pytest.raises(AnalysisError, match="path must start"):
+        provider.explore_paths(image, "check-path", {"start": start, "path": [yes]})
+
+    app = SilicoreDashboardApp(
+        "ws://127.0.0.1:1",
+        firmware_workspace=image.directory.parent,
+        analysis_provider=provider,
+    )
+    app._append_output = Mock()
+    cfg = asyncio.run(app._execute_firmware_command(f"firmware cfg {image.image_id}"))
+    assert cfg is not None and cfg["provider"] == "angr"
+    assert (image.directory / "analysis" / "angr-v1.json").is_file()
+    cli_paths = asyncio.run(
+        app._execute_firmware_command(
+            f"firmware paths {image.image_id} {start} {yes} --register edi=0 --max-steps 8"
+        )
+    )
+    assert cli_paths is not None and cli_paths["status"] == "found"
+    addresses = " ".join(paths[0]["path"])
+    cli_check = asyncio.run(
+        app._execute_firmware_command(
+            f"firmware check-path {image.image_id} {start} {addresses} --register edi=0"
+        )
+    )
+    assert cli_check is not None and cli_check["status"] == "found"
+    cli_reach = asyncio.run(
+        app._execute_firmware_command(
+            f"firmware reachability {image.image_id} {start} {yes} --register edi=1"
+        )
+    )
+    assert cli_reach is not None and cli_reach["status"] == "unknown"
+
+
+def test_angr_path_exploration_preserves_thumb_mode(tmp_path: Path) -> None:
+    source = tmp_path / "thumb.elf"
+    source.write_bytes(_elf_bytes())
+    image = FirmwareWorkspace(tmp_path / "images").import_image(source)
+    start = TEXT_ADDRESS | 1
+    result = AngrProvider().explore_paths(
+        image,
+        "reachability",
+        {"start": f"0x{start:x}", "target": f"0x{start + 2:x}", "max_steps": 1},
+    )
+    assert result["status"] == "found"
+    paths = result["paths"]
+    assert isinstance(paths, list) and isinstance(paths[0], dict)
+    assert paths[0]["path"] == [f"0x{start:x}", f"0x{start + 2:x}"]

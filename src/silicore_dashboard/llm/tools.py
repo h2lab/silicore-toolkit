@@ -40,7 +40,15 @@ class ToolValidationError(ValueError):
 class _Parameter:
     name: str
     kind: Literal[
-        "string", "text", "integer", "number", "boolean", "string_array", "address", "fault_ranges"
+        "string",
+        "text",
+        "integer",
+        "number",
+        "boolean",
+        "string_array",
+        "address",
+        "address_array",
+        "fault_ranges",
     ]
     description: str
     required: bool = True
@@ -52,6 +60,14 @@ class _Parameter:
     choices: tuple[str, ...] = ()
 
     def schema(self) -> JsonObject:
+        if self.kind == "address_array":
+            return {
+                "type": "array",
+                "description": self.description,
+                "minItems": 1,
+                "maxItems": self.max_items,
+                "items": {"type": "string", "pattern": _HEX_ADDRESS_PATTERN, "maxLength": 18},
+            }
         if self.kind == "fault_ranges":
             return {
                 "type": "array",
@@ -144,6 +160,15 @@ class _Parameter:
                 isinstance(value, int)
                 and not isinstance(value, bool)
                 and self.minimum <= value <= self.maximum
+            )
+        elif self.kind == "address_array":
+            valid = (
+                isinstance(value, list)
+                and 1 <= len(value) <= self.max_items
+                and all(
+                    isinstance(item, str) and re.fullmatch(_HEX_ADDRESS_PATTERN, item) is not None
+                    for item in value
+                )
             )
         elif self.kind == "string":
             valid = (
@@ -805,6 +830,65 @@ _FIRMWARE_TOOLS = (
 )
 
 _FIRMWARE_ANALYSIS_TOOLS = (
+    _Tool(
+        "firmware_cfg",
+        "Create and persist an angr CFGFast firmware inventory. Static and incomplete; "
+        "not proof of execution. A timed-out analysis may continue running.",
+        "local.firmware.cfg",
+        (ActionEffect.PERSISTENT_CHANGE,),
+        (_Parameter("image_id", "string", "Local firmware image ID.", max_length=36),),
+        timeout=_ANALYSIS_TIMEOUT,
+    ),
+    *(
+        _Tool(
+            name,
+            "Bounded angr symbolic execution of a local ELF, without target access. "
+            "A missing path is inconclusive; returned constraints depend on the modeled state. "
+            "A timed-out exploration may continue running.",
+            f"local.firmware.{operation}",
+            parameters=(
+                _Parameter("image_id", "string", "Local firmware image ID.", max_length=36),
+                _Parameter("start", "address", "Initial instruction address.", maximum=2**64 - 1),
+                *(
+                    (
+                        _Parameter(
+                            "path",
+                            "address_array",
+                            "Exact instruction addresses beginning at start.",
+                            max_length=18,
+                            max_items=257,
+                        ),
+                    )
+                    if operation == "check_path"
+                    else (
+                        _Parameter(
+                            "target",
+                            "address",
+                            "Target instruction address.",
+                            maximum=2**64 - 1,
+                        ),
+                    )
+                ),
+                _Parameter(
+                    "registers",
+                    "string_array",
+                    "Concrete register constraints as NAME=VALUE; other values are symbolic.",
+                    False,
+                    max_length=64,
+                    max_items=16,
+                ),
+                _Parameter(
+                    "max_steps", "integer", "Maximum instruction steps.", False, 1, 256, default=64
+                ),
+            ),
+            timeout=_ANALYSIS_TIMEOUT,
+        )
+        for name, operation in (
+            ("firmware_paths", "paths"),
+            ("firmware_check_path", "check_path"),
+            ("firmware_reachability", "reachability"),
+        )
+    ),
     _Tool(
         "firmware_analyze",
         "Analyze a local firmware image with the configured headless analysis provider. "

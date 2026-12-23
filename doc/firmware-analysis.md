@@ -316,6 +316,44 @@ views, audit records and agent summaries. Absence of a function, call, path or
 reference does not establish its absence from the firmware or live target.
 To test the provider, run `tox -e angr`.
 
+### CFG and bounded symbolic paths
+
+These commands use the configured angr provider and one imported ELF. They do
+not require a target connection:
+
+```text
+firmware cfg IMAGE_ID
+firmware paths IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]
+firmware check-path IMAGE_ID START ADDRESS... [--register NAME=VALUE] [--max-steps N]
+firmware reachability IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]
+```
+
+`cfg` runs CFGFast and saves the same `analysis/angr-v1.json` inventory as
+`firmware analyze`. `paths` searches for up to four paths, while `reachability`
+stops at the first one. `check-path` checks the exact instruction-address
+sequence returned by a previous search; include `START` as its first address.
+Addresses use `0x` hexadecimal notation. ARM Thumb instruction addresses
+retain their mode bit. Repeat `--register` for concrete register assumptions,
+for example `--register r0=0 --register r1=0x1000`.
+
+The initial state is an angr blank state with architecture defaults and loaded
+ELF-backed memory; uninitialized registers and memory are symbolic. Each result records these
+assumptions, the ELF digest, instruction addresses, solver constraints and
+satisfiability, and any truncation. Search is limited to 16 active states and
+1–256 instruction steps per path (64 by default). `found` establishes only
+feasibility under this model; `initial_unsatisfiable` identifies contradictory
+initial register constraints; `unknown` is not proof of unreachability or
+infeasibility. Indirect control flow, simulated external calls, unsupported
+instructions, modeling choices and limits can leave paths unexplored. This
+does not establish that the analyzed image is running on the target.
+
+The LLM tools `firmware_cfg`, `firmware_paths`, `firmware_check_path`, and
+`firmware_reachability` expose the same operations with auditor approval
+before firmware-derived evidence is disclosed. A timed-out or cancelled
+analysis can continue in the background. Results are recorded in an active
+audit journal, but symbolic exploration results are not saved as reusable
+analysis files.
+
 ## Optional Ghidra analysis and reverse engineering
 
 Ghidra is controlled locally through the PyGhidra Python API in headless mode;

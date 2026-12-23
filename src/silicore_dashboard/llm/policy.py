@@ -408,13 +408,22 @@ class ProtectionPolicy:
                 PolicyOutcome.REQUIRE_APPROVAL,
                 reasons,
             )
-        if call.name == "firmware_analyze":
+        if call.name in {"firmware_analyze", "firmware_cfg"}:
             return PolicyDecision(
                 PolicyOutcome.REQUIRE_APPROVAL,
                 (
                     "analyzes the selected local image and saves a result; some providers also "
                     "modify a native analysis project; no target memory is read",
                     "a timed-out or cancelled analysis may continue running",
+                ),
+            )
+        if call.name in {"firmware_paths", "firmware_check_path", "firmware_reachability"}:
+            return PolicyDecision(
+                PolicyOutcome.REQUIRE_APPROVAL,
+                (
+                    "discloses firmware-derived paths and symbolic constraints to the model; "
+                    "no target memory is read",
+                    "a timed-out or cancelled symbolic exploration may continue running",
                 ),
             )
         if call.name == "firmware_resolve_indirect":

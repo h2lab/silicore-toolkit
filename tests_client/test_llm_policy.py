@@ -160,6 +160,10 @@ def test_firmware_evidence_obeys_svd_prohibition_without_blocking_raw_references
         ("firmware_analyze", {"image_id": "image-1"}),
         ("firmware_functions", {"image_id": "image-1"}),
         ("firmware_decompile", {"image_id": "image-1", "address": "0x1000"}),
+        ("firmware_cfg", {"image_id": "image-1"}),
+        ("firmware_paths", {"image_id": "image-1", "start": "0x1000", "target": "0x2000"}),
+        ("firmware_reachability", {"image_id": "image-1", "start": "0x1000", "target": "0x2000"}),
+        ("firmware_check_path", {"image_id": "image-1", "start": "0x1000", "path": ["0x1000"]}),
     ],
 )
 def test_firmware_analysis_requires_approval(name: str, arguments: dict[str, Any]) -> None:

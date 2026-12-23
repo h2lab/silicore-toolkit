@@ -54,6 +54,7 @@ from .analysis import (
     AnalysisError,
     AnalysisIndirectProvider,
     AnalysisInteractionProvider,
+    AnalysisPathProvider,
     AnalysisProvider,
     save_analysis_result,
     verify_analysis_input,
@@ -241,6 +242,22 @@ def _elf_arguments(action: str, words: list[str]) -> JsonObject:
             )
     parsed = vars(parser.parse_args(words))
     return {key: value for key, value in parsed.items() if value is not None}
+
+
+def _firmware_path_arguments(action: str, words: list[str]) -> JsonObject:
+    parser = _ElfArgumentParser(prog=f"firmware {action}", add_help=False)
+    parser.add_argument("image_id")
+    if action != "cfg":
+        parser.add_argument("start")
+        if action == "check-path":
+            parser.add_argument("path", nargs="+")
+        else:
+            parser.add_argument("target")
+        parser.add_argument("--register", dest="registers", action="append")
+        parser.add_argument("--max-steps", type=int)
+    return {
+        key: value for key, value in vars(parser.parse_args(words)).items() if value is not None
+    }
 
 
 def _firmware_suggestion_prompt(
@@ -1119,7 +1136,12 @@ class SilicoreDashboardApp(App[None]):
                 step.call.call_id: step.call.name
                 for step in event.plan.steps
                 if step.call.name
-                in {"firmware_dump_region", "firmware_analyze", "firmware_record_conclusion"}
+                in {
+                    "firmware_dump_region",
+                    "firmware_analyze",
+                    "firmware_cfg",
+                    "firmware_record_conclusion",
+                }
             }
         elif isinstance(event, AgentToolResults):
             self._show_agent_activity("Analysing…")
@@ -1144,7 +1166,7 @@ class SilicoreDashboardApp(App[None]):
                         self.run_worker(
                             self.query_one(ReversePanel).refresh_images(
                                 image_id if isinstance(image_id, str) else None,
-                                analysis_ready=operation == "firmware_analyze",
+                                analysis_ready=operation in {"firmware_analyze", "firmware_cfg"},
                             ),
                             group="reverse-refresh",
                             exclusive=True,
@@ -1288,6 +1310,10 @@ class SilicoreDashboardApp(App[None]):
                 "import",
                 "list",
                 "analyze",
+                "cfg",
+                "paths",
+                "check-path",
+                "reachability",
                 "resolve-indirect",
                 "functions",
                 "decompile",
@@ -1902,6 +1928,11 @@ class SilicoreDashboardApp(App[None]):
                 "firmware candidates",
                 "firmware dump REGION_INDEX",
                 "firmware analyze IMAGE_ID",
+                "firmware cfg IMAGE_ID",
+                "firmware paths IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]",
+                "firmware check-path IMAGE_ID START ADDRESS... [--register NAME=VALUE] "
+                "[--max-steps N]",
+                "firmware reachability IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]",
                 "firmware resolve-indirect IMAGE_ID",
                 "firmware functions IMAGE_ID [FILTER]",
                 "firmware decompile IMAGE_ID ADDRESS",
@@ -1918,6 +1949,50 @@ class SilicoreDashboardApp(App[None]):
             return {"command": "firmware.help"}
 
         action = arguments[0].lower()
+        if action in {"cfg", "paths", "check-path", "reachability"}:
+            names = {
+                "cfg": "firmware_cfg",
+                "paths": "firmware_paths",
+                "check-path": "firmware_check_path",
+                "reachability": "firmware_reachability",
+            }
+            params = _firmware_path_arguments(action, arguments[1:])
+            prepared = ToolCatalogue(include_firmware=True, include_firmware_analysis=True).prepare(
+                ToolCall("manual-firmware", names[action], params)
+            )
+            normalized = prepared.tool_call().arguments
+            image_id = normalized["image_id"]
+            if not isinstance(image_id, str):
+                raise ValueError("firmware image ID must be a string")
+            image = await asyncio.to_thread(self._firmware_workspace.get_image, image_id)
+            if image is None:
+                raise AnalysisError(f"firmware image not found: {image_id}")
+            path_provider = self._analysis_provider
+            if not isinstance(path_provider, AnalysisPathProvider):
+                raise AnalysisError(
+                    "configured analysis provider does not support angr path analysis"
+                )
+            if action == "cfg":
+                cfg_document = await asyncio.to_thread(path_provider.analyze, image)
+                cfg_file = await asyncio.to_thread(
+                    save_analysis_result, image, path_provider.provider_id, cfg_document
+                )
+                cfg_functions = cfg_document.get("functions")
+                if not isinstance(cfg_functions, list):
+                    raise AnalysisError("analysis provider returned a result without functions")
+                path_result: JsonObject = {
+                    "image_id": image_id,
+                    "provider": path_provider.provider_id,
+                    "analysis": str(cfg_file),
+                    "functions": len(cfg_functions),
+                    "limitations": cfg_document.get("limitations", []),
+                }
+            else:
+                path_result = await asyncio.to_thread(
+                    path_provider.explore_paths, image, action, normalized
+                )
+            self._append_output(format_structure(path_result))
+            return path_result
         if action == "list":
             if len(arguments) != 1:
                 raise ValueError("Usage: firmware list")
@@ -2803,7 +2878,14 @@ def _help_text(
                 "  firmware import FILE [--address ADDRESS]",
                 "  firmware candidates",
                 "  firmware dump INDEX",
+                "  firmware cfg IMAGE_ID",
+                "  firmware paths IMAGE_ID START TARGET [--register NAME=VALUE] [--max-steps N]",
+                "  firmware check-path IMAGE_ID START ADDRESS... [--register NAME=VALUE] "
+                "[--max-steps N]",
+                "  firmware reachability IMAGE_ID START TARGET [--register NAME=VALUE] "
+                "[--max-steps N]",
                 "  Import ELF or address-based BIN images and inspect or dump declared Flash regions.",
+                "  Use firmware help for all available operations.",
             ),
             "elf": (
                 *(f"  {line}" for line in _ELF_HELP),
