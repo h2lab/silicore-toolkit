@@ -49,8 +49,8 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/h2lab"
 Documentation = "https://silicore-toolkit.readthedocs.io"
-Repository = "https://github.com/h2lab/pyGdbToolkit"
-Issues = "https://github.com/h2lab/pyGdbToolkit/issues"
+Repository = "https://github.com/h2lab/silicore-toolkit"
+Issues = "https://github.com/h2lab/silicore-toolkit/issues"
 
 [project.scripts]
 pyGdbServer = "pyGdbServer.cli:main"
