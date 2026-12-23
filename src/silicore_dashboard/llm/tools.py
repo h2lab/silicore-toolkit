@@ -22,7 +22,7 @@ from silicore_dashboard.workspace import (
 
 from .contracts import ActionEffect, JsonObject, JsonValue, ToolCall, ToolDefinition
 from .catalogue.blackbox import compact_catalogue, expand_call
-from .disassembly import MAX_THUMB_BYTES, available
+from .disassembly import MAX_THUMB_BYTES
 from .skills import SkillError, validate_skill_arguments
 from .sources import SourceError, validate_source_arguments
 
@@ -1368,11 +1368,8 @@ class ToolCatalogue:
         self._include_skills = include_skills
         self._include_firmware = include_firmware
         self._include_firmware_analysis = include_firmware_analysis
-        self._include_disassembly = available()
 
     def _base_tools(self) -> tuple[_Tool, ...]:
-        if not self._include_disassembly:
-            return _TOOLS
         return tuple(
             (
                 replace(

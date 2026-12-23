@@ -75,6 +75,7 @@ class ReversePanel(Vertical):
         journal: Callable[[], ContextStore] | None = None,
         journal_persistent: bool = False,
         *,
+        analysis_provider_id: str,
         project_command: ProductCommand,
         project_context: Callable[[], ProjectContext | None],
         product_path: Callable[[], Path | None],
@@ -88,6 +89,7 @@ class ReversePanel(Vertical):
         self._client = client
         self._journal = journal
         self._journal_persistent = journal_persistent
+        self._analysis_provider_id = analysis_provider_id
         self._project_command = project_command
         self._project_context = project_context
         self._product_path = product_path
@@ -114,7 +116,9 @@ class ReversePanel(Vertical):
                 with Collapsible(title="Image and sources", id="reverse-settings", collapsed=False):
                     yield Select[str]([], prompt="Select an image", id="reverse-image")
                     yield Input(
-                        value="ghidra", placeholder="Analysis provider", id="reverse-provider"
+                        value=self._analysis_provider_id,
+                        placeholder="Analysis provider",
+                        id="reverse-provider",
                     )
                     yield Input(placeholder="Local SVD path (optional)", id="reverse-svd")
                     yield Checkbox("Use connected target SVD", id="reverse-target-svd")

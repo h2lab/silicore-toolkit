@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 H2Lab Development Team
 # SPDX-License-Identifier: Apache-2.0
 
-"""Optional angr-backed ELF inventory for the dashboard."""
+"""Angr-backed ELF inventory for the dashboard."""
 
 import hashlib
 import importlib
@@ -60,8 +60,8 @@ class AngrProvider:
             )
         except (ImportError, OSError) as error:
             raise AnalysisError(
-                "angr is not installed or cannot be imported; install "
-                f"silicore-toolkit[angr]: {error}"
+                "angr or a required dependency cannot be imported; "
+                f"reinstall silicore-toolkit and its dependencies: {error}"
             ) from error
         try:
             selected = FirmwareWorkspace(image.directory.parent).get_image(image.image_id)

@@ -907,7 +907,7 @@ class ElfInspector:
             import capstone  # type: ignore[import-untyped]
         except ImportError as error:
             raise ElfError(
-                "Capstone is unavailable; install silicore-toolkit[disassembly]"
+                "Capstone is unavailable; reinstall silicore-toolkit and its dependencies"
             ) from error
         machine = elf.header["e_machine"]
         endian_mode = 0 if elf.little_endian else capstone.CS_MODE_BIG_ENDIAN

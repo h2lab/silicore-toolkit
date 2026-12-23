@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from textual.widgets import (
@@ -143,6 +144,24 @@ def test_review_rejects_changed_result_and_symlinked_annotations(
     with pytest.raises(ValueError, match="symbolic link"):
         read_annotations(snapshot)
     assert external.read_text() == "{}"
+
+
+@pytest.mark.parametrize("provider_id", ["angr", "ghidra"])
+def test_reverse_view_defaults_to_selected_analysis_provider(
+    tmp_path: Path, provider_id: str
+) -> None:
+    async def exercise() -> None:
+        provider = Mock(provider_id=provider_id)
+        app = SilicoreDashboardApp(
+            "ws://127.0.0.1:1",
+            firmware_workspace=tmp_path / "workspace",
+            analysis_provider=provider,
+        )
+        async with app.run_test(size=(160, 55)) as pilot:
+            await pilot.pause()
+            assert app.query_one("#reverse-provider", Input).value == provider_id
+
+    asyncio.run(exercise())
 
 
 def test_agent_image_refresh_and_review_before_analysis(tmp_path: Path) -> None:

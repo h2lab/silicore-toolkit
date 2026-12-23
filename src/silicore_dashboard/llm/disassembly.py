@@ -3,7 +3,6 @@
 
 """Bounded offline Thumb disassembly of explicitly supplied bytes."""
 
-from importlib.util import find_spec
 import re
 
 from .contracts import JsonObject, JsonValue
@@ -14,17 +13,6 @@ _BYTES = re.compile(r"(?:[0-9a-fA-F]{2} ?)+")
 
 class DisassemblyError(ValueError):
     """The supplied instruction stream cannot be decoded."""
-
-
-def available() -> bool:
-    """Return whether the optional Capstone package is discoverable.
-
-    Returns
-    -------
-    bool
-        Whether Capstone can be located.
-    """
-    return find_spec("capstone") is not None
 
 
 def validate_thumb(arguments: JsonObject) -> tuple[bytes, int]:
@@ -85,7 +73,7 @@ def disassemble_thumb(arguments: JsonObject) -> JsonObject:
         import capstone  # type: ignore[import-untyped]
     except ImportError as error:
         raise DisassemblyError(
-            "Capstone is unavailable; install silicore-toolkit[disassembly]"
+            "Capstone is unavailable; reinstall silicore-toolkit and its dependencies"
         ) from error
     instructions: list[JsonValue] = []
     decoded = 0

@@ -10,7 +10,7 @@ build-backend = "setuptools.build_meta"
 name = "silicore-toolkit"
 description = "A complete toolkit for gdb-based audit and debugging"
 dynamic = ["version"]
-requires-python = ">= 3.12"
+requires-python = ">= 3.13"
 readme = "README.md"
 authors = [
   {name = "Florent Valette"},
@@ -18,7 +18,10 @@ authors = [
 ]
 license = {file = "LICENSES/Apache-2.0.txt"}
 dependencies = [
+    "angr>=10,<11",
+    "capstone>=5,<6",
     "jsonschema>=4.23",
+    "lief>=0.17.6,<0.18",
     "requests>=2.32",
     "rich>=13.6",
     "textual>=1.0",
@@ -37,9 +40,9 @@ classifiers = [
 
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
 ]
 
 [project.urls]
@@ -64,12 +67,6 @@ openai = [
 opencode = [
     "httpx>=0.27,<1",
     "truststore>=0.10,<1",
-]
-disassembly = [
-    "capstone>=5,<6",
-]
-angr = [
-    "angr>=10,<11",
 ]
 ghidra = [
     "pyghidra>=3.2,<4",
@@ -143,6 +140,6 @@ relative_files = true
 source = ["pyGdbToolkit"]
 
 [tool.mypy]
-python_version = "3.12"
+python_version = "3.13"
 strict = true
 files = ["src"]

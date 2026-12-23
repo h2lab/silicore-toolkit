@@ -1,10 +1,9 @@
 # SPDX-FileCopyrightText: 2026 H2Lab Development Team
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the optional angr firmware analysis provider."""
+"""Tests for the angr firmware analysis provider."""
 
 import asyncio
-import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -48,7 +47,7 @@ def test_default_angr_loads_on_analysis_and_reports_missing_dependency(
     asyncio.run(app.execute_command(f"firmware analyze {image.image_id}"))
     assert any(image.image_id in call.args[0] for call in app._append_output.call_args_list)
     assert any(
-        "silicore-toolkit[angr]" in call.args[0] and call.kwargs.get("error")
+        "reinstall silicore-toolkit" in call.args[0] and call.kwargs.get("error")
         for call in app._append_output.call_args_list
     )
     with pytest.raises(SystemExit):
@@ -106,7 +105,6 @@ def test_angr_normalizes_thumb_addresses_and_reports_incomplete_blocks(
         AngrProvider._export(project, cfg, "image", "0" * 64, "test")
 
 
-@pytest.mark.skipif(importlib.util.find_spec("angr") is None, reason="angr extra not installed")
 def test_angr_dashboard_elf_analysis_and_limitations(tmp_path: Path) -> None:
     if shutil.which("gcc") is None:
         pytest.skip("gcc is required")

@@ -7,12 +7,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import json
 from pathlib import Path
-import struct
 import tomllib
 from typing import Literal
 import xml.etree.ElementTree as ET
 
 import gdb
+import lief
 from rich import box
 from rich.console import Console, Group
 from rich.table import Table
@@ -191,35 +191,18 @@ class _ElectionReturn(gdb.FinishBreakpoint):
 def task_list_section(kernel_elf: Path) -> tuple[int, bytes]:
     """Read the linked address and contents of the kernel's task metadata section."""
     data = kernel_elf.read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
+    elf = lief.ELF.parse(data)
+    if elf is None:
         raise ValueError(f"Not a supported ELF: {kernel_elf}")
-    byte_order = "<" if data[5] == 1 else ">"
-    is_64_bit = data[4] == 2
-    header_format = byte_order + ("HHIQQQIHHHHHH" if is_64_bit else "HHIIIIIHHHHHH")
-    header = struct.unpack_from(header_format, data, 16)
-    section_offset, section_size, section_count, names_index = (
-        header[5],
-        header[10],
-        header[11],
-        header[12],
-    )
-    section_format = byte_order + ("IIQQQQIIQQ" if is_64_bit else "IIIIIIIIII")
-    if section_size < struct.calcsize(section_format) or names_index >= section_count:
-        raise ValueError(f"Invalid ELF section table: {kernel_elf}")
-    sections = [
-        struct.unpack_from(section_format, data, section_offset + index * section_size)
-        for index in range(section_count)
-    ]
-    names = sections[names_index]
-    name_table = data[names[4] : names[4] + names[5]]
-    for section in sections:
-        name = name_table[section[0] :].split(b"\0", 1)[0]
-        if name == b".task_list":
-            address, offset, size = section[3:6]
-            if offset + size > len(data):
-                raise ValueError(f"Truncated .task_list section: {kernel_elf}")
-            return address, data[offset : offset + size]
-    raise ValueError(f"No .task_list section in {kernel_elf}")
+    section = elf.get_section(".task_list")
+    if section is None:
+        raise ValueError(f"No .task_list section in {kernel_elf}")
+    if section.type == lief.ELF.Section.TYPE.NOBITS or section.offset + section.size > len(data):
+        raise ValueError(f"Truncated or non-file-backed .task_list section: {kernel_elf}")
+    contents = bytes(section.content)
+    if len(contents) != section.size:
+        raise ValueError(f"Truncated .task_list section: {kernel_elf}")
+    return section.virtual_address, contents
 
 
 def load_task_list(project_path: Path, kernel_elf: Path) -> TaskList:
@@ -235,7 +218,15 @@ def load_task_list(project_path: Path, kernel_elf: Path) -> TaskList:
     fields = {field.name: field for field in task_type.fields()}
     if not {"s_text", "s_svcexchange"} <= fields.keys():
         raise ValueError("task_meta_t is missing task memory addresses")
-    byte_order: Literal["little", "big"] = "little" if kernel_elf.read_bytes()[5] == 1 else "big"
+    elf = lief.ELF.parse(kernel_elf)
+    if elf is None or elf.header.identity_data not in (
+        lief.ELF.Header.ELF_DATA.LSB,
+        lief.ELF.Header.ELF_DATA.MSB,
+    ):
+        raise ValueError(f"Invalid ELF byte order: {kernel_elf}")
+    byte_order: Literal["little", "big"] = (
+        "little" if elf.header.identity_data == lief.ELF.Header.ELF_DATA.LSB else "big"
+    )
 
     with (project_path / "output/build/camelot_private/layout.json").open() as layout_file:
         regions = json.load(layout_file)["regions"]

@@ -18,13 +18,18 @@ from tempfile import TemporaryDirectory
 from typing import Any, BinaryIO, Protocol
 from uuid import uuid4
 
-from elftools.common.exceptions import ELFError
-from elftools.elf.elffile import ELFFile
+import lief
 
 FIRMWARE_MANIFEST_VERSION = 1
 FIRMWARE_BLOCK_SIZE = 1024 * 1024
 MAX_FIRMWARE_FILE_SIZE = 512 * 1024 * 1024
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_ELF_MACHINE_NAMES = {
+    "I386": "386",
+    "I860": "860",
+    "I60": "960",
+    "HEXAGON": "QDSP6",
+}
 
 
 class FirmwareError(ValueError):
@@ -122,18 +127,34 @@ def _loadable_segments(
 ) -> tuple[str, int, list[dict[str, Any]]]:
     try:
         with path.open("rb") as source:
-            elf = ELFFile(source)
-            architecture = str(elf["e_machine"])
-            entrypoint = _integer(elf.header["e_entry"], "ELF entry point")
+            elf = lief.ELF.parse(source)
+            if elf is None:
+                raise FirmwareError("cannot import ELF image: not a readable ELF file")
+            if (
+                elf.header.numberof_segments != 0xFFFF
+                and len(elf.segments) != elf.header.numberof_segments
+            ):
+                raise FirmwareError("ELF program header table could not be fully decoded")
+            machine = elf.header.machine_type
+            if isinstance(machine, lief.ELF.ARCH):
+                name = machine.name
+                if name.startswith("M") and len(name) > 1 and name[1].isdigit():
+                    name = name[1:]
+                architecture = f"EM_{_ELF_MACHINE_NAMES.get(name, name)}"
+            else:
+                architecture = str(machine)
+            entrypoint = _integer(elf.header.entrypoint, "ELF entry point")
             regions: list[dict[str, Any]] = []
-            for segment in elf.iter_segments():
-                if segment["p_type"] != "PT_LOAD":
+            for segment in elf.segments:
+                if segment.type != lief.ELF.Segment.TYPE.LOAD:
                     continue
-                offset = _integer(segment["p_offset"], "ELF segment file offset")
-                file_size = _integer(segment["p_filesz"], "ELF segment file size")
-                memory_size = _integer(segment["p_memsz"], "ELF segment memory size")
-                virtual_address = _integer(segment["p_vaddr"], "ELF segment virtual address")
-                physical_address = _integer(segment["p_paddr"], "ELF segment physical address")
+                offset = _integer(segment.file_offset, "ELF segment file offset")
+                file_size = _integer(segment.physical_size, "ELF segment file size")
+                memory_size = _integer(segment.virtual_size, "ELF segment memory size")
+                virtual_address = _integer(segment.virtual_address, "ELF segment virtual address")
+                physical_address = _integer(
+                    segment.physical_address, "ELF segment physical address"
+                )
                 if file_size > memory_size or offset + file_size > artifact_size:
                     raise FirmwareError("ELF loadable segment has an invalid file or memory range")
                 if virtual_address + file_size > 1 << 64 or physical_address + file_size > 1 << 64:
@@ -166,7 +187,7 @@ def _loadable_segments(
             return architecture, entrypoint, regions
     except FirmwareError:
         raise
-    except (ELFError, OSError, KeyError, TypeError, ValueError) as error:
+    except (OSError, KeyError, TypeError, ValueError) as error:
         raise FirmwareError(f"cannot import ELF image: {error}") from error
 
 

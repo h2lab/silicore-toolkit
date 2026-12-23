@@ -5,6 +5,7 @@
 
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import ModuleType
@@ -25,6 +26,38 @@ from pyGdbToolkit.shared.rtos.camelot import PRIVATE_BUILD, project_elf_paths
 from pyGdbToolkit.cmd_rtos import RtosCmd, RtosSessionState, load_rtos_project, rtos_status
 from pyGdbToolkit.rtos import camelot
 from pyGdbToolkit.session import SESSION
+
+
+def test_task_list_section_reads_linked_elf_and_rejects_missing_section(tmp_path: Path) -> None:
+    """Task metadata is read from the linked ELF, not from assumed header layouts."""
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("a C compiler is required for the ELF fixture")
+    source = tmp_path / "kernel.c"
+    executable = tmp_path / "kernel.elf"
+    source.write_text(
+        '__attribute__((section(".task_list"), used)) '
+        'const unsigned char tasks[] = {1, 2, 3, 4};\n'
+        "int main(void) { return 0; }\n",
+        encoding="utf-8",
+    )
+    subprocess.run([compiler, str(source), "-o", str(executable)], check=True)
+    address, contents = camelot.task_list_section(executable)
+    assert address > 0
+    assert contents == b"\x01\x02\x03\x04"
+
+    source.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+    subprocess.run([compiler, str(source), "-o", str(executable)], check=True)
+    with pytest.raises(ValueError, match=r"No \.task_list section"):
+        camelot.task_list_section(executable)
+
+
+def test_task_list_section_rejects_non_elf(tmp_path: Path) -> None:
+    """Malformed inputs produce a clear failure rather than a partial section."""
+    executable = tmp_path / "kernel.elf"
+    executable.write_bytes(b"not an ELF")
+    with pytest.raises(ValueError, match="Not a supported ELF"):
+        camelot.task_list_section(executable)
 
 
 def test_shared_manifest_import_does_not_load_gdb_services() -> None:

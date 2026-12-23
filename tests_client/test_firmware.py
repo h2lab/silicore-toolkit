@@ -117,6 +117,39 @@ def test_imports_elf_metadata_and_hashes_without_a_target(tmp_path: Path) -> Non
     assert FirmwareWorkspace(tmp_path / "workspace").list_images()[0].image_id == image.image_id
 
 
+def test_elf_import_rejects_invalid_and_truncated_files(tmp_path: Path) -> None:
+    workspace = FirmwareWorkspace(tmp_path / "workspace")
+    source = tmp_path / "firmware.elf"
+    source.write_bytes(b"not an ELF")
+    with pytest.raises(FirmwareError, match="cannot import ELF"):
+        workspace.import_image(source)
+
+    source.write_bytes(_minimal_elf()[:-1])
+    with pytest.raises(FirmwareError, match="invalid file or memory range"):
+        workspace.import_image(source)
+
+    data = bytearray(_minimal_elf())
+    struct.pack_into("<H", data, 18, 4)
+    source.write_bytes(data)
+    with pytest.raises(FirmwareError, match="could not be fully decoded"):
+        workspace.import_image(source)
+
+
+@pytest.mark.parametrize(
+    ("machine", "architecture"),
+    [(3, "EM_386"), (19, "EM_960"), (164, "EM_QDSP6"), (65535, "65535")],
+)
+def test_elf_import_preserves_architecture_names(
+    tmp_path: Path, machine: int, architecture: str
+) -> None:
+    data = bytearray(_minimal_elf())
+    struct.pack_into("<H", data, 18, machine)
+    source = tmp_path / "firmware.elf"
+    source.write_bytes(data)
+    image = FirmwareWorkspace(tmp_path / "workspace").import_image(source)
+    assert image.manifest["target"]["architecture"] == architecture
+
+
 def test_raw_bin_requires_explicit_address_and_imports_offline(tmp_path: Path) -> None:
     source = tmp_path / "firmware.bin"
     source.write_bytes(b"\x01\x02\x03")

@@ -17,19 +17,15 @@ from silicore_dashboard.llm.tools import ToolCatalogue, ToolValidationError
 from test_llm_gateway import RecordingRequester, _context, _plan
 
 
-def test_optional_format_is_not_advertised_without_capstone(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("silicore_dashboard.llm.tools.available", lambda: False)
+def test_thumb_disassembly_is_always_advertised() -> None:
     catalogue = ToolCatalogue()
     schema = next(
         tool.input_schema for tool in catalogue.definitions() if tool.name == "memory_read"
     )
-    assert "instruction_set" not in schema["properties"]
-    with pytest.raises(ToolValidationError, match="unknown arguments"):
-        catalogue.prepare(
-            ToolCall("read", "memory_read", {"address": 0, "length": 2, "instruction_set": "thumb"})
-        )
+    assert "instruction_set" in schema["properties"]
+    catalogue.prepare(
+        ToolCall("read", "memory_read", {"address": 0, "length": 2, "instruction_set": "thumb"})
+    )
 
 
 @pytest.mark.parametrize(
@@ -41,16 +37,12 @@ def test_optional_format_is_not_advertised_without_capstone(
         {"address": "0x0", "length": 2, "instruction_set": "arm"},
     ],
 )
-def test_invalid_code_ranges_are_rejected_before_dispatch(
-    arguments: JsonObject, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("silicore_dashboard.llm.tools.available", lambda: True)
+def test_invalid_code_ranges_are_rejected_before_dispatch(arguments: JsonObject) -> None:
     with pytest.raises(ToolValidationError):
         ToolCatalogue().prepare(ToolCall("read", "memory_read", arguments))
 
 
 def test_thumb_disassembly_and_incomplete_input_are_explicit() -> None:
-    pytest.importorskip("capstone")
     push = disassemble_thumb({"bytes": "08 b5", "address": 0x08000FFC})
     assert push["complete"] is True
     assert push["instructions"] == [
@@ -79,7 +71,6 @@ def test_thumb_disassembly_and_incomplete_input_are_explicit() -> None:
 
 
 def test_gateway_requires_approval_and_disassembles_the_single_read() -> None:
-    pytest.importorskip("capstone")
     response = {
         "class": "done",
         "record": 'done,memory=[{begin="0x8000ffc",offset="0x0",end="0x8001000",contents="08b500bf"}]',
@@ -115,7 +106,6 @@ def test_gateway_requires_approval_and_disassembles_the_single_read() -> None:
 
 
 def test_invalid_memory_result_is_not_reported_as_decoded() -> None:
-    pytest.importorskip("capstone")
     requester = RecordingRequester(response={"class": "done", "record": "done", "output": []})
     call = ToolCall("read", "memory_read", {"address": 0, "length": 2, "instruction_set": "thumb"})
 

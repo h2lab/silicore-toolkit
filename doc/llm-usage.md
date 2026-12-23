@@ -380,8 +380,8 @@ each call was rejected and can propose a read-only alternative.
 
 ### Analyse binary code
 
-For binary analysis, install `silicore-toolkit[disassembly]` and ask the agent
-to read a small, specific target address range as Arm M-class Thumb code. The
+For binary analysis, ask the agent to read a small, specific target address
+range as Arm M-class Thumb code. The
 approved read is disassembled locally before its result is sent to the model.
 The read is a snapshot and may become stale. GDB commands, including source
 mapping, remain subject to explicit approval. When matching instructions to

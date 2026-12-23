@@ -633,6 +633,9 @@ class SilicoreDashboardApp(App[None]):
                     self.client,
                     journal,
                     persistent,
+                    analysis_provider_id=(
+                        self._analysis_provider.provider_id if self._analysis_provider else "angr"
+                    ),
                     project_command=self._project_form_command,
                     project_context=lambda: self._audit.project,
                     product_path=lambda: self._product.path,
