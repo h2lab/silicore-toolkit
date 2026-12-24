@@ -9,7 +9,9 @@ from dataclasses import asdict, replace
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 from typing import Any
 from unittest.mock import Mock
 
@@ -33,6 +35,7 @@ from silicore_dashboard.audit import (
 )
 from silicore_dashboard.llm.rendering import describe_audit
 from silicore_dashboard.audit_report import make_report, write_report
+from silicore_dashboard import evaluation_report
 from silicore_dashboard.llm.confidentiality import Redactor
 from silicore_dashboard.llm.project.details import MAX_PROJECT_DETAILS_BYTES, project_details
 from silicore_dashboard.llm.contracts import ContextFact, MemoryMapContext, TargetContext, ToolCall
@@ -289,6 +292,13 @@ def _responses() -> dict[str, Any]:
         "target.cores": {"cores": [{"id": 0}, {"id": 1}]},
         "svd.peripherals": SVD,
         "server.status": SERVER,
+        "target.context": {
+            "schema_version": 1,
+            "mcu": {"value": "Example SoC", "source": "toolkit-discovery"},
+            "core": {"value": "Cortex-M33", "source": "debug-server"},
+            "svd_file": {"value": "/srv/device.svd", "source": "svd"},
+            "svd_file_sha256": {"value": "a" * 64, "source": "svd-file-at-capture"},
+        },
     }
 
 
@@ -319,6 +329,290 @@ def _loaded(root: Path) -> LoadedProject:
         DEFAULT_PROJECT_REGISTRY.describe("camelot", PROJECT),
         {"loaded": True},
     )
+
+
+def test_evaluation_report_freezes_and_reloads_project_and_audit(tmp_path: Path) -> None:
+    saved = Projects(tmp_path).create(
+        "sample", "0.1", ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    )
+    model = project_threat_model(
+        "scenario",
+        "Compromised application",
+        "camelot",
+        DEFAULT_PROJECT_REGISTRY.describe("camelot", PROJECT),
+        compromised_applications=True,
+    )
+    store.save_threat_model(saved.database, model, 0)
+    select_threat_model(saved, "scenario")
+    llm = {
+        "provider": "test-provider",
+        "model": "test-model",
+        "version": "v1",
+        "model_source": "Provider configuration",
+        "version_source": "Auditor declaration",
+    }
+    with ContextStore(saved.database, require_existing=True) as journal:
+        responses = _responses()
+        responses["svd.peripherals"] = {"loaded": False}
+        audit_id = journal.start_audit(
+            "Review", _refresh(AuditContextManager(clock=lambda: NOW), responses).to_json()
+        )
+        first = evaluation_report.prepare(saved, audit_id, journal.audit_writer)
+        snapshot_id = first["snapshot_id"]
+        assert isinstance(snapshot_id, str)
+        frozen_events = evaluation_report.snapshot_details(
+            saved, snapshot_id, audit_id, "audit_events", 0, 1
+        )
+        assert frozen_events["total"] == 1
+        with pytest.raises(ValueError, match="different audit"):
+            evaluation_report.snapshot_details(saved, snapshot_id, "other", "identity", 0, 1)
+        journal.record_audit("gap", {"reason": "after snapshot"})
+        result = evaluation_report.generate(
+            saved,
+            snapshot_id,
+            "0.1",
+            audit_id,
+            journal.audit_writer,
+            llm,
+            "Declared project demo.",
+            ("project", "threat_model"),
+            "The project declares a kernel and an application.",
+            "The model assumes application hello is attacker-controlled.",
+        )
+        second = evaluation_report.prepare(saved, audit_id, journal.audit_writer)
+        second_id = second["snapshot_id"]
+        assert isinstance(second_id, str)
+        evaluation_report.generate(saved, second_id, "0.2", audit_id, journal.audit_writer, llm)
+        with pytest.raises(ValueError, match="already exists"):
+            evaluation_report.generate(
+                saved, snapshot_id, "0.1", audit_id, journal.audit_writer, llm
+            )
+        with pytest.raises(ValueError, match="different audit"):
+            evaluation_report.generate(
+                saved, snapshot_id, "0.3", "another-audit", journal.audit_writer, llm
+            )
+        with pytest.raises(ValueError, match="source references"):
+            evaluation_report.generate(
+                saved, snapshot_id, "0.3", audit_id, journal.audit_writer, llm, "No references"
+            )
+        with pytest.raises(ValueError, match="no longer attached"):
+            evaluation_report.generate(saved, snapshot_id, "0.3", audit_id, "wrong-writer", llm)
+        assert not (saved.directory / "reports" / "report-0.3").exists()
+        with pytest.raises(ValueError, match="no longer attached"):
+            evaluation_report.prepare(saved, audit_id, "wrong-writer")
+        metadata, events = journal.read_audit(audit_id)
+        assert [event["kind"] for event in events] == [
+            "snapshot",
+            "report_snapshot",
+            "gap",
+            "report_generated",
+            "report_snapshot",
+            "report_generated",
+        ]
+        write_report(
+            tmp_path / "audit.json",
+            make_report(metadata, [events[0], events[1], events[3]], Redactor()),
+        )
+        journal.stop_audit({"stage": "final"})
+
+    pdf = Path(str(result["pdf_path"]))
+    manifest = json.loads(Path(str(result["manifest_path"])).read_text())
+    assert pdf.read_bytes().startswith(b"%PDF-")
+    assert pdf.stat().st_mode & 0o777 == 0o600
+    assert manifest["snapshot"]["project"]["version"] == "v1"
+    assert manifest["snapshot"]["product"]["version"] == "0.1"
+    assert manifest["snapshot"]["audit"]["last_sequence"] == 1
+    assert manifest["narrative"]["sources"] == ["project", "threat_model"]
+    assert manifest["snapshot"]["selected_threat_model"]["components"][-1]["trust"] == "untrusted"
+    first_page = evaluation_report.context(saved, "0.1", "audit_events", 0, 5)
+    second_page = evaluation_report.context(saved, "0.2", "audit_events", 0, 5)
+    assert first_page["total"] == 1
+    assert second_page["total"] == 4
+    threat_page = evaluation_report.context(saved, "0.1", "threat_components", 0, 1)
+    assert threat_page["total"] == len(model.components)
+    assert threat_page["has_more"] is True
+    assert (
+        evaluation_report.context(saved, "0.1", "identity", 0, 5)["items"][0]["narrative"][
+            "introduction"
+        ]
+        == "Declared project demo."
+    )
+    assert "Historical snapshot" in str(first_page["limitation"])
+    if shutil.which("pdftotext"):
+        text = subprocess.run(
+            ["pdftotext", str(pdf), "-"], check=True, capture_output=True, text=True
+        ).stdout
+        assert "1. Assessment context" in text
+        assert "2. Product and threat model" in text
+        assert "Prepared with LLM assistance" in text
+        assert "test-model" in text and "test-provider" in text
+        assert "LLM-proposed description" not in text
+        assert "v1" in text and "0.1" in text
+        assert "3. Assessment activities" in text
+        assert "Compromised application" in text
+        assert "untrusted" in text and "controlled" in text
+
+
+def test_report_tools_generate_and_reload_after_audit_closes(tmp_path: Path) -> None:
+    from silicore_dashboard.llm.approval import ApprovalRequest, ApprovalResponse
+    from silicore_dashboard.llm.gateway import GatewayError, ToolGateway
+    from silicore_dashboard.llm.policy import ProtectionPolicy
+    from test_llm_gateway import RecordingRequester, _context, _plan
+
+    saved = Projects(tmp_path).create(
+        "sample", "0.1", ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    )
+    with ContextStore(saved.database, require_existing=True) as journal:
+        journal.start_audit("Review", {})
+        approved = False
+
+        async def approve(request: ApprovalRequest) -> ApprovalResponse:
+            return request.respond(approved=approved)
+
+        gateway = ToolGateway(
+            RecordingRequester(),
+            ProtectionPolicy(),
+            approver=approve,
+            saved_project=saved,
+            store=journal,
+            product_tools=lambda _name, _arguments: {},
+            project_current=lambda: True,
+            report_provider="test-provider",
+            report_model="test-model",
+        )
+
+        async def run() -> None:
+            nonlocal approved
+            prepare = _plan(ToolCall("p", "report_prepare", {}))
+            with pytest.raises(GatewayError):
+                await gateway.execute(prepare, _context())
+            approved = True
+            (result,) = await gateway.execute(prepare, _context())
+            assert not result.is_error
+            snapshot_id = json.loads(result.content)["result"]["snapshot_id"]
+            inspect = _plan(
+                ToolCall(
+                    "s", "report_snapshot", {"snapshot_id": snapshot_id, "section": "identity"}
+                )
+            )
+            (result,) = await gateway.execute(inspect, _context())
+            assert not result.is_error
+            assert json.loads(result.content)["result"]["snapshot_id"] == snapshot_id
+            mismatch = _plan(
+                ToolCall(
+                    "bad",
+                    "report_generate",
+                    {
+                        "snapshot_id": snapshot_id,
+                        "version": "0.1",
+                        "model_version": "v1",
+                        "model_reference": "different-model",
+                    },
+                )
+            )
+            (result,) = await gateway.execute(mismatch, _context())
+            assert result.is_error
+            assert "does not match" in result.content
+            generate = _plan(
+                ToolCall(
+                    "g",
+                    "report_generate",
+                    {"snapshot_id": snapshot_id, "version": "0.1", "model_version": "v1"},
+                )
+            )
+            (result,) = await gateway.execute(generate, _context())
+            assert not result.is_error
+            assert Path(json.loads(result.content)["result"]["pdf_path"]).is_file()
+            journal.stop_audit({})
+            reload = _plan(
+                ToolCall("r", "report_context", {"version": "0.1", "section": "identity"})
+            )
+            (result,) = await gateway.execute(reload, _context())
+            assert not result.is_error
+            restored = json.loads(result.content)["result"]
+            assert restored["snapshot_id"] == snapshot_id
+            assert restored["items"][0]["narrative"]["llm"]["model"] == "test-model"
+            assert restored["items"][0]["narrative"]["llm"]["version"] == "v1"
+
+        asyncio.run(run())
+
+
+def test_report_target_details_record_soc_and_svd_file_hash(tmp_path: Path) -> None:
+    saved = Projects(tmp_path).create(
+        "sample", "0.1", ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    )
+    responses = _responses()
+    responses["target.cores"] = {
+        "cores": [{"id": 0, "name": "Cortex-M33", "identity_source": "debug-server"}]
+    }
+    responses["svd.peripherals"] = {"loaded": True, "device": "Example", "peripherals": []}
+    snapshot = asyncio.run(
+        AuditContextManager(clock=lambda: NOW).refresh(FakeRpc(responses), detailed_svd=True)
+    )
+    with ContextStore(saved.database, require_existing=True) as journal:
+        audit_id = journal.start_audit("Review", snapshot.to_json())
+        prepared = evaluation_report.prepare(saved, audit_id, journal.audit_writer)
+        snapshot_id = str(prepared["snapshot_id"])
+        target = evaluation_report.snapshot_details(saved, snapshot_id, audit_id, "target", 0, 5)
+        identity = target["items"][0]["target_identity"]
+        assert identity["mcu"]["value"] == "Example SoC"
+        assert identity["svd_file"]["value"] == "/srv/device.svd"
+        assert identity["svd_file_sha256"]["value"] == "a" * 64
+        llm = {
+            "provider": "test-provider",
+            "model": "test-model",
+            "version": "v1",
+            "model_source": "Provider configuration",
+            "version_source": "Auditor declaration",
+        }
+        result = evaluation_report.generate(
+            saved, snapshot_id, "0.1", audit_id, journal.audit_writer, llm
+        )
+    if shutil.which("pdftotext"):
+        text = subprocess.run(
+            ["pdftotext", str(result["pdf_path"]), "-"], check=True, capture_output=True, text=True
+        ).stdout
+        assert "Cortex-M33" in text
+        assert "Example SoC" in text
+        assert "/srv/device.svd" in text
+        assert "a" * 64 in text.replace("\n", "")
+        assert "file at capture time" in " ".join(text.split())
+        assert any(
+            "1.3 Hardware and debug environment" in page and "SVD file SHA-256" in page
+            for page in text.split("\f")
+        )
+
+
+def test_report_target_uses_later_historical_context_without_inventing_digest() -> None:
+    snapshot = {
+        "audit": {
+            "events": [
+                {"sequence": 1, "kind": "snapshot", "payload": {"data": {"captured_at": NOW}}},
+                {
+                    "sequence": 2,
+                    "kind": "llm_context",
+                    "created_at": NOW,
+                    "payload": {
+                        "data": {
+                            "mcu": {"value": "Example", "source": "svd"},
+                            "svd_file": {"value": "/srv/example.svd", "source": "svd"},
+                        }
+                    },
+                },
+            ]
+        }
+    }
+    target = evaluation_report._target(snapshot)
+    identity = target["target_identity"]
+    assert identity["sequence"] == 2
+    assert identity["mcu"]["source"] == "svd"
+    assert evaluation_report._target_fact(identity, "svd_file_sha256") == "Not recorded"
+    snapshot["audit"]["events"][1]["payload"]["data"]["svd_file_sha256"] = {
+        "value": "a" * 64,
+        "source": "svd-file-at-capture",
+    }
+    identity = evaluation_report._target(snapshot)["target_identity"]
+    assert "a" * 64 in evaluation_report._target_fact(identity, "svd_file_sha256")
 
 
 def _refresh(manager: AuditContextManager, responses: dict[str, Any]) -> AuditContext:
@@ -480,7 +774,7 @@ def test_product_project_and_target_attachments(tmp_path: Path) -> None:
         await app._execute_audit_command("audit product attach target development")
 
     asyncio.run(run())
-    assert {method for method, _, _ in rpc.requests} == set(_responses())
+    assert {method for method, _, _ in rpc.requests} == set(_responses()) - {"target.context"}
     project = store.load(db)
     assert project.coverage()["review_required"] == 9
     assert str(tmp_path) not in json.dumps(project.report())
@@ -497,7 +791,7 @@ def test_refresh_gathers_every_part_with_its_provenance(tmp_path: Path) -> None:
 
     assert manager.latest is audit and manager.project is project
     assert audit.unavailable == ()
-    assert {method for method, _, _ in rpc.requests} == set(_responses())
+    assert {method for method, _, _ in rpc.requests} == set(_responses()) - {"target.context"}
     assert all(timeout == 10 for _, _, timeout in rpc.requests)
     assert dict((method, params) for method, params, _ in rpc.requests)["rtos.status"] == {
         "timeout": 5
@@ -1141,7 +1435,7 @@ def test_dashboard_audit_command_displays_and_saves_the_context(tmp_path: Path) 
 
     asyncio.run(app.execute_command(f'audit "{target}"'))
 
-    assert {method for method, _, _ in rpc.requests} == set(_responses())
+    assert {method for method, _, _ in rpc.requests} == set(_responses()) - {"target.context"}
     (lines,), _ = app._write_output.call_args
     assert lines[0].plain == f"Audit context captured {NOW}"
     assert json.loads(target.read_text("utf-8")) == app._audit.latest.to_json()

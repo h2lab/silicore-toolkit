@@ -837,6 +837,43 @@ addition to normal session context. `share off`, changing the selection or
 recording a new action disables this for future sessions. Already disclosed
 context is not revoked. This is documentary review, not certification.
 
+### Draft evaluation reports
+
+The `audit-report` skill guides the agent through an English PDF report using a
+selected named project and its active audit. Start a recorded dossier and use
+`audit product share tools`, then start a new agent session as below. Ask the agent
+for an evaluation report and choose a new report version. Provide the exact LLM
+model version, or explicitly state that it was not disclosed; the report records
+the provider, configured or auditor-declared model identifier, and version source.
+`report_prepare`, `report_snapshot`, and `report_generate` require explicit approval.
+
+`report_prepare` freezes the project declaration, product journal, selected threat
+model and audit events through a specific sequence in the project database.
+`report_snapshot` exposes bounded pages of that exact snapshot before drafting.
+`report_generate` creates a PDF and JSON manifest under
+`reports/report-VERSION/` within that project, never replacing an existing version.
+Both operations are recorded in the associated audit. Further events do not change
+the snapshot; prepare another snapshot and choose a new version for an updated report.
+`report_context` reloads the historical snapshot by report version, including after
+the dossier is closed; it does not reconnect to the target, restore source access,
+or change the selected threat model. Each page requires approval.
+
+The PDF identifies product and audit-project versions separately and describes the
+selected threat model as assumptions, not verified target facts. Chapters for
+assessment work and findings remain placeholders. Optional English descriptions
+may be supplied by the LLM, with their sources. The report identifies the use of
+LLM assistance without marking descriptive material as an unconfirmed finding. These PDF and
+manifest files are **unmasked**; the manifest contains the captured audit events and
+product records. Review them locally before any disclosure. The existing
+`audit product report` export remains available independently.
+
+The assessment context records the observed core, SoC identification and its source,
+SVD device, file path and SHA-256 when available. The file hash describes the file
+at capture time; it does not prove that the loaded model came from the same bytes
+if the file changed. Historical audits made before this metadata was captured show
+explicit gaps. SVD metadata is not proof of the connected SoC. The auditor may
+provide a physical equipment label, which is identified as a declaration.
+
 ### Reconstructing a product review
 
 With `--llm PROVIDER`, load the named project and start recording **before**

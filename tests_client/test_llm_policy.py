@@ -95,6 +95,29 @@ def test_product_observation_requires_approval_and_respects_prohibition() -> Non
     )
 
 
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("report_prepare", {}),
+        ("report_snapshot", {"snapshot_id": "a" * 32, "section": "target"}),
+        ("report_generate", {"snapshot_id": "a" * 32, "version": "0.1", "model_version": "v1"}),
+        ("report_context", {"version": "0.1", "section": "identity"}),
+    ],
+)
+def test_report_tools_require_approval_and_respect_prohibition(
+    name: str, arguments: dict[str, Any]
+) -> None:
+    call = ToolCall("report", name, arguments)
+    assert (
+        ProtectionPolicy().evaluate(_plan(call), _context()).outcome
+        is PolicyOutcome.REQUIRE_APPROVAL
+    )
+    assert (
+        ProtectionPolicy(denied_tools=(name,)).evaluate(_plan(call), _context()).outcome
+        is PolicyOutcome.DENY
+    )
+
+
 def test_linked_functions_require_approval_and_respect_underlying_prohibition() -> None:
     call = ToolCall("functions", "project_firmware_functions", {"link_id": 1})
     assert (

@@ -30,6 +30,7 @@ from silicore_dashboard.analysis import (
 )
 from silicore_dashboard.analysis.provider import save_cfg_result
 from silicore_dashboard.metrics import MetricSpan, MetricsRecorder, MetricValue
+from silicore_dashboard import evaluation_report
 from silicore_dashboard.firmware import FirmwareWorkspace, decode_dump_candidates
 from silicore_dashboard.projects import SavedProject
 from silicore_dashboard.rpc import RpcError
@@ -390,6 +391,8 @@ class ToolGateway:
         firmware_workspace: FirmwareWorkspace | None = None,
         analysis_provider: AnalysisProvider | None = None,
         saved_project: SavedProject | None = None,
+        report_provider: str | None = None,
+        report_model: str | None = None,
         local_svd: Callable[[], tuple[Path, str] | None] | None = None,
         store: ContextStore | None = None,
     ) -> None:
@@ -425,6 +428,8 @@ class ToolGateway:
         self._firmware_workspace = firmware_workspace
         self._analysis_provider = analysis_provider
         self._saved_project = saved_project
+        self._report_provider = report_provider
+        self._report_model = report_model
         self._local_svd = local_svd
         self._store = store
         self._firmware_candidates: _FirmwareCandidates | None = None
@@ -947,6 +952,153 @@ class ToolGateway:
                         results.append(result)
                         if result.is_error:
                             break
+                        continue
+                    if call.method.startswith("local.report."):
+                        if (
+                            self._saved_project is None
+                            or self._project_current is None
+                            or not self._project_current()
+                        ):
+                            raise GatewayError(
+                                "report requires the selected named project",
+                                tuple(results),
+                            )
+                        try:
+                            with trace.span("gateway.call", kind="report", **labels):
+                                arguments = call.tool_call().arguments
+                                if call.name == "report_context":
+                                    version = arguments["version"]
+                                    section = arguments["section"]
+                                    offset = arguments["offset"]
+                                    limit = arguments["limit"]
+                                    if (
+                                        not isinstance(version, str)
+                                        or not isinstance(section, str)
+                                        or type(offset) is not int
+                                        or type(limit) is not int
+                                    ):
+                                        raise ValueError("invalid report context arguments")
+                                    report_data = await asyncio.to_thread(
+                                        evaluation_report.context,
+                                        self._saved_project,
+                                        version,
+                                        section,
+                                        offset,
+                                        limit,
+                                    )
+                                elif (
+                                    self._store is None
+                                    or self._store.active_audit is None
+                                    or self._product_tools is None
+                                ):
+                                    raise ValueError(
+                                        "report generation requires an active audit and product sharing"
+                                    )
+                                elif call.name == "report_prepare":
+                                    self._product_tools("audit_requirements", {})
+                                    report_data = await asyncio.to_thread(
+                                        evaluation_report.prepare,
+                                        self._saved_project,
+                                        self._store.active_audit,
+                                        self._store.audit_writer,
+                                    )
+                                elif call.name == "report_snapshot":
+                                    self._product_tools("audit_requirements", {})
+                                    snapshot_id = arguments["snapshot_id"]
+                                    section = arguments["section"]
+                                    offset = arguments["offset"]
+                                    limit = arguments["limit"]
+                                    if (
+                                        not isinstance(snapshot_id, str)
+                                        or not isinstance(section, str)
+                                        or type(offset) is not int
+                                        or type(limit) is not int
+                                    ):
+                                        raise ValueError("invalid report snapshot arguments")
+                                    report_data = await asyncio.to_thread(
+                                        evaluation_report.snapshot_details,
+                                        self._saved_project,
+                                        snapshot_id,
+                                        self._store.active_audit,
+                                        section,
+                                        offset,
+                                        limit,
+                                    )
+                                else:
+                                    self._product_tools("audit_requirements", {})
+                                    snapshot_id = arguments["snapshot_id"]
+                                    version = arguments["version"]
+                                    model_version = arguments["model_version"]
+                                    model_reference = arguments.get("model_reference")
+                                    narrative = arguments.get("narrative", "")
+                                    product_narrative = arguments.get("product_narrative", "")
+                                    threat_narrative = arguments.get("threat_narrative", "")
+                                    equipment = arguments.get("equipment", "")
+                                    sources = arguments.get("sources", [])
+                                    if (
+                                        not isinstance(snapshot_id, str)
+                                        or not isinstance(version, str)
+                                        or not isinstance(model_version, str)
+                                        or (
+                                            model_reference is not None
+                                            and not isinstance(model_reference, str)
+                                        )
+                                        or not isinstance(narrative, str)
+                                        or not isinstance(product_narrative, str)
+                                        or not isinstance(threat_narrative, str)
+                                        or not isinstance(equipment, str)
+                                        or not isinstance(sources, list)
+                                        or not all(isinstance(source, str) for source in sources)
+                                    ):
+                                        raise ValueError("invalid report arguments")
+                                    if not self._report_provider:
+                                        raise ValueError("LLM provider identity is unavailable")
+                                    if (
+                                        self._report_model
+                                        and model_reference
+                                        and self._report_model != model_reference
+                                    ):
+                                        raise ValueError(
+                                            "declared model does not match the provider configuration"
+                                        )
+                                    selected_model = self._report_model or model_reference
+                                    if not selected_model:
+                                        raise ValueError(
+                                            "model reference must be supplied by the auditor"
+                                        )
+                                    llm: JsonObject = {
+                                        "provider": self._report_provider,
+                                        "model": selected_model,
+                                        "version": model_version,
+                                        "model_source": (
+                                            "Provider configuration"
+                                            if self._report_model
+                                            else "Auditor declaration"
+                                        ),
+                                        "version_source": "Auditor declaration",
+                                    }
+                                    report_data = await asyncio.to_thread(
+                                        evaluation_report.generate,
+                                        self._saved_project,
+                                        snapshot_id,
+                                        version,
+                                        self._store.active_audit,
+                                        self._store.audit_writer,
+                                        llm,
+                                        narrative,
+                                        tuple(
+                                            source for source in sources if isinstance(source, str)
+                                        ),
+                                        product_narrative,
+                                        threat_narrative,
+                                        equipment,
+                                    )
+                        except (OSError, sqlite3.Error, ValueError) as error:
+                            results.append(
+                                _failure(call.call_id, f"report operation failed: {error}")
+                            )
+                            break
+                        results.append(trace.result(step, call.call_id, report_data, command=False))
                         continue
                     if call.method.startswith("local.audit."):
                         if self._product_tools is None:

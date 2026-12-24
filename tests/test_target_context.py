@@ -3,6 +3,7 @@
 
 """The GDB-side target context reuses session knowledge and never probes the target."""
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,6 +112,23 @@ def test_established_session_state_is_reported_with_provenance(tmp_path: Path) -
     }
     assert context["svd_file"]["value"] == str(tmp_path / "rp2350.svd")
     json.dumps(context)
+
+
+def test_svd_file_digest_describes_file_at_capture_and_missing_files(tmp_path: Path) -> None:
+    session = NoProbeSession()
+    svd = session.state(SvdSessionState)
+    svd.svd_path = tmp_path / "device.svd"
+    svd.svd_path.write_bytes(b"first")
+    context = collect_target_context(session, _core, lambda: "arm")
+    assert context["svd_file_sha256"]["value"] == hashlib.sha256(b"first").hexdigest()
+    assert context["svd_file_sha256"]["source"] == "svd-file-at-capture"
+    svd.svd_path.write_bytes(b"second")
+    context = collect_target_context(session, _core, lambda: "arm")
+    assert context["svd_file_sha256"]["value"] == hashlib.sha256(b"second").hexdigest()
+    svd.svd_path.unlink()
+    context = collect_target_context(session, _core, lambda: "arm")
+    assert context["svd_file_sha256"]["value"] is None
+    assert "cannot read" in context["svd_file_sha256"]["unavailable_reason"]
 
 
 def test_unknown_revision_and_unreachable_core_fall_back_explicitly() -> None:

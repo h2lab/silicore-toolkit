@@ -91,6 +91,9 @@ class TargetContext:
     gdb_byte_order: ContextFact = ContextFact(
         None, "target.context", "server did not report GDB byte order"
     )
+    svd_file_sha256: ContextFact = ContextFact(
+        None, "target.context", "server did not report SVD file digest"
+    )
 
     def __post_init__(self) -> None:
         """Require a snapshot identity and a supported schema version."""

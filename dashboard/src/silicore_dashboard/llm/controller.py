@@ -710,6 +710,8 @@ class AgentController:
                 firmware_workspace=self._firmware_workspace,
                 analysis_provider=self._analysis_provider,
                 saved_project=saved_project,
+                report_provider=provider.provider_id,
+                report_model=getattr(provider, "model", None),
                 local_svd=self._local_svd,
                 store=store,
             )

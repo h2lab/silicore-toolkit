@@ -9,6 +9,7 @@ plus host-side GDB state. It never probes the target to fill a missing field:
 every value carries its source, and every missing value carries a reason.
 """
 
+import hashlib
 import re
 from typing import Any, Callable
 
@@ -189,6 +190,15 @@ def collect_target_context(
         if svd.svd_path is not None
         else _unavailable("svd", "no SVD file loaded")
     )
+    if svd.svd_path is None:
+        svd_file_sha256 = _unavailable("svd-file-at-capture", "no SVD file loaded")
+    else:
+        try:
+            with svd.svd_path.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            svd_file_sha256 = _known(digest, "svd-file-at-capture")
+        except OSError as error:
+            svd_file_sha256 = _unavailable("svd-file-at-capture", f"cannot read SVD file: {error}")
 
     return {
         "mcu": mcu,
@@ -201,6 +211,7 @@ def collect_target_context(
         "cpuid": cpuid,
         "memory_map": memory_map,
         "svd_file": svd_file,
+        "svd_file_sha256": svd_file_sha256,
     }
 
 

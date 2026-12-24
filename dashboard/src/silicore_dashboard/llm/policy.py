@@ -214,6 +214,10 @@ class ProtectionPolicy:
                 PolicyOutcome.DENY, ("tool is prohibited by local configuration",)
             )
         if call.name in {
+            "report_prepare",
+            "report_snapshot",
+            "report_generate",
+            "report_context",
             "audit_requirements",
             "audit_evidence",
             "audit_propose",

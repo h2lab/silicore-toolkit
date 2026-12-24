@@ -147,6 +147,11 @@ def parse_target_context(payload: object) -> TargetContext:
             ),
             memory_map=_memory_map(data.get("memory_map")),
             svd_file=_fact(data.get("svd_file"), "svd_file"),
+            svd_file_sha256=(
+                _fact(data["svd_file_sha256"], "svd_file_sha256")
+                if "svd_file_sha256" in data
+                else ContextFact(None, "target.context", "server did not report SVD file digest")
+            ),
         )
     except TargetContextError:
         raise

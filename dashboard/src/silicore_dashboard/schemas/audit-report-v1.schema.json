@@ -165,6 +165,7 @@
         "execution": {"$ref": "#/$defs/observation"},
         "cores": {"$ref": "#/$defs/observation"},
         "svd": {"$ref": "#/$defs/svd"},
+        "target_identity": {"$ref": "#/$defs/observation"},
         "server": {"$ref": "#/$defs/observation"}
       }
     },
@@ -175,7 +176,7 @@
       "properties": {
         "sequence": {"$ref": "#/$defs/sequence"},
         "created_at": {"$ref": "#/$defs/time"},
-        "kind": {"enum": ["snapshot", "gap", "manual_start", "manual_result", "approval_requested", "approval_decision", "llm_context", "llm_user", "llm_assistant", "llm_tool_call", "llm_tool_result", "llm_summary", "llm_error", "agent_error"]},
+        "kind": {"enum": ["snapshot", "gap", "manual_start", "manual_result", "approval_requested", "approval_decision", "llm_context", "llm_user", "llm_assistant", "llm_tool_call", "llm_tool_result", "llm_summary", "llm_error", "agent_error", "report_snapshot", "report_generated"]},
         "payload": {"type": "object"}
       },
       "allOf": [

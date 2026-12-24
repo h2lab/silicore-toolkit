@@ -78,6 +78,9 @@ def test_distribution_contents_and_dependencies(wheels: tuple[Path, Path]) -> No
     )
     assert not any(name.startswith(("pyGdbToolkit/", "pyGdbServer/")) for name in dashboard_files)
     assert any(name.endswith("/skills/stm32/hardware-rules.json") for name in dashboard_files)
+    assert "silicore_dashboard/assets/silicore-logo.png" in dashboard_files
+    assert "silicore_dashboard/evaluation_report.py" in dashboard_files
+    assert any(name.endswith("/skills/audit-report/SKILL.md") for name in dashboard_files)
     assert any(
         name.endswith("/schemas/firmware-analysis-v1.schema.json") for name in dashboard_files
     )
