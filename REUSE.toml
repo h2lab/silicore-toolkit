@@ -33,3 +33,9 @@ path = "dashboard/skills/**"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 H2Lab Development Team"
 SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "dashboard/src/silicore_dashboard/assets/silicore-logo.png"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 H2Lab Development Team"
+SPDX-License-Identifier = "Apache-2.0"
