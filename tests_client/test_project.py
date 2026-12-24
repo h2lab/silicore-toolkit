@@ -705,7 +705,7 @@ def test_project_creation_reports_initial_policy_failure(
             app.query_one("#project-managed-name", Input).value = "device"
             app.query_one("#project-managed-version", Input).value = "1"
             app.query_one("#project-managed-create", Button).press()
-            await pilot.pause(0.3)
+            await until(pilot, lambda: bool(str(app.query_one("#project-status", Static).render())))
             status = str(app.query_one("#project-status", Static).render())
             assert "was created, but its initial policy failed" in status
             assert "create it via the prompt" in status
@@ -742,7 +742,7 @@ def test_project_creation_reports_initial_selection_failure(
             app.query_one("#project-managed-name", Input).value = "device"
             app.query_one("#project-managed-version", Input).value = "1"
             app.query_one("#project-managed-create", Button).press()
-            await pilot.pause(0.3)
+            await until(pilot, lambda: bool(str(app.query_one("#project-status", Static).render())))
             status = str(app.query_one("#project-status", Static).render())
             assert "model initial were created, but selection failed" in status
             assert app._saved_project is not None
