@@ -681,6 +681,11 @@ class AgentController:
                     if project is None and saved_project is None
                     else partial(project_details, project, saved_project=saved_project)
                 ),
+                project_details_by_model=(
+                    None
+                    if project is None and saved_project is None
+                    else partial(project_details, project, saved_project=saved_project)
+                ),
                 project_firmware_functions=(
                     None
                     if saved_project is None

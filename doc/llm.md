@@ -234,7 +234,8 @@ available only when source tools are offered, regardless of the path layout.
 With a loaded RTOS project or selected named project, the provider-neutral
 `project_details` tool retrieves specific metadata on demand: `identity`,
 `components`, `artifacts`, `source_roots`, `source_metadata`, `firmware_links`,
-`threat_model`, `threat_components`, or `threat_tasks`. Results are paginated (`offset`, default 0;
+`threat_models`, `threat_model`, `threat_components`, `threat_tasks`, or
+`threat_elements`. Results are paginated (`offset`, default 0;
 `limit`, default 5, maximum 10) and capped at 8192 serialized bytes including the
 gateway envelope. `has_more` and `byte_limited` report remaining items; if one
 item cannot fit, the tool reports an error. When workspace metadata is absent,
@@ -242,12 +243,30 @@ the affected sections report why rather than implying that source files do not
 exist. Details are from the locally recorded project, not a live firmware
 verification. A project change blocks access until `/new`.
 
-The three threat sections expose the selected model's latest revision as
-assumptions, not verified target facts. Each page carries `model_id` and
-`model_version`: restart the inspection if they change between pages. Without
-a selected model, the sections report its absence. Selecting a model does not
-bind a revision to a dossier. After `project select`, project details are
-historical and saved source access is not restored.
+`threat_models` lists the latest revision of each saved model, its RTOS
+compatibility and the current selection. Its `catalogue_revision` identifies
+the list and selection: restart pagination if it changes. The other threat
+sections expose the selected model's latest revision by default, or another
+RTOS-compatible model when the optional `model_id` argument is provided.
+Reading another model does not select it. Each page carries its `model_id`,
+`model_version` and current selection; restart if these change across pages.
+Without a selected model, a model ID must be supplied.
+
+`threat_elements` exposes explicit component, ELF, task and input assumptions
+with stable IDs. ELF and bound-task entries identify their component; ELF
+entries include their recorded path, digest and declaration status, allowing
+comparison with `components`, `artifacts` and `firmware_links`. A `changed`,
+`not_declared` or `digest_unavailable` status is not a verified match. Trust,
+controllability and fallibility are independent for each element and are not
+inherited through these relationships. `legacy_component_count` and
+`legacy_task_count` report assumptions without element IDs; inspect
+`threat_components` and `threat_tasks` for those older records.
+
+All of these are auditor assumptions and historical metadata, not verified
+target facts. The tools cannot modify or select a threat model; the auditor
+must use the project commands. Selection does not bind a revision to a dossier.
+After `project select`, project details are historical and saved source access
+is not restored.
 
 The tool is offered to every provider with a loaded or selected project, independently of
 source-file access consent. Requested metadata, including paths and hashes, is

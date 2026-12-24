@@ -1090,7 +1090,8 @@ _PROJECT_TOOLS = (
     _Tool(
         "project_details",
         "Read paginated project identity, declared components and ELF paths, artifacts, "
-        "firmware links or selected threat assumptions. Historical metadata is not target state. "
+        "firmware links or read-only threat models and their component, ELF, task and input "
+        "assumptions. Historical metadata is not target state. "
         "Paths and digests do not prove source/firmware equality.",
         "local.project.details",
         parameters=(
@@ -1105,13 +1106,23 @@ _PROJECT_TOOLS = (
                     "source_roots",
                     "source_metadata",
                     "firmware_links",
+                    "threat_models",
                     "threat_model",
                     "threat_components",
                     "threat_tasks",
+                    "threat_elements",
                 ),
             ),
             _Parameter("offset", "integer", "Zero-based first item.", False, 0, 1000000, default=0),
             _Parameter("limit", "integer", "Maximum items in this page.", False, 1, 10, default=5),
+            _Parameter(
+                "model_id",
+                "string",
+                "Optional model ID for a threat-model section; omission uses the selection. "
+                "Reading another model never changes the selection.",
+                False,
+                max_length=1024,
+            ),
         ),
     ),
     _Tool(
