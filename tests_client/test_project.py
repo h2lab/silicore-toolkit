@@ -9,6 +9,7 @@ import hashlib
 import json
 from pathlib import Path
 import shlex
+from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock
 
@@ -280,6 +281,254 @@ def test_named_project_reopens_offline_and_isolates_data(
             assert reopened._saved_project.name == "beta"
             assert store.load_threat_models(reopened._product.path) == ()
             reopened.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+    asyncio.run(exercise())
+
+
+def test_project_threat_configuration_reopens_and_restores_history(tmp_path: Path) -> None:
+    """Threat assumptions and identifiers survive offline reload and historical restoration."""
+    from silicore_dashboard.audit import ProjectContext
+
+    root = tmp_path / "source"
+    _make_project(root)
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    projects = Projects(tmp_path / "projects")
+    saved = projects.create("demo", "1", ProjectContext.from_loaded(loaded, "2026-01-01"))
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://localhost")
+        app._projects = projects
+        app._append_output = Mock()
+        await app._manage_project(["select", "demo"])
+
+        async def threat(*args: str) -> Any:
+            return json.loads(await app._manage_project(["threat", *args]))
+
+        assert await app._execute_project_command(
+            'project threat create apps "Application assumptions" --select'
+        )
+        created = json.loads(app._append_output.call_args.args[0])
+        application = next(
+            item
+            for item in created["elements"]
+            if item["kind"] == "component" and item["name"] == "hello"
+        )["id"]
+        elf = next(
+            item
+            for item in created["elements"]
+            if item["kind"] == "elf" and item["name"] == "hello.elf"
+        )["id"]
+        await threat("set", application, "--trust", "untrusted", "--control", "controlled")
+        await threat("set", elf, "--fallible", "yes")
+        task_model = await threat("add", "task", "hello-task")
+        task = next(item["id"] for item in task_model["elements"] if item["kind"] == "task")
+        await threat("bind", task, application)
+        input_model = await threat("add", "input", "console", "--kind", "uart")
+        input_id = next(item["id"] for item in input_model["elements"] if item["kind"] == "input")
+        current = await threat("set", input_id, "--trust", "untrusted", "--control", "controlled")
+        assert current["version"] == 7
+        assert next(item for item in current["elements"] if item["id"] == task)["parent"] == (
+            application
+        )
+        assert next(item for item in current["elements"] if item["id"] == elf)["fallibility"] == (
+            "yes"
+        )
+        assert "history" not in current
+
+        reopened = SilicoreDashboardApp("ws://localhost")
+        reopened._projects = projects
+        reopened.client.request = Mock(side_effect=AssertionError("unexpected RPC"))  # type: ignore[method-assign]
+        await reopened._manage_project(["select", "demo"])
+        assert json.loads(await reopened._manage_project(["threat", "show"])) == current
+        history = json.loads(await reopened._manage_project(["threat", "history"]))
+        assert [item["version"] for item in history] == list(range(1, 8))
+        difference = json.loads(await reopened._manage_project(["threat", "diff", "1", "7"]))
+        assert "components" in difference and "elements" in difference
+        original = json.loads(await reopened._manage_project(["threat", "history", "show", "1"]))
+        assert original["version"] == 1
+        restored = json.loads(await reopened._manage_project(["threat", "history", "restore", "1"]))
+        assert restored["version"] == 8
+        assert restored["elements"] == original["elements"]
+        assert json.loads(await reopened._manage_project(["threat", "show"])) == restored
+        added = json.loads(
+            await reopened._manage_project(["threat", "add", "input", "console", "--kind", "uart"])
+        )
+        new_input = next(item["id"] for item in added["elements"] if item["kind"] == "input")
+        assert new_input != input_id
+        assert len(store.load_threat_models(saved.database)) == 9
+        await reopened._manage_project(["threat", "duplicate", "copy", "Copy"])
+        duplicate = next(
+            item for item in store.load_threat_models(saved.database) if item.model_id == "copy"
+        )
+        input_element = next(item for item in duplicate.elements if item.kind == "input")
+        altered = replace(
+            duplicate,
+            version=2,
+            elements=tuple(
+                (
+                    replace(item, name="different")
+                    if item.identifier == input_element.identifier
+                    else item
+                )
+                for item in duplicate.elements
+            ),
+        )
+        with pytest.raises(ValueError, match="identifier was reused"):
+            store.save_threat_model(saved.database, altered, 1)
+        reopened.client.request.assert_not_called()  # type: ignore[attr-defined]
+
+    asyncio.run(exercise())
+
+
+def test_project_threat_validation_legacy_upgrade_and_changed_elf(tmp_path: Path) -> None:
+    """Reject invalid changes, preserve legacy assumptions and flag replaced ELF artifacts."""
+    from silicore_audit import project_threat_model
+    from silicore_dashboard.audit import ProjectContext
+    from silicore_dashboard.projects import select_threat_model
+
+    root = tmp_path / "source"
+    _make_project(root)
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    context = ProjectContext.from_loaded(loaded, "2026-01-01")
+    projects = Projects(tmp_path / "projects")
+    saved = projects.create("demo", "1", context)
+    legacy = project_threat_model("legacy", "Legacy", "camelot", context.description)
+    store.save_threat_model(saved.database, legacy, 0)
+    select_threat_model(saved, "legacy")
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://localhost")
+        app._projects = projects
+        app._append_output = Mock()
+        await app._manage_project(["select", "demo"])
+        before = json.loads(await app._manage_project(["threat", "show"]))
+        assert before["legacy_components"]
+        migrated = json.loads(await app._manage_project(["threat", "upgrade"]))
+        assert migrated["version"] == 2 and not migrated["legacy_components"]
+        elf = next(
+            item
+            for item in migrated["elements"]
+            if item["kind"] == "elf" and item["name"] == "hello.elf"
+        )
+        application = next(
+            item
+            for item in migrated["elements"]
+            if item["kind"] == "component" and item["name"] == "hello"
+        )
+        for args in (
+            ["set", elf["id"], "--fallible", "maybe"],
+            ["set", "elf:99999", "--trust", "trusted"],
+            ["bind", elf["id"], application["id"]],
+            ["history", "restore", "999"],
+        ):
+            with pytest.raises(ValueError):
+                await app._manage_project(["threat", *args])
+        assert current_threat_model(projects.load("demo")).version == 2  # type: ignore[union-attr]
+        modified_artifacts = tuple(
+            replace(item, sha256="1" * 64) if item.path == elf["path"] else item
+            for item in context.artifacts
+        )
+        projects.update(saved, replace(context, artifacts=modified_artifacts))
+        with pytest.raises(ValueError, match="project context changed"):
+            await app._manage_project(["threat", "show"])
+        await app._manage_project(["select", "demo"])
+        inventory = json.loads(await app._manage_project(["threat", "inventory"]))
+        assert (
+            next(item for item in inventory["elements"] if item["id"] == elf["id"])[
+                "project_status"
+            ]
+            == "changed"
+        )
+        assert any(
+            item.get("path") == elf["path"] for item in inventory["unconfigured_project_elements"]
+        )
+        upgraded = json.loads(await app._manage_project(["threat", "upgrade"]))
+        matching = [item for item in upgraded["elements"] if item.get("path") == elf["path"]]
+        assert len(matching) == 2
+        assert {item["project_status"] for item in matching} == {"changed", "declared"}
+        assert len({item["id"] for item in matching}) == 2
+        assert all(item["fallibility"] == "unknown" for item in matching)
+
+    asyncio.run(exercise())
+
+
+def test_project_threat_is_generic_and_rejects_stale_changes(tmp_path: Path) -> None:
+    """Manual components, distinct assumptions and revision guards do not depend on an RTOS."""
+    from silicore_dashboard.audit import ProjectContext
+
+    root = tmp_path / "source"
+    _make_project(root)
+    loaded = asyncio.run(load_project(FakeProjectRpc(), root, "camelot"))
+    context = replace(ProjectContext.from_loaded(loaded, "2026-01-01"), rtos="other-os")
+    projects = Projects(tmp_path / "projects")
+    saved = projects.create("demo", "1", context)
+
+    async def exercise() -> None:
+        app = SilicoreDashboardApp("ws://localhost")
+        app._projects = projects
+        app._append_output = Mock()
+        await app._manage_project(["select", "demo"])
+        await app._manage_project(["threat", "create", "base", "Base", "--select"])
+        manual = json.loads(
+            await app._manage_project(
+                ["threat", "add", "component", "sensor", "--kind", "driver", "--expect", "1"]
+            )
+        )
+        driver = next(item for item in manual["elements"] if item["name"] == "sensor")
+        assert driver["project_status"] == "auditor_declared"
+        with pytest.raises(ValueError, match="changed"):
+            await app._manage_project(
+                ["threat", "set", driver["id"], "--trust", "trusted", "--expect", "1"]
+            )
+        assert current_threat_model(saved).version == 2  # type: ignore[union-attr]
+        changed = json.loads(
+            await app._manage_project(
+                [
+                    "threat",
+                    "set",
+                    driver["id"],
+                    "--trust",
+                    "trusted",
+                    "--control",
+                    "controlled",
+                    "--fallible",
+                    "yes",
+                    "--expect",
+                    "2",
+                ]
+            )
+        )
+        classified = next(item for item in changed["elements"] if item["id"] == driver["id"])
+        assert (classified["trust"], classified["controllability"], classified["fallibility"]) == (
+            "trusted",
+            "controlled",
+            "yes",
+        )
+        task_model = json.loads(await app._manage_project(["threat", "add", "task", "worker"]))
+        task = next(item for item in task_model["elements"] if item["name"] == "worker")
+        bound = json.loads(await app._manage_project(["threat", "bind", task["id"], driver["id"]]))
+        assert next(item for item in bound["elements"] if item["id"] == task["id"])["parent"] == (
+            driver["id"]
+        )
+        with pytest.raises(ValueError, match="unbind"):
+            await app._manage_project(["threat", "remove", driver["id"]])
+        await app._execute_audit_command("audit product threat bind-task base 5 worker hello")
+        rebound = json.loads(await app._manage_project(["threat", "show"]))
+        parent = next(item for item in rebound["elements"] if item["name"] == "hello")
+        assert next(item for item in rebound["elements"] if item["id"] == task["id"])["parent"] == (
+            parent["id"]
+        )
+        await app._execute_audit_command("audit product threat unbind-task base 6 worker")
+        unbound = json.loads(await app._manage_project(["threat", "show"]))
+        assert (
+            next(item for item in unbound["elements"] if item["id"] == task["id"])["parent"] is None
+        )
+        await app._manage_project(["threat", "remove", driver["id"]])
+        copy = json.loads(await app._manage_project(["threat", "duplicate", "alternative", "Alt"]))
+        assert copy["version"] == 1
+        await app._manage_project(["threat", "select", "alternative"])
+        assert json.loads(await app._manage_project(["threat", "show"])) == copy
+        assert len(json.loads(await app._manage_project(["threat", "list"]))) == 2
 
     asyncio.run(exercise())
 

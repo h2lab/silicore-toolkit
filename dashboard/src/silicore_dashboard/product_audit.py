@@ -31,6 +31,7 @@ from silicore_audit import (
     Review,
     SecurityFinding,
     TaskAssignment,
+    ThreatElementKind,
     ThreatModel,
     Trust,
     project_threat_model,
@@ -661,7 +662,37 @@ def _threat_command(path: Path, project: AuditProject, args: list[str]) -> str:
             model = _threat_model(store.load_threat_models(path), model_id, version)
             assignment = TaskAssignment(task, application)
             tasks = tuple(item for item in model.tasks if item.task != task) + (assignment,)
-            updated = replace(model, version=model.version + 1, tasks=tasks)
+            element = next(
+                (
+                    item
+                    for item in model.elements
+                    if item.kind == ThreatElementKind.TASK and item.name == task
+                ),
+                None,
+            )
+            parent = next(
+                (
+                    item
+                    for item in model.elements
+                    if item.kind == ThreatElementKind.COMPONENT
+                    and item.subtype == "application"
+                    and item.name == application
+                ),
+                None,
+            )
+            if element is not None and parent is None:
+                raise ValueError("component has no threat element; use project threat upgrade")
+            elements = tuple(
+                (
+                    replace(item, parent=parent.identifier)
+                    if element is not None
+                    and parent is not None
+                    and item.identifier == element.identifier
+                    else item
+                )
+                for item in model.elements
+            )
+            updated = replace(model, version=model.version + 1, tasks=tasks, elements=elements)
         case ["unbind-task", model_id, version, task]:
             model = _threat_model(store.load_threat_models(path), model_id, version)
             if not any(item.task == task for item in model.tasks):
@@ -670,6 +701,14 @@ def _threat_command(path: Path, project: AuditProject, args: list[str]) -> str:
                 model,
                 version=model.version + 1,
                 tasks=tuple(item for item in model.tasks if item.task != task),
+                elements=tuple(
+                    (
+                        replace(item, parent=None)
+                        if item.kind == ThreatElementKind.TASK and item.name == task
+                        else item
+                    )
+                    for item in model.elements
+                ),
             )
         case ["duplicate", model_id, version, new_id, name]:
             model = _threat_model(store.load_threat_models(path), model_id, version)

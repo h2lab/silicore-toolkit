@@ -31,6 +31,25 @@ class Controllability(StrEnum):
     UNKNOWN = auto()
 
 
+@unique
+class Fallibility(StrEnum):
+    """Whether an element is assumed capable of failing."""
+
+    YES = auto()
+    NO = auto()
+    UNKNOWN = auto()
+
+
+@unique
+class ThreatElementKind(StrEnum):
+    """Generic kinds of elements classified by the auditor."""
+
+    COMPONENT = auto()
+    ELF = auto()
+    TASK = auto()
+    INPUT = auto()
+
+
 @dataclass(frozen=True)
 class RtosSecurityProperties:
     """RTOS-specific defaults used when constructing an audit assumption."""
@@ -83,6 +102,56 @@ class TaskAssignment:
 
 
 @dataclass(frozen=True)
+class ThreatElement:
+    """An identifiable project element and its explicit security assumptions."""
+
+    identifier: int
+    kind: ThreatElementKind
+    name: str
+    subtype: str
+    origin: str
+    trust: Trust | None
+    controllability: Controllability | None
+    fallibility: Fallibility = Fallibility.UNKNOWN
+    parent: int | None = None
+    path: str | None = None
+    sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        """Validate element identity, attributes and artifact provenance."""
+        if type(self.identifier) is not int or self.identifier < 1:
+            raise ValueError("invalid threat element identifier")
+        if not isinstance(self.kind, ThreatElementKind):
+            raise ValueError("invalid threat element kind")
+        if any(
+            not isinstance(value, str) or not value.strip() for value in (self.name, self.subtype)
+        ):
+            raise ValueError("threat element name and subtype must not be empty")
+        if self.origin not in ("project", "auditor"):
+            raise ValueError("invalid threat element origin")
+        if self.kind == ThreatElementKind.COMPONENT:
+            if self.trust is not None or self.controllability is not None:
+                raise ValueError("component classifications belong to the component assumption")
+        elif not isinstance(self.trust, Trust) or not isinstance(
+            self.controllability, Controllability
+        ):
+            raise ValueError("invalid threat element classifications")
+        if not isinstance(self.fallibility, Fallibility):
+            raise ValueError("invalid threat element fallibility")
+        if self.parent is not None and (type(self.parent) is not int or self.parent < 1):
+            raise ValueError("invalid threat element parent")
+        if self.kind == ThreatElementKind.ELF:
+            if not isinstance(self.path, str) or not self.path:
+                raise ValueError("ELF element requires a project artifact path")
+            if self.sha256 is not None and (
+                not isinstance(self.sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", self.sha256)
+            ):
+                raise ValueError("invalid ELF artifact digest")
+        elif self.path is not None or self.sha256 is not None:
+            raise ValueError("only ELF elements have artifact provenance")
+
+
+@dataclass(frozen=True)
 class ThreatModel:
     """One immutable revision of assumptions for an audit project."""
 
@@ -94,6 +163,7 @@ class ThreatModel:
     tasks: tuple[TaskAssignment, ...] = ()
     declaration_name: str | None = None
     declaration_sha256: str | None = None
+    elements: tuple[ThreatElement, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate identity, revision and distinct component assumptions."""
@@ -132,6 +202,50 @@ class ThreatModel:
             or not re.fullmatch(r"[0-9a-f]{64}", self.declaration_sha256)
         ):
             raise ValueError("invalid declaration name or SHA-256 digest")
+        if not isinstance(self.elements, tuple) or not all(
+            isinstance(element, ThreatElement) for element in self.elements
+        ):
+            raise ValueError("invalid threat elements")
+        elements = {element.identifier: element for element in self.elements}
+        if len(elements) != len(self.elements):
+            raise ValueError("duplicate threat element identifier")
+        component_ids = {(component.kind, component.name) for component in self.components}
+        for element in self.elements:
+            if element.kind == ThreatElementKind.COMPONENT:
+                if (
+                    element.subtype,
+                    element.name,
+                ) not in component_ids or element.parent is not None:
+                    raise ValueError("invalid component element")
+            elif element.kind == ThreatElementKind.ELF and element.parent is None:
+                raise ValueError("ELF element requires a component parent")
+            elif element.parent is not None:
+                parent = elements.get(element.parent)
+                if parent is None or parent.kind != ThreatElementKind.COMPONENT:
+                    raise ValueError("threat element requires a component parent")
+                if element.kind == ThreatElementKind.INPUT:
+                    raise ValueError("input elements cannot have a component parent")
+        component_elements = [
+            (element.subtype, element.name)
+            for element in self.elements
+            if element.kind == ThreatElementKind.COMPONENT
+        ]
+        if len(component_elements) != len(set(component_elements)):
+            raise ValueError("duplicate component element")
+        for kind in (ThreatElementKind.TASK, ThreatElementKind.INPUT):
+            names = [element.name for element in self.elements if element.kind == kind]
+            if len(names) != len(set(names)):
+                raise ValueError("duplicate threat element name")
+        assignments = {assignment.task: assignment.application for assignment in self.tasks}
+        for element in self.elements:
+            if element.kind != ThreatElementKind.TASK:
+                continue
+            parent = elements.get(element.parent) if element.parent is not None else None
+            application = (
+                parent.name if parent is not None and parent.subtype == "application" else None
+            )
+            if assignments.get(element.name) != application:
+                raise ValueError("task element and application assignment disagree")
 
 
 def project_threat_model(

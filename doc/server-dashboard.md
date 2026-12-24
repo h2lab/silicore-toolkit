@@ -386,6 +386,7 @@ SHA-256 digests of the transferred artifacts. Load a project from the
 | `project create NAME VERSION` | Create and select a named project from the currently loaded RTOS project. |
 | `project list` | List named projects, including when offline. |
 | `project show` | Display the selected project's historical RTOS metadata. |
+| `project threat help` | Show the project threat-model configuration commands. |
 | `project show-threats-model` | Display the selected threat model and its latest revision, or report that none is selected. |
 | `project select-threat-model ID` | Select an existing model for the named project's RTOS; later revisions become current automatically. |
 | `project select NAME` | Select a named project and restore its local state without contacting the server. |
@@ -610,6 +611,54 @@ when the recipient may see the unmasked data. PDF generation is separate.
 
 ### Threat-model assumptions
 
+Use `project threat` to configure the selected named project's threat models.
+Models, element identifiers, selections and all revisions are stored in the
+project's `project.sqlite` and can be reopened offline in another session:
+
+```text
+project select sample
+project threat create apps "Application assumptions" --select
+project threat inventory
+project threat set component:2 --trust untrusted --control controlled
+project threat set elf:4 --fallible yes
+project threat add input console --kind uart
+project threat add component sensor --kind driver
+project threat add task hello-task
+project threat bind task:7 component:2
+project threat show
+project threat history
+project threat history show 1
+project threat history restore 1
+```
+
+The numeric identifiers above are examples: use the IDs shown by `inventory`.
+Identifiers are retained across revisions, reloads and duplicated models, and
+are not reassigned to a different element after restoring an older revision.
+`show` displays only the selected model's latest revision; `history show`
+inspects an older revision, and `history restore` appends a new revision
+without changing history. `project threat list`, `select ID`,
+`duplicate ID NAME`, and `diff REVISION REVISION` manage alternative models.
+Append `--expect REVISION` to a modification to reject it if the selected
+model has changed since that revision.
+
+The independent attributes are `--trust trusted|untrusted|unknown`,
+`--control controlled|not_controlled|unknown`, and
+`--fallible yes|no|unknown`. Unspecified attributes are unknown. Binding a task
+to a component is an auditor declaration; it does not automatically classify
+the task or prove its runtime identity. `unbind task:ID` removes a binding;
+`remove` removes an input, task, ELF, or unreferenced manually declared
+component from the current revision. Declared project components cannot be
+removed. Older revisions remain available.
+
+`inventory` reports declarations not yet represented in the model. For
+legacy models or after reloading changed project metadata, `project threat
+upgrade` adds missing components and ELF identities in a new revision, without
+copying assumptions from changed artifacts. ELF identities include their
+component, path and recorded digest; changed or unavailable digests are shown
+explicitly. These are historical project metadata, not verification of local
+files or of the running target. No RTOS-specific defaults are applied by
+`project threat create`.
+
 After loading an RTOS project, use **Create project** in the central **Project**
 tab. Enter its name and version and select default assumptions or compromised
 applications. Creation stores and selects an `initial` threat model in the
@@ -645,6 +694,8 @@ SHA-256 are retained in the model; this does not establish what is running.
 `bind-task` is an explicit auditor-supplied relationship, not detection of a
 task or proof that it is compromised. Only declared applications can be bound.
 The displayed task assumptions follow the bound application's classifications.
+This legacy view derives classifications from the application; it does not
+display the independent task attributes configured with `project threat`.
 Use `unbind-task ID VERSION TASK` to remove a relationship. Component `set`
 accepts trust `trusted`, `untrusted` or `unknown`, and controllability
 `controlled`, `not_controlled` or `unknown`. Each change creates a new revision;
