@@ -116,6 +116,15 @@ def test_core_model_is_disclosed_and_older_server_is_explicitly_unavailable() ->
     )
 
 
+def test_svd_file_digest_survives_target_context_parsing() -> None:
+    digest = "a" * 64
+    context = parse_target_context(
+        {**SNAPSHOT, "svd_file_sha256": _fact(digest, "svd-file-at-capture")}
+    )
+    assert context.svd_file_sha256 == ContextFact(digest, "svd-file-at-capture")
+    assert parse_target_context(SNAPSHOT).svd_file_sha256.unavailable_reason
+
+
 def test_documentary_evidence_guidance_requires_knowledge_tools() -> None:
     context = parse_target_context(SNAPSHOT)
     disabled = agent_instructions(context, tools=ToolCatalogue().definitions())

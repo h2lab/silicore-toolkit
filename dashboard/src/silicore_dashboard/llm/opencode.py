@@ -148,6 +148,11 @@ class OpenCodeProvider:
 
     provider_id = "opencode"
 
+    @property
+    def model(self) -> str | None:
+        """Return the configured model identifier, or None for the server default."""
+        return self._config.model
+
     def __init__(self, config: OpenCodeConfig, transport: AsyncBaseTransport | None = None) -> None:
         """Configure the remote server and an optional offline test transport."""
         self._config = config

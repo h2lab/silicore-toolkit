@@ -159,6 +159,7 @@ class Redactor:
             core_model=fact(context.core_model),
             cpuid=fact(context.cpuid),
             svd_file=fact(context.svd_file),
+            svd_file_sha256=fact(context.svd_file_sha256),
             memory_map=MemoryMapContext(
                 tuple(region(item) for item in memory_map.regions),
                 mask(memory_map.source),

@@ -145,6 +145,11 @@ def build_target_context(
         ),
         "memory_map": _memory_map(raw.get("memory_map"), reason),
         "svd_file": gdb_fact("svd_file", "svd"),
+        "svd_file_sha256": (
+            gdb_fact("svd_file_sha256", "svd-file-at-capture")
+            if "svd_file_sha256" in raw
+            else _unavailable("svd-file-at-capture", "GDB did not report the SVD file digest")
+        ),
     }
     digest = hashlib.sha256(
         json.dumps(context, sort_keys=True, separators=(",", ":")).encode()

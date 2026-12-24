@@ -106,6 +106,9 @@ def agent_instructions(
             "the current evidence ID, optional supporting evidence IDs, confidence and limitations. "
             "Use audit_observation for an auditor-supplied recorded finding ID; preserve staleness "
             "and re-evaluate against current evidence. A proposal is not a human decision. "
+            "For an evaluation report load the audit-report skill, use report_prepare and "
+            "report_generate only with the auditor's chosen report and model versions and approval. "
+            "Never invent a model revision or claim validated findings or certification. "
         )
     if any(tool.name == "project_details" for tool in tools):
         instructions += (

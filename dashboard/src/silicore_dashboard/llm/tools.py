@@ -1022,6 +1022,107 @@ _SOURCE_TOOLS = (
 _REQUIREMENT = _Parameter("requirement", "string", "Key from audit_requirements.", max_length=64)
 _AUDIT_TOOLS = (
     _Tool(
+        "report_prepare",
+        "Freeze the selected named project and active audit dossier for a draft evaluation report. "
+        "Requires product sharing and approval; this records a snapshot locally.",
+        "local.report.prepare",
+        effects=(ActionEffect.PERSISTENT_CHANGE,),
+    ),
+    _Tool(
+        "report_snapshot",
+        "Read a bounded page of the exact snapshot created by report_prepare, before writing "
+        "the report. Requires approval and an active shared audit.",
+        "local.report.snapshot",
+        parameters=(
+            _Parameter(
+                "snapshot_id", "string", "Snapshot ID returned by report_prepare.", max_length=32
+            ),
+            _Parameter(
+                "section",
+                "string",
+                "Snapshot section.",
+                choices=(
+                    "identity",
+                    "target",
+                    "components",
+                    "artifacts",
+                    "audit_events",
+                    "product_records",
+                    "threat_model",
+                    "threat_components",
+                    "threat_tasks",
+                    "threat_elements",
+                ),
+            ),
+            _Parameter("offset", "integer", "Zero-based first item.", False, 0, 1000000, default=0),
+            _Parameter("limit", "integer", "Maximum items in this page.", False, 1, 10, default=5),
+        ),
+    ),
+    _Tool(
+        "report_generate",
+        "Generate a private PDF and manifest from a previously frozen report snapshot. "
+        "Requires approval; never overwrites an existing report version.",
+        "local.report.generate",
+        effects=(ActionEffect.PERSISTENT_CHANGE,),
+        parameters=(
+            _Parameter(
+                "snapshot_id", "string", "Snapshot ID returned by report_prepare.", max_length=32
+            ),
+            _Parameter(
+                "version", "string", "New report version chosen by the auditor.", max_length=40
+            ),
+            _Parameter(
+                "model_version",
+                "string",
+                "Exact model revision supplied by the auditor, or 'not disclosed' if unavailable.",
+                max_length=160,
+            ),
+            _Parameter(
+                "model_reference",
+                "string",
+                "Auditor-supplied model identifier only if the provider does not expose one.",
+                False,
+                max_length=160,
+            ),
+            _Parameter(
+                "narrative",
+                "string",
+                "Optional English introduction grounded in the snapshot.",
+                False,
+                max_length=2048,
+            ),
+            _Parameter(
+                "sources",
+                "string_array",
+                "Sources used by the draft: project, product, audit or threat_model.",
+                False,
+                max_items=4,
+                max_length=12,
+            ),
+            _Parameter(
+                "product_narrative",
+                "string",
+                "Optional English product description grounded in the snapshot.",
+                False,
+                max_length=2048,
+            ),
+            _Parameter(
+                "threat_narrative",
+                "string",
+                "Optional English threat model description grounded in the snapshot.",
+                False,
+                max_length=2048,
+            ),
+            _Parameter(
+                "equipment",
+                "string",
+                "Physical equipment label explicitly supplied by the auditor, if known.",
+                False,
+                max_length=256,
+            ),
+        ),
+    ),
+    _Tool(
         "audit_observation",
         "Read one human observation and bounded historical evidence references, including staleness.",
         "local.audit.observation",
@@ -1087,6 +1188,34 @@ _AUDIT_TOOLS = (
 )
 
 _PROJECT_TOOLS = (
+    _Tool(
+        "report_context",
+        "Reload a bounded page of the historical project and audit state frozen for a report. "
+        "Never restores source authorization or target state; requires approval.",
+        "local.report.context",
+        parameters=(
+            _Parameter("version", "string", "Existing report version.", max_length=40),
+            _Parameter(
+                "section",
+                "string",
+                "Historical context section.",
+                choices=(
+                    "identity",
+                    "target",
+                    "components",
+                    "artifacts",
+                    "audit_events",
+                    "product_records",
+                    "threat_model",
+                    "threat_components",
+                    "threat_tasks",
+                    "threat_elements",
+                ),
+            ),
+            _Parameter("offset", "integer", "Zero-based first item.", False, 0, 1000000, default=0),
+            _Parameter("limit", "integer", "Maximum items in this page.", False, 1, 10, default=5),
+        ),
+    ),
     _Tool(
         "project_details",
         "Read paginated project identity, declared components and ELF paths, artifacts, "

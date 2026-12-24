@@ -204,6 +204,7 @@ class AuditContext:
     svd: AuditObservation
     server: AuditObservation
     schema_version: Literal[1] = 1
+    target_identity: AuditObservation | None = None
 
     def __post_init__(self) -> None:
         """Require a capture time and a supported schema version."""
@@ -238,6 +239,11 @@ class AuditContext:
             "cores": self.cores.to_json(),
             "svd": self.svd.to_json(),
             "server": self.server.to_json(),
+            **(
+                {}
+                if self.target_identity is None
+                else {"target_identity": self.target_identity.to_json()}
+            ),
         }
 
     def to_agent_json(self) -> JsonObject:
@@ -295,6 +301,15 @@ def _svd(data: JsonObject) -> JsonObject | str:
 
 def _identity(data: JsonObject) -> JsonObject:
     return data
+
+
+def _target_identity(data: JsonObject) -> JsonObject:
+    if data.get("schema_version") != 1:
+        raise AuditContextError("target.context returned an unsupported schema version")
+    return {
+        key: data.get(key)
+        for key in ("mcu", "core", "core_model", "cpuid", "svd_file", "svd_file_sha256")
+    }
 
 
 def _detailed_svd(data: JsonObject) -> JsonObject | str:
@@ -428,7 +443,23 @@ class AuditContextManager:
                 ),
                 self._observe(client, "server.status", None, _identity, recorder, session),
             )
-        snapshot = AuditContext(self._clock(), self._project, rtos, execution, cores, svd, server)
+        target_identity = (
+            await self._observe(
+                client, "target.context", {"timeout": timeout}, _target_identity, recorder, session
+            )
+            if detailed_svd
+            else None
+        )
+        snapshot = AuditContext(
+            self._clock(),
+            self._project,
+            rtos,
+            execution,
+            cores,
+            svd,
+            server,
+            target_identity=target_identity,
+        )
         if not detailed_svd:
             self._latest = snapshot
         return snapshot

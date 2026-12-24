@@ -370,6 +370,11 @@ class ContextStore:
         """Return the dossier attached to this client run."""
         return self._active_audit
 
+    @property
+    def audit_writer(self) -> str:
+        """Return the writer identity used to guard transactions on the attached dossier."""
+        return self._writer
+
     def start_audit(self, title: str, snapshot: JsonObject) -> str:
         """Open a dossier and commit its initial snapshot atomically."""
         if self._active_audit is not None:
