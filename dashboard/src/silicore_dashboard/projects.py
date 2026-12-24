@@ -50,6 +50,59 @@ def _validate_project_identity(db: sqlite3.Connection, saved: SavedProject) -> N
         raise ValueError("project context changed; reload the project")
 
 
+def _read_threat_selection(db: sqlite3.Connection) -> str | None:
+    exists = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_THREAT_SELECTION,)
+    ).fetchone()
+    if exists is None:
+        return None
+    rows = db.execute(f"SELECT singleton, model_id FROM {_THREAT_SELECTION}").fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1 or rows[0][0] != 1 or not isinstance(rows[0][1], str) or not rows[0][1]:
+        raise ValueError("invalid project threat model selection")
+    return rows[0][1]
+
+
+def project_threat_models(
+    saved: SavedProject,
+) -> tuple[tuple[ThreatModel, ...], ThreatModel | None]:
+    """Read the latest revision of each model and the selection in one transaction.
+
+    Parameters
+    ----------
+    saved : SavedProject
+        Selected named project.
+
+    Returns
+    -------
+    tuple[tuple[ThreatModel, ...], ThreatModel or None]
+        Latest revisions ordered by identifier and the selected model, if any.
+
+    Raises
+    ------
+    ValueError
+        If the project, selection or model histories are invalid.
+    """
+    with closing(sqlite3.connect(saved.database.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        _validate_project_identity(db, saved)
+        selected_id = _read_threat_selection(db)
+        models = product_store.read_threat_models(db)
+        latest = {model.model_id: model for model in models}
+        selected = latest.get(selected_id) if selected_id is not None else None
+        if selected_id is not None and (
+            selected is None
+            or any(
+                model.rtos != saved.snapshot["rtos"]
+                for model in models
+                if model.model_id == selected_id
+            )
+        ):
+            raise ValueError("selected threat model is missing or does not match the project RTOS")
+        return tuple(latest.values()), selected
+
+
 def current_threat_model(saved: SavedProject) -> ThreatModel | None:
     """Read the selected model's latest revision from one consistent project snapshot.
 
@@ -68,24 +121,7 @@ def current_threat_model(saved: SavedProject) -> ThreatModel | None:
     ValueError
         If the project, selection or its model history is invalid.
     """
-    with closing(sqlite3.connect(saved.database.absolute().as_uri() + "?mode=ro", uri=True)) as db:
-        db.execute("BEGIN")
-        _validate_project_identity(db, saved)
-        exists = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_THREAT_SELECTION,)
-        ).fetchone()
-        if exists is None:
-            return None
-        rows = db.execute(f"SELECT singleton, model_id FROM {_THREAT_SELECTION}").fetchall()
-        if not rows:
-            return None
-        if len(rows) != 1 or rows[0][0] != 1 or not isinstance(rows[0][1], str) or not rows[0][1]:
-            raise ValueError("invalid project threat model selection")
-        models = product_store.read_threat_models(db)
-        selected = [model for model in models if model.model_id == rows[0][1]]
-        if not selected or any(model.rtos != saved.snapshot["rtos"] for model in selected):
-            raise ValueError("selected threat model is missing or does not match the project RTOS")
-        return max(selected, key=lambda model: model.version)
+    return project_threat_models(saved)[1]
 
 
 def select_threat_model(saved: SavedProject, model_id: str) -> ThreatModel:

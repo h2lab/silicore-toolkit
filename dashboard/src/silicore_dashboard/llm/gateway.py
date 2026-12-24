@@ -376,6 +376,7 @@ class ToolGateway:
         sources: SourceBrowser | None = None,
         sources_current: Callable[[], bool] | None = None,
         project_details: Callable[[str, int, int], JsonObject] | None = None,
+        project_details_by_model: Callable[[str, int, int, str], JsonObject] | None = None,
         project_firmware_functions: Callable[[int, int, int], JsonObject] | None = None,
         project_camelot_exchange: Callable[[int, str], JsonObject] | None = None,
         product_tools: Callable[[str, JsonObject], JsonObject] | None = None,
@@ -411,6 +412,7 @@ class ToolGateway:
         self._sources = sources
         self._sources_current = sources_current
         self._project_details = project_details
+        self._project_details_by_model = project_details_by_model
         self._project_firmware_functions = project_firmware_functions
         self._project_camelot_exchange = project_camelot_exchange
         self._product_tools = product_tools
@@ -1066,19 +1068,36 @@ class ToolGateway:
                             arguments["offset"],
                             arguments["limit"],
                         )
+                        model_id = arguments.get("model_id")
                         if (
                             not isinstance(section, str)
                             or not isinstance(offset, int)
                             or isinstance(offset, bool)
                             or not isinstance(limit, int)
                             or isinstance(limit, bool)
+                            or (model_id is not None and not isinstance(model_id, str))
                         ):
                             raise GatewayError("invalid project metadata arguments", tuple(results))
                         try:
                             with trace.span("gateway.call", kind="project", **labels):
-                                details = await asyncio.to_thread(
-                                    self._project_details, section, offset, limit
-                                )
+                                if model_id is None:
+                                    details = await asyncio.to_thread(
+                                        self._project_details, section, offset, limit
+                                    )
+                                else:
+                                    if self._project_details_by_model is None:
+                                        raise GatewayError(
+                                            "individual threat-model metadata is unavailable",
+                                            tuple(results),
+                                        )
+                                    assert isinstance(model_id, str)
+                                    details = await asyncio.to_thread(
+                                        self._project_details_by_model,
+                                        section,
+                                        offset,
+                                        limit,
+                                        model_id,
+                                    )
                         except ValueError as error:
                             results.append(
                                 ToolResult(

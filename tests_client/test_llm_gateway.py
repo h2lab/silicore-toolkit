@@ -1956,6 +1956,19 @@ def test_project_details_obey_local_policy_and_require_a_project() -> None:
                 context,
             )
         )
+    with pytest.raises(ToolValidationError):
+        asyncio.run(
+            ToolGateway(RecordingRequester(), ProtectionPolicy()).execute(
+                _plan(
+                    ToolCall(
+                        "p",
+                        "project_details",
+                        {"section": "threat_elements", "action": "set"},
+                    )
+                ),
+                context,
+            )
+        )
 
 
 @pytest.mark.parametrize(

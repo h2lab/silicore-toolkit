@@ -188,9 +188,13 @@ refreshes and displays context but does not update an existing session. Use
 `/tools` to inspect the tools exposed to the current session.
 
 With a loaded RTOS or selected named project, the model can request bounded pages
-of local project metadata, including paths, artifact hashes and the selected
-threat model, through `project_details`. Use `project show-threats-model`
-to inspect the selection and `project select-threat-model ID` to change it.
+of local project metadata, including paths, artifact hashes and threat models,
+through `project_details`. The `threat_models` section lists model summaries;
+`threat_elements` relates a model's assumptions to project components, ELFs,
+tasks and inputs. The agent can request another compatible model by `model_id`
+without selecting it. It can inspect but cannot change the models.
+Use `project threat show` to inspect the selection and `project threat select ID`
+to change it yourself.
 The selected model follows its latest revision and represents assumptions,
 not verified facts. Pages identify their model and revision; inspect again if
 these change. After `project select`, metadata is historical and source access

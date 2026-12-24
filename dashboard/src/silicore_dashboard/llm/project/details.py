@@ -3,15 +3,18 @@
 
 """Paged, size-bounded disclosure of locally recorded project metadata."""
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import asdict, replace
 
+from silicore_audit import ThreatElementKind
 from silicore_dashboard.analysis import AnalysisError
 from silicore_dashboard.audit import ProjectContext, _json_object
 from silicore_dashboard.llm.contracts import JsonObject, JsonValue, ToolResult
 from silicore_dashboard.project_firmware import project_firmware_inventory
-from silicore_dashboard.projects import SavedProject, current_threat_model
+from silicore_dashboard.projects import SavedProject, current_threat_model, project_threat_models
+from silicore_dashboard.project_threat_view import threat_elements
 
 MAX_PROJECT_DETAILS_BYTES = 8192
 
@@ -21,6 +24,7 @@ def project_details(
     section: str,
     offset: int,
     limit: int,
+    model_id: str | None = None,
     *,
     saved_project: SavedProject | None = None,
 ) -> JsonObject:
@@ -36,6 +40,8 @@ def project_details(
         Zero-based index of the first item.
     limit : int
         Maximum items to return, between 1 and 10.
+    model_id : str or None
+        Optional model to inspect without changing the project's selection.
     saved_project : SavedProject or None
         Named project snapshot; its source authorization is not restored.
 
@@ -50,6 +56,7 @@ def project_details(
     ValueError
         If the section or page bounds are invalid, or one item cannot fit.
     """
+    threat_sections = ("threat_model", "threat_components", "threat_tasks", "threat_elements")
     if (
         section
         not in (
@@ -59,9 +66,11 @@ def project_details(
             "source_roots",
             "source_metadata",
             "firmware_links",
+            "threat_models",
             "threat_model",
             "threat_components",
             "threat_tasks",
+            "threat_elements",
         )
         or isinstance(offset, bool)
         or not isinstance(offset, int)
@@ -69,13 +78,69 @@ def project_details(
         or isinstance(limit, bool)
         or not isinstance(limit, int)
         or not 1 <= limit <= 10
+        or (
+            model_id is not None
+            and (
+                not isinstance(model_id, str)
+                or not model_id.strip()
+                or section not in threat_sections
+            )
+        )
     ):
         raise ValueError("invalid project details section or page bounds")
-    if section in ("threat_model", "threat_components", "threat_tasks"):
+    if section == "threat_models":
         if saved_project is None:
             return {"section": section, "unavailable_reason": "no named project is selected"}
         try:
-            model = current_threat_model(saved_project)
+            models, selected = project_threat_models(saved_project)
+        except (OSError, sqlite3.Error) as error:
+            raise ValueError(
+                f"cannot inspect project threat models ({type(error).__name__})"
+            ) from error
+        catalogue: list[JsonValue] = [
+            {
+                "model_id": item.model_id,
+                "name": item.name,
+                "version": item.version,
+                "rtos": item.rtos,
+                "compatible": item.rtos == saved_project.snapshot["rtos"],
+                "selected": selected is not None and item.model_id == selected.model_id,
+            }
+            for item in models
+        ]
+        selection: JsonObject = {
+            "selected_model_id": None if selected is None else selected.model_id,
+            "selected_model_version": None if selected is None else selected.version,
+        }
+        revision = hashlib.sha256(
+            json.dumps([catalogue, selection], ensure_ascii=True, sort_keys=True).encode()
+        ).hexdigest()
+        return _page(
+            section,
+            offset,
+            limit,
+            len(catalogue),
+            catalogue[offset : offset + limit],
+            metadata={
+                **selection,
+                "catalogue_revision": revision,
+                "limitation": "Model summaries only; selection can be changed only by the auditor.",
+            },
+        )
+    if section in threat_sections:
+        if saved_project is None:
+            return {"section": section, "unavailable_reason": "no named project is selected"}
+        try:
+            if model_id is None:
+                model = current_threat_model(saved_project)
+                selected = model
+            else:
+                models, selected = project_threat_models(saved_project)
+                model = next((item for item in models if item.model_id == model_id), None)
+                if model is None:
+                    raise ValueError("unknown threat model")
+                if model.rtos != saved_project.snapshot["rtos"]:
+                    raise ValueError("threat model RTOS does not match the project")
         except (OSError, sqlite3.Error) as error:
             raise ValueError(
                 f"cannot inspect project threat model ({type(error).__name__})"
@@ -88,9 +153,13 @@ def project_details(
         metadata: JsonObject = {
             "model_id": model.model_id,
             "model_version": model.version,
+            "selected": selected is not None and model.model_id == selected.model_id,
+            "selected_model_id": None if selected is None else selected.model_id,
+            "selected_model_version": None if selected is None else selected.version,
             "limitation": (
                 "Project assumptions only; task identity, compromise and target state are "
-                "not verified. Selection does not bind an audit dossier."
+                "not verified. Classifications do not propagate between related elements. "
+                "Selection does not bind an audit dossier."
             ),
         }
         if section == "threat_model":
@@ -104,14 +173,39 @@ def project_details(
                     "declaration_sha256": model.declaration_sha256,
                     "component_count": len(model.components),
                     "task_count": len(model.tasks),
+                    "element_count": len(model.elements),
                 }
             ]
         elif section == "threat_components":
             threat_items = [
                 _json_object(asdict(item), "threat component") for item in model.components
             ]
-        else:
+        elif section == "threat_tasks":
             threat_items = [_json_object(asdict(item), "threat task") for item in model.tasks]
+        else:
+            components = {
+                item.identifier: item
+                for item in model.elements
+                if item.kind == ThreatElementKind.COMPONENT
+            }
+            represented = {(item.subtype, item.name) for item in components.values()}
+            task_names = {
+                item.name for item in model.elements if item.kind == ThreatElementKind.TASK
+            }
+            metadata["legacy_component_count"] = sum(
+                (item.kind, item.name) not in represented for item in model.components
+            )
+            metadata["legacy_task_count"] = sum(item.task not in task_names for item in model.tasks)
+            threat_items = []
+            for item, row in zip(model.elements, threat_elements(saved_project, model)):
+                if item.parent is not None:
+                    parent = components[item.parent]
+                    row["component"] = {
+                        "id": f"component:{parent.identifier}",
+                        "kind": parent.subtype,
+                        "name": parent.name,
+                    }
+                threat_items.append(_json_object(row, "threat element"))
         return _page(
             section,
             offset,

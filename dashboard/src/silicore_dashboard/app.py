@@ -122,6 +122,7 @@ from .project_firmware import (
     project_references_firmware,
 )
 from .projects import Projects, SavedProject, current_threat_model, select_threat_model
+from .project_threat import HELP as THREAT_HELP, project_threat_command
 from .project_state import (
     clear_selected_firmware,
     export_project_history,
@@ -168,6 +169,7 @@ _PROJECT_ACTIONS = {
     "reload",
     "show-threats-model",
     "select-threat-model",
+    "threat",
     "firmware",
     "firmware-import",
     "firmware-link",
@@ -1909,6 +1911,31 @@ class SilicoreDashboardApp(App[None]):
                 raise
             finally:
                 self._audit_transition = False
+        if args[:1] == ["--threat"]:
+            saved = self._saved_project
+            if saved is None:
+                raise ValueError("load a named project first")
+            if not args[1:] or args[1:] == ["help"]:
+                return THREAT_HELP
+            if (
+                self._audit_transition
+                or self._manual_running > int(own_command)
+                or self._agent_running
+                or self._core_selecting
+                or (self.is_running and self.query_one(ReversePanel).busy)
+            ):
+                raise StoreError("wait for the current operation before accessing the threat model")
+            self._audit_transition = True
+            operation = self._begin_manual(shlex.join(["project", *args]))
+            try:
+                threat_output = await asyncio.to_thread(project_threat_command, saved, args[1:])
+                self._finish_manual(operation, "ok", {"threat_model": json.loads(threat_output)})
+                return threat_output
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self._finish_manual(operation, "error", {"message": str(error)})
+                raise
+            finally:
+                self._audit_transition = False
         if args[:1] == ["--firmware-review"]:
             if len(args) not in (2, 3):
                 raise ValueError("Usage: project firmware-review LINK_ID [FUNCTION_ADDRESS]")
@@ -2117,7 +2144,8 @@ class SilicoreDashboardApp(App[None]):
             raise ValueError(
                 "Usage: project list | show | select NAME | close | reload NAME | "
                 "history [OFFSET] | export-history FILE | "
-                "show-threats-model | select-threat-model ID | create NAME VERSION | del ID | "
+                "threat help | show-threats-model | select-threat-model ID | "
+                "create NAME VERSION | del ID | "
                 "import-llm FILE | firmware | firmware-import KIND COMPONENT ARTIFACT | "
                 "firmware-link KIND COMPONENT ARTIFACT IMAGE_ID [PROVIDER] | "
                 "firmware-functions LINK_ID [OFFSET] | firmware-exchange LINK_ID LAYOUT_TASK | "
@@ -3849,6 +3877,7 @@ def _help_text(
                 "  project history [OFFSET] | export-history FILE",
                 "  project show-threats-model",
                 "  project select-threat-model ID",
+                "  project threat help",
                 "  project reload NAME",
                 "  project firmware",
                 "  project firmware-import KIND COMPONENT ARTIFACT",

@@ -42,6 +42,7 @@ from silicore_dashboard.llm.scripted import ScriptedProvider
 from silicore_dashboard.llm.store import ContextStore
 from silicore_dashboard.project import LoadedProject, ProjectArtifact
 from silicore_dashboard.project_sources import SourceRoot, SourceWorkspace
+from silicore_dashboard.project_threat import project_threat_command
 from silicore_dashboard.projects import Projects, current_threat_model, select_threat_model
 from silicore_dashboard.rpc import RpcError
 from pyGdbToolkit.shared.rtos import DEFAULT_PROJECT_REGISTRY, ProjectComponent
@@ -770,6 +771,140 @@ def test_project_details_expose_current_threat_and_historical_elfs(tmp_path: Pat
         )
     assert first_page["has_more"] is True
     assert tasks["items"] == [{"task": "task", "application": "hello"}]
+    legacy = project_details(None, "threat_elements", 0, 5, saved_project=saved)
+    assert legacy["items"] == []
+    assert legacy["legacy_component_count"] == len(second.components)
+    assert legacy["legacy_task_count"] == 1
+
+
+def test_project_details_expose_read_only_threat_elements_and_catalogue(tmp_path: Path) -> None:
+    """Relate independent assumptions to exact saved components and ELF declarations."""
+    loaded = _loaded(tmp_path)
+    elf_path = next(
+        path
+        for component in loaded.description.components
+        for path in component.executables
+        if path.endswith("hello.elf")
+    )
+    loaded = replace(
+        loaded,
+        artifacts=(*loaded.artifacts, ProjectArtifact(elf_path, 3, "cd" * 32)),
+    )
+    context = ProjectContext.from_loaded(loaded, NOW)
+    projects = Projects(tmp_path / "projects")
+    saved = projects.create("demo", "1", context)
+    unavailable = project_details(None, "threat_elements", 0, 5, saved_project=saved)
+    assert "no threat model selected" in unavailable["unavailable_reason"]
+    empty_catalogue = project_details(None, "threat_models", 0, 5, saved_project=saved)
+    assert empty_catalogue["items"] == [] and empty_catalogue["selected_model_id"] is None
+    project_threat_command(saved, ["create", "unselected", "Unselected"])
+    unselected = project_details(None, "threat_model", 0, 5, "unselected", saved_project=saved)
+    assert unselected["selected"] is False and unselected["selected_model_id"] is None
+    initial = json.loads(project_threat_command(saved, ["create", "apps", "Apps", "--select"]))
+    application = next(
+        item
+        for item in initial["elements"]
+        if item["kind"] == "component" and item["name"] == "hello"
+    )
+    elf = next(item for item in initial["elements"] if item.get("path") == elf_path)
+    project_threat_command(
+        saved, ["set", application["id"], "--trust", "trusted", "--control", "controlled"]
+    )
+    project_threat_command(saved, ["set", elf["id"], "--fallible", "yes"])
+    added = json.loads(project_threat_command(saved, ["add", "task", "worker"]))
+    task = next(item for item in added["elements"] if item["kind"] == "task")
+    project_threat_command(saved, ["bind", task["id"], application["id"]])
+    project_threat_command(saved, ["add", "input", "uart", "--kind", "serial"])
+    project_threat_command(saved, ["create", "alternative", "Alternative"])
+    alternate = next(
+        item for item in store.load_threat_models(saved.database) if item.model_id == "alternative"
+    )
+    incompatible = replace(alternate, model_id="other-os", rtos="other-os")
+    store.save_threat_model(saved.database, incompatible, 0)
+    before = store.load_threat_models(saved.database)
+    selected = current_threat_model(saved)
+    catalogue = project_details(None, "threat_models", 0, 2, saved_project=saved)
+    second_page = project_details(None, "threat_models", 2, 2, saved_project=saved)
+    assert catalogue["selected_model_id"] == "apps"
+    assert catalogue["catalogue_revision"] == second_page["catalogue_revision"]
+    assert catalogue["has_more"] is True
+    summaries = catalogue["items"] + second_page["items"]
+    assert next(item for item in summaries if item["model_id"] == "apps")["selected"] is True
+    assert next(item for item in summaries if item["model_id"] == "other-os")["compatible"] is False
+    alternative_view = project_details(
+        None, "threat_elements", 0, 10, "alternative", saved_project=saved
+    )
+    assert alternative_view["model_id"] == "alternative"
+    assert alternative_view["selected"] is False and alternative_view["selected_model_id"] == "apps"
+    with pytest.raises(ValueError, match="unknown threat model"):
+        project_details(None, "threat_model", 0, 1, "missing", saved_project=saved)
+    with pytest.raises(ValueError, match="RTOS does not match"):
+        project_details(None, "threat_model", 0, 1, "other-os", saved_project=saved)
+    with pytest.raises(ValueError, match="invalid project details"):
+        project_details(None, "components", 0, 1, "apps", saved_project=saved)
+
+    collected: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        page = project_details(None, "threat_elements", offset, 2, saved_project=saved)
+        assert page["model_id"] == "apps" and page["model_version"] == selected.version
+        assert len(json.dumps({"result": page, "truncated": False}, ensure_ascii=True)) <= (
+            MAX_PROJECT_DETAILS_BYTES
+        )
+        collected.extend(page["items"])
+        if not page["has_more"]:
+            break
+        offset += len(page["items"])
+    app_row = next(item for item in collected if item["id"] == application["id"])
+    elf_row = next(item for item in collected if item["id"] == elf["id"])
+    task_row = next(item for item in collected if item["id"] == task["id"])
+    assert (app_row["trust"], app_row["controllability"]) == ("trusted", "controlled")
+    assert elf_row["component"] == {"id": application["id"], "kind": "application", "name": "hello"}
+    assert (elf_row["path"], elf_row["sha256"], elf_row["project_status"]) == (
+        elf_path,
+        "cd" * 32,
+        "declared",
+    )
+    assert (elf_row["trust"], elf_row["controllability"], elf_row["fallibility"]) == (
+        "unknown",
+        "unknown",
+        "yes",
+    )
+    assert task_row["component"] == elf_row["component"]
+    assert task_row["trust"] == "unknown"
+    assert any(item["kind"] == "input" and item["subtype"] == "serial" for item in collected)
+    assert store.load_threat_models(saved.database) == before
+    assert current_threat_model(saved) == selected
+
+    store.save_threat_model(saved.database, replace(alternate, version=2, name="New name"), 1)
+    updated_catalogue = project_details(None, "threat_models", 0, 2, saved_project=saved)
+    assert updated_catalogue["selected_model_version"] == catalogue["selected_model_version"]
+    assert updated_catalogue["catalogue_revision"] != catalogue["catalogue_revision"]
+
+    updated = projects.update(
+        saved,
+        replace(
+            context, artifacts=(*loaded.artifacts[:-1], ProjectArtifact(elf_path, 3, "ef" * 32))
+        ),
+    )
+    with pytest.raises(ValueError, match="project context changed"):
+        project_details(None, "threat_elements", 0, 5, saved_project=saved)
+    changed = project_details(None, "threat_elements", 0, 10, saved_project=updated)
+    assert (
+        next(item for item in changed["items"] if item["id"] == elf["id"])["project_status"]
+        == "changed"
+    )
+
+
+def test_threat_elements_obey_serialized_byte_limit(tmp_path: Path) -> None:
+    project = ProjectContext.from_loaded(_loaded(tmp_path), NOW)
+    saved = Projects(tmp_path / "projects").create("demo", "1", project)
+    project_threat_command(saved, ["create", "apps", "Apps", "--select"])
+    project_threat_command(saved, ["add", "input", "é" * 1400, "--kind", "serial"])
+    current = current_threat_model(saved)
+    assert current is not None
+    with pytest.raises(ValueError, match="8192-byte result limit"):
+        project_details(None, "threat_elements", len(current.elements) - 1, 1, saved_project=saved)
 
 
 def test_project_threat_page_rejects_oversized_empty_page(tmp_path: Path) -> None:
@@ -795,13 +930,29 @@ def test_agent_can_retrieve_project_and_threat_details(
     )
     store.save_threat_model(saved.database, model, 0)
     select_threat_model(saved, "apps")
-    sections = ("identity", "components", "artifacts", "threat_model", "threat_components")
+    project_threat_command(saved, ["upgrade"])
+    project_threat_command(saved, ["duplicate", "other", "Other"])
+    before = store.load_threat_models(saved.database)
+    sections = (
+        "identity",
+        "components",
+        "artifacts",
+        "threat_models",
+        "threat_model",
+        "threat_components",
+        "threat_elements",
+    )
     provider = TrackedProvider(
         _calls(
             *(
                 ToolCall(str(index), "project_details", {"section": section})
                 for index, section in enumerate(sections)
-            )
+            ),
+            ToolCall(
+                "alternative",
+                "project_details",
+                {"section": "threat_elements", "model_id": "other"},
+            ),
         ),
         _answer("Done"),
         _calls(ToolCall("failure", "project_details", {"section": "threat_model"})),
@@ -829,20 +980,39 @@ def test_agent_can_retrieve_project_and_threat_details(
                 if isinstance(message, ToolResults)
                 for result in message.results
             ]
-            assert len(results) == len(sections)
+            assert len(results) == len(sections) + 1
             assert not any(result.is_error for result in results)
             pages = {
                 page["section"]: page
                 for result in results
+                if result.call_id != "alternative"
                 for page in [json.loads(result.content)["result"]]
             }
             assert pages["identity"]["items"][0]["dashboard_project"] == "audit-demo"
             assert "hello.elf" in json.dumps(pages["components"]["items"])
-            assert pages["threat_model"]["model_version"] == 1
+            assert pages["threat_model"]["model_version"] == 2
             assert any(
                 item["controllability"] == "controlled"
                 for item in pages["threat_components"]["items"]
             )
+            elf = next(
+                item
+                for item in pages["threat_elements"]["items"]
+                if item["kind"] == "elf" and item["component"]["name"] == "hello"
+            )
+            assert elf["component"]["name"] == "hello"
+            assert elf["project_status"] == "digest_unavailable"
+            assert pages["threat_models"]["selected_model_id"] == "apps"
+            alternative = next(result for result in results if result.call_id == "alternative")
+            other_page = json.loads(alternative.content)["result"]
+            assert (other_page["model_id"], other_page["model_version"]) == ("other", 1)
+            assert other_page["selected"] is False
+            assert other_page["selected_model_id"] == "apps"
+            assert store.load_threat_models(saved.database) == before
+            selected = current_threat_model(saved)
+            assert selected is not None
+            assert selected.model_id == "apps"
+            assert recorder.requests == []
 
             def unavailable(saved_project: object) -> None:
                 raise PermissionError(13, "access denied", str(saved.database))
